@@ -1,0 +1,1001 @@
+@layer reset, tokens, base, primitives, components, pages, overrides;
+
+@layer components {
+  /* ── Shared Access Section Layout ── */
+  .access-management {
+    margin-top: 0;
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  .access-management .section-heading {
+    align-items: flex-start;
+    gap: 12px;
+  }
+
+  .access-management .section-heading h2 {
+    margin-bottom: 4px;
+  }
+
+  .access-scope-guide {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    padding: 8px 0 4px;
+    color: var(--ink-2);
+    font-size: var(--text-caption, 13px);
+    line-height: 1.5;
+  }
+
+  .access-scope-guide strong {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  /* ── Platform Access Directory Rows (Backward-Compatible for PlatformAccessPanel) ── */
+  .access-user {
+    padding: 16px 20px;
+    position: relative;
+  }
+
+  .access-user + .access-user::before {
+    content: "";
+    position: absolute;
+    left: 20px;
+    right: 0;
+    top: 0;
+    height: 0.5px;
+    background: var(--hair);
+  }
+
+  .access-user-heading,
+  .access-user-scope {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    align-items: center;
+  }
+
+  .access-user-heading > div,
+  .access-user-scope > span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .access-user-heading strong,
+  .access-user-heading small {
+    display: block;
+  }
+
+  .access-user-heading strong {
+    font-size: var(--text-card, 17px);
+    font-weight: 600;
+    color: var(--ink);
+    line-height: 1.35;
+  }
+
+  .access-user-heading small {
+    margin-top: 2px;
+    color: var(--ink-2);
+    font-size: var(--text-caption, 13px);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .access-role {
+    font-size: var(--text-caption, 13px);
+    font-weight: 500;
+    color: var(--ink-2);
+    white-space: nowrap;
+  }
+
+  .access-user-scope {
+    margin-top: 12px;
+  }
+
+  .access-user-scope .form-note {
+    margin: 0;
+  }
+
+  .access-user-scope > button {
+    flex-shrink: 0;
+  }
+
+  .access-provision-form,
+  .access-role-form {
+    max-width: 560px;
+    margin-top: 12px;
+    padding: 14px 16px;
+    border-radius: var(--r-lg, 14px);
+    background: var(--surface-elevated);
+    border: 0.5px solid var(--hair);
+    display: grid;
+    gap: 12px;
+  }
+
+  .access-role-form select {
+    min-height: 44px;
+  }
+
+  .access-role-form .form-note,
+  .access-provision-form .form-note {
+    margin: 0;
+  }
+
+  .access-workspaces {
+    margin-top: 12px;
+  }
+
+  .access-workspace + .access-workspace {
+    border-top: 0.5px solid var(--hair);
+    margin-top: 12px;
+    padding-top: 12px;
+  }
+
+  .access-workspace-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .access-workspace-heading > div {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .access-workspace-heading strong {
+    display: block;
+    font-size: var(--text-body, 16px);
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .access-workspace-heading small {
+    display: block;
+    font-size: var(--text-caption, 13px);
+    color: var(--ink-2);
+    margin-top: 2px;
+  }
+
+  .access-workspace-heading > button {
+    flex-shrink: 0;
+  }
+
+  .access-create-button {
+    margin-top: 12px;
+  }
+
+  .access-change-dialog p {
+    overflow-wrap: anywhere;
+  }
+
+  /* ── Calm Opaque Neutral Feedback Surface (Zero Coral / Accent Flood) ── */
+  .access-success {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin: 12px 0 0;
+    color: var(--ink);
+    background: var(--surface-elevated);
+    border: 0.5px solid var(--hair);
+    border-radius: var(--r-lg, 14px);
+    padding: 12px 14px;
+    font-size: var(--text-sm, 15px);
+    line-height: 1.5;
+    opacity: 1;
+    transform: translateY(0);
+    transition:
+      opacity 220ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+      transform 260ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .access-success > .icon {
+    margin-top: 2px;
+    color: var(--ok);
+  }
+
+  /* ── Disclosures (Modernized Backward-Compatible .access-details + <Disclosure> Hooks) ── */
+  .access-details {
+    interpolate-size: allow-keywords;
+    border-top: 0.5px solid var(--hair);
+    margin-top: 16px;
+    padding: 4px 0;
+  }
+
+  .access-details::details-content {
+    block-size: 0;
+    opacity: 0;
+    overflow: clip;
+    transition:
+      block-size 260ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+      opacity 200ms ease-out,
+      content-visibility 260ms allow-discrete;
+  }
+
+  .access-details[open]::details-content {
+    block-size: auto;
+    opacity: 1;
+  }
+
+  .access-details > summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 48px;
+    padding: 10px 4px;
+    cursor: pointer;
+    font-size: var(--text-sm, 15px);
+    font-weight: 500;
+    color: var(--ink);
+    list-style: none;
+    border-radius: var(--r-sm, 10px);
+    transition: background-color 140ms ease-out;
+  }
+
+  .access-details > summary::-webkit-details-marker,
+  .access-details > summary::marker {
+    display: none;
+    content: "";
+  }
+
+  .access-details > summary:active {
+    background-color: var(--fill);
+  }
+
+  /* Vector mask chevron for legacy bare <details class="access-details"> without child <Icon> */
+  .access-details > summary:not(:has(svg))::after {
+    content: "";
+    flex: none;
+    width: 14px;
+    height: 14px;
+    background-color: var(--ink-3);
+    -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Cpath fill='none' stroke='%23000' stroke-linecap='round' stroke-linejoin='round' stroke-width='24' d='M96 48l80 80-80 80'/%3E%3C/svg%3E");
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Cpath fill='none' stroke='%23000' stroke-linecap='round' stroke-linejoin='round' stroke-width='24' d='M96 48l80 80-80 80'/%3E%3C/svg%3E");
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+    -webkit-mask-position: center;
+    mask-position: center;
+    -webkit-mask-size: contain;
+    mask-size: contain;
+    transform: rotate(0deg);
+    transition:
+      transform 220ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+      background-color 140ms ease-out;
+  }
+
+  .access-details[open] > summary:not(:has(svg))::after {
+    transform: rotate(90deg);
+    background-color: var(--ink-2);
+  }
+
+  .access-details > summary:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: var(--r-sm, 10px);
+  }
+
+  .access-disclosure {
+    margin-top: 16px;
+    border-top: 0.5px solid var(--hair);
+  }
+
+  .access-disclosure-summary {
+    padding: 12px 2px 12px 0;
+    min-height: 48px;
+  }
+
+  .access-disclosure-body {
+    padding: 0;
+  }
+
+  .platform-view-nav {
+    margin: 8px auto 24px;
+  }
+
+  /* ── Workspace Invitations Panel ── */
+  .workspace-invitations {
+    padding: 18px 20px;
+    border-radius: var(--r-card, 20px);
+    margin-bottom: 20px;
+  }
+
+  .invitation-create {
+    display: grid;
+    grid-template-columns: minmax(120px, 1.2fr) minmax(96px, 0.8fr) auto;
+    gap: 12px;
+    align-items: end;
+  }
+
+  .invitation-create .field,
+  .invitation-create .management-field {
+    min-width: 0;
+  }
+
+  .invitation-create select {
+    min-height: 44px;
+    height: 44px;
+  }
+
+  .invitation-create .btn,
+  .invitation-create .button {
+    min-height: 44px;
+    height: 44px;
+    padding-inline-start: 14px;
+    padding-inline-end: 16px;
+  }
+
+  /* ── Entry Forms (Backward-Compatible for InvitationEntry / WorkspaceCodeEntry) ── */
+  .invitation-entry {
+    max-width: 560px;
+    display: grid;
+    gap: 14px;
+  }
+
+  .invitation-entry > button {
+    justify-self: start;
+    min-height: 44px;
+  }
+
+  .invitation-entry p {
+    margin: 0;
+  }
+
+  /* ── Generated Code Result Card (Elevated Tile Inside Matte Panel + Obsidian Copy) ── */
+  .invitation-result {
+    padding: 14px 16px;
+    margin: 16px 0 12px;
+    background: var(--surface-elevated);
+    border: 0.5px solid var(--hair);
+    border-radius: var(--r-lg, 14px);
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    transform-origin: top center;
+    transition:
+      opacity 220ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+      transform 280ms var(--spring-snappy, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .invitation-result-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .invitation-result strong {
+    color: var(--ink);
+    font-size: var(--text-sm, 15px);
+    font-weight: 600;
+    line-height: 1.35;
+  }
+
+  .invitation-result .form-note {
+    margin-top: 4px;
+    color: var(--ink-2);
+    font-size: var(--text-caption, 13px);
+    line-height: 1.45;
+  }
+
+  .invitation-code {
+    display: flex;
+    align-items: stretch;
+    flex-wrap: nowrap;
+    gap: 8px;
+    margin-top: 12px;
+  }
+
+  .invitation-code input {
+    flex: 1 1 0;
+    min-width: 0;
+    height: 44px;
+    min-height: 44px;
+    padding: 0 12px;
+    background: var(--surface);
+    border: 0.5px solid var(--hair-strong);
+    color: var(--ink);
+    border-radius: var(--r-sm, 10px);
+    font-family: var(--font-mono);
+    font-size: var(--text-sm, 15px);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.01em;
+    text-overflow: ellipsis;
+    transition:
+      border-color var(--motion-fast, 180ms) var(--ease-out),
+      box-shadow var(--motion-fast, 180ms) var(--ease-out);
+  }
+
+  .invitation-code input:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+
+  .invitation-copy-btn,
+  .invitation-code .btn {
+    flex: 0 0 auto;
+    height: 44px;
+    min-height: 44px;
+    padding-inline-start: 14px;
+    padding-inline-end: 16px;
+    border-radius: var(--r-sm, 10px);
+    white-space: nowrap;
+  }
+
+  /* ── Recovery Actions Strip ── */
+  .access-recovery-actions {
+    margin-top: 12px;
+  }
+
+  .access-recovery-actions .btn {
+    min-height: 44px;
+    padding-inline-start: 14px;
+    padding-inline-end: 16px;
+  }
+
+  /* ── Invitation History List ── */
+  .invitation-history {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+  }
+
+  .invitation-history li {
+    display: flex;
+    gap: 12px;
+    justify-content: space-between;
+    align-items: center;
+    min-height: 52px;
+    padding: 12px 0;
+    border-top: 0.5px solid var(--hair);
+  }
+
+  .invitation-history li:first-child {
+    border-top: 0;
+  }
+
+  .invitation-history li > div {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+
+  .invitation-history li > div:first-child {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .invitation-history strong {
+    font-size: var(--text-sm, 15px);
+    font-weight: 600;
+    color: var(--ink);
+    line-height: 1.35;
+  }
+
+  .invitation-history small {
+    color: var(--ink-2);
+    font-size: var(--text-caption, 13px);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ── Inline Revoke Trigger & Compact Confirmation Bar ── */
+  .access-revoke-trigger {
+    min-height: 44px;
+    padding: 0 14px;
+    border-radius: var(--r-sm, 10px);
+    background: transparent;
+    color: var(--danger);
+    border: 0.5px solid var(--hair);
+    font-size: var(--text-sm, 15px);
+    font-weight: 500;
+  }
+
+  .access-revoke-trigger:not(:disabled):active {
+    background: var(--danger-soft);
+  }
+
+  .access-revoke-confirm {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    padding: 8px 10px;
+    border-radius: var(--r-sm, 10px);
+    background: var(--surface-elevated);
+    border: 0.5px solid var(--hair);
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    transition:
+      opacity 180ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+      transform 220ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .access-revoke-confirm .form-note {
+    margin: 0;
+    font-size: var(--text-caption, 13px);
+    color: var(--ink-2);
+  }
+
+  .access-revoke-confirm-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .access-revoke-confirm .btn {
+    min-height: 44px;
+    padding: 0 14px;
+  }
+
+  .access-revoke-confirm .btn-danger:not(:disabled) {
+    background: var(--danger-fill);
+    color: #ffffff;
+    border-color: transparent;
+  }
+
+  /* ── Pending Welcome Shell (Backward-Compatible for App.tsx) ── */
+  .access-welcome {
+    max-width: 820px;
+    padding: 36px 24px 64px;
+    margin: 0 auto;
+  }
+
+  .access-welcome-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 24px;
+  }
+
+  .access-welcome-card {
+    padding: 28px;
+    border-radius: var(--r-card, 20px);
+  }
+
+  .access-welcome-card > h1 {
+    font-size: clamp(24px, 3.2vw, 30px);
+    font-weight: 700;
+    line-height: 1.25;
+    margin: 0 0 10px;
+  }
+
+  .access-welcome-card > .form-note {
+    margin-bottom: 14px;
+  }
+
+  .welcome-paths {
+    margin-top: 20px;
+  }
+
+  .welcome-create {
+    max-width: 560px;
+  }
+
+  .welcome-create h2 {
+    margin: 0 0 6px;
+    font-size: var(--text-section, 20px);
+    font-weight: 600;
+  }
+
+  .welcome-paths > .access-details {
+    margin-top: 20px;
+  }
+
+  /* ── Workspace Codes Panel ── */
+  .workspace-code-panel {
+    padding: 20px;
+    margin-bottom: 20px;
+    border-radius: var(--r-card, 20px);
+  }
+
+  .workspace-code-panel .section-heading {
+    margin-bottom: 6px;
+  }
+
+  .workspace-code-refresh {
+    min-height: 44px;
+    min-width: 44px;
+    padding-inline-start: 10px;
+    padding-inline-end: 12px;
+    color: var(--ink-2);
+    font-size: var(--text-caption, 13px);
+    font-weight: 500;
+    border-radius: var(--r-sm, 10px);
+  }
+
+  .workspace-code-panel > .form-note.workspace-code-intro {
+    max-width: 68ch;
+    margin: 0 0 16px;
+  }
+
+  .workspace-code-create {
+    display: grid;
+    grid-template-columns: minmax(180px, 1.5fr) minmax(104px, 0.7fr) minmax(104px, 0.7fr) auto;
+    gap: 12px;
+    align-items: end;
+  }
+
+  .workspace-code-create .field,
+  .workspace-code-create .management-field {
+    min-width: 0;
+  }
+
+  .workspace-code-create input {
+    min-height: 44px;
+    height: 44px;
+  }
+
+  .workspace-code-create .btn,
+  .workspace-code-create .button {
+    min-height: 44px;
+    height: 44px;
+    padding-inline-start: 14px;
+    padding-inline-end: 16px;
+  }
+
+  .workspace-code-empty {
+    margin-top: 14px;
+  }
+
+  .workspace-code-list {
+    padding: 0;
+    margin: 16px 0 0;
+    list-style: none;
+  }
+
+  .workspace-code-list > li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    min-height: 56px;
+    padding-block: 14px;
+    border-top: 0.5px solid var(--hair);
+  }
+
+  .workspace-code-summary {
+    display: grid;
+    min-width: 0;
+    gap: 3px;
+    overflow-wrap: anywhere;
+  }
+
+  .workspace-code-title-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+
+  .workspace-code-summary strong {
+    font-size: var(--text-sm, 15px);
+    font-weight: 600;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.35;
+  }
+
+  .workspace-code-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--text-caption, 13px);
+    font-weight: 500;
+    color: var(--ink-2);
+  }
+
+  .workspace-code-status[data-status="pending"] {
+    color: var(--ink);
+  }
+
+  .workspace-code-status[data-status="pending"]::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--ok);
+    flex: none;
+  }
+
+  .workspace-code-summary span.workspace-code-meta {
+    font-size: var(--text-caption, 13px);
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .workspace-code-summary small {
+    font-size: var(--text-caption, 13px);
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .workspace-code-list .form-actions {
+    margin: 0;
+    flex-shrink: 0;
+  }
+
+  /* ── Smooth Entry Transitions (@starting-style) ── */
+  @starting-style {
+    .invitation-result {
+      opacity: 0;
+      transform: translateY(-4px) scale(0.97);
+    }
+
+    .access-success {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
+
+    .access-revoke-confirm {
+      opacity: 0;
+      transform: translateY(-2px) scale(0.98);
+    }
+  }
+
+  /* ── Fine-Pointer Hover ONLY (Zero Sticky Touch Hover) ── */
+  @media (hover: hover) and (pointer: fine) {
+    .access-details > summary:hover {
+      background-color: var(--fill);
+    }
+
+    .access-details > summary:not(:has(svg)):hover::after {
+      background-color: var(--ink-2);
+    }
+
+    .access-revoke-trigger:not(:disabled):hover {
+      background: var(--danger-soft);
+      border-color: transparent;
+    }
+
+    .access-revoke-confirm .btn-danger:not(:disabled):hover {
+      filter: brightness(1.06);
+    }
+
+    .workspace-code-refresh:not(:disabled):hover {
+      background: var(--fill);
+      color: var(--ink);
+    }
+  }
+
+  /* ── Tablet Layout ── */
+  @media (max-width: 960px) {
+    .workspace-code-create {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .workspace-code-create > .field:first-child {
+      grid-column: 1 / -1;
+    }
+
+    .workspace-code-create > .btn,
+    .workspace-code-create > .button {
+      grid-column: 1 / -1;
+    }
+  }
+
+  /* ── Mobile Layout (375–430px First-Class Ergonomics) ── */
+  @media (max-width: 760px) {
+    .invitation-code input,
+    .invitation-create select,
+    .invitation-entry input,
+    .workspace-code-create input,
+    .access-role-form select,
+    .access-provision-form input {
+      font-size: max(16px, 1rem);
+    }
+  }
+
+  @media (max-width: 600px) {
+    .access-user {
+      padding: 16px;
+    }
+
+    .access-user-heading {
+      align-items: flex-start;
+    }
+
+    .access-user-scope {
+      align-items: flex-start;
+      flex-direction: column;
+    }
+
+    .access-scope-guide {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 6px 8px;
+    }
+
+    .access-scope-guide > [aria-hidden] {
+      display: none;
+    }
+
+    .workspace-invitations {
+      padding: 16px;
+    }
+
+    .invitation-create {
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      gap: 10px;
+    }
+
+    .invitation-create > .btn,
+    .invitation-create > .button {
+      grid-column: 1 / -1;
+      width: 100%;
+      min-height: 48px;
+      height: 48px;
+    }
+
+    .invitation-entry > button {
+      width: 100%;
+      min-height: 48px;
+      justify-self: stretch;
+    }
+
+    .invitation-history li {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 10px;
+    }
+
+    .invitation-history li > div:last-child {
+      justify-content: flex-start;
+    }
+
+    .access-welcome {
+      padding: 20px 16px 48px;
+    }
+
+    .access-welcome-card {
+      padding: 22px 18px;
+    }
+
+    .workspace-code-panel {
+      padding: 16px;
+    }
+
+    .workspace-code-create {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .workspace-code-create > .field:first-child {
+      grid-column: 1 / -1;
+    }
+
+    .workspace-code-create > .btn,
+    .workspace-code-create > .button {
+      grid-column: 1 / -1;
+      width: 100%;
+      min-height: 48px;
+      height: 48px;
+    }
+
+    .workspace-code-list > li {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 10px;
+    }
+
+    .workspace-code-list .form-actions {
+      width: 100%;
+    }
+
+    .invitation-result {
+      padding: 14px;
+    }
+
+    /* Keep monospace code + 44px Copy button cleanly paired on ONE row at 375px */
+    .invitation-code {
+      flex-wrap: nowrap;
+      gap: 8px;
+    }
+
+    .invitation-code input {
+      flex: 1 1 0;
+      min-width: 0;
+      height: 44px;
+      font-size: 16px;
+    }
+
+    .invitation-copy-btn,
+    .invitation-code .btn {
+      flex: 0 0 auto;
+      height: 44px;
+      min-height: 44px;
+      padding-inline-start: 12px;
+      padding-inline-end: 14px;
+    }
+
+    .access-revoke-confirm {
+      width: 100%;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
+    }
+
+    .access-revoke-confirm-actions {
+      width: 100%;
+    }
+
+    .access-revoke-confirm-actions > .btn {
+      flex: 1 1 0;
+    }
+
+    .access-workspace-heading {
+      align-items: flex-start;
+    }
+
+    .access-role-form,
+    .access-provision-form {
+      padding: 14px;
+    }
+
+    .access-role-form .form-actions,
+    .access-provision-form .form-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .access-role-form .form-actions > .btn,
+    .access-role-form .form-actions > .button,
+    .access-provision-form .form-actions > .btn,
+    .access-provision-form .form-actions > .button {
+      flex: 1;
+      min-height: 44px;
+    }
+  }
+
+  /* ── Reduced Motion ── */
+  @media (prefers-reduced-motion: reduce) {
+    .access-details::details-content {
+      transition:
+        opacity 140ms ease-out,
+        content-visibility 140ms allow-discrete;
+    }
+
+    .access-details > summary:not(:has(svg))::after {
+      transition: background-color 120ms ease-out;
+    }
+
+    .invitation-result,
+    .access-success,
+    .access-revoke-confirm {
+      transition: opacity 140ms ease-out;
+      transform: none;
+    }
+
+    @starting-style {
+      .invitation-result,
+      .access-success,
+      .access-revoke-confirm {
+        opacity: 0;
+        transform: none;
+      }
+    }
+  }
+
+  /* ── Forced Colors (Windows High Contrast) ── */
+  @media (forced-colors: active) {
+    .workspace-invitations,
+    .workspace-code-panel,
+    .access-welcome-card,
+    .invitation-result,
+    .access-success,
+    .access-revoke-confirm,
+    .access-role-form,
+    .access-provision-form,
+    .invitation-code input,
+    .access-revoke-trigger {
+      border: 1px solid CanvasText;
+    }
+
+    .access-details > summary:not(:has(svg))::after {
+      background-color: CanvasText;
+    }
+  }
+}

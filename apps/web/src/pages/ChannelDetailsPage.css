@@ -1,0 +1,813 @@
+/* ───────── ChannelDetailsPage · Pure Monochrome iOS 26 / macOS 26 ───────── */
+@layer reset, tokens, base, primitives, components, pages, overrides;
+
+@layer pages {
+  .channel-details-page {
+    max-width: 1080px;
+    display: grid;
+    gap: 0;
+    overflow-wrap: anywhere;
+  }
+
+  /* ── Subtle Desktop Back Navigation (Hidden on Mobile <= 760px) ── */
+  .channel-detail-nav {
+    display: flex;
+    align-items: center;
+    min-height: 36px;
+    margin-bottom: 8px;
+  }
+
+  .channel-back-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 34px;
+    padding: 0 12px 0 8px;
+    margin-inline-start: -8px;
+    border-radius: var(--r-pill, 999px);
+    color: var(--ink-2);
+    font-size: var(--text-caption, 13px);
+    font-weight: 500;
+    line-height: 1.25;
+    white-space: nowrap;
+    touch-action: manipulation;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    transition:
+      background-color var(--motion-fast, 180ms) var(--ease-out, ease-out),
+      color var(--motion-fast, 180ms) var(--ease-out, ease-out),
+      transform var(--motion-press, 140ms) var(--ease-out, ease-out);
+  }
+
+  .channel-back-link:active {
+    background: var(--fill);
+    color: var(--ink);
+    transform: scale(0.97);
+  }
+
+  .channel-refresh-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    gap: 6px;
+    min-height: 40px;
+    min-width: 40px;
+    padding: 0 16px 0 13px;
+    margin-inline-start: auto;
+    border-radius: var(--r-pill, 999px);
+    border: 1px solid transparent;
+    background: var(--surface);
+    box-shadow: var(--card-rim);
+    color: var(--ink);
+    font-size: var(--text-caption, 13px);
+    font-weight: 500;
+    line-height: 1.2;
+    transition:
+      background-color var(--motion-fast, 180ms) var(--ease-out, ease-out),
+      color var(--motion-fast, 180ms) var(--ease-out, ease-out),
+      transform var(--motion-press, 140ms) var(--ease-out, ease-out);
+  }
+
+  .channel-refresh-btn:not(:disabled):active {
+    background: var(--surface-hover);
+    transform: scale(0.96);
+  }
+
+  .channel-refresh-btn:disabled {
+    opacity: 0.45;
+  }
+
+  /* ── Channel Identity Header ── */
+  .channel-detail-hero {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    margin-bottom: 22px;
+  }
+
+  .channel-detail-hero-copy {
+    min-width: 0;
+    flex: 1;
+    display: grid;
+    gap: 4px;
+  }
+
+  .channel-detail-hero-copy h1 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: clamp(24px, 3vw, 28px);
+    font-weight: 700;
+    letter-spacing: -0.022em;
+    line-height: 1.2;
+    color: var(--ink);
+  }
+
+  .channel-detail-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+
+  .channel-detail-handle {
+    font-size: var(--text-sm, 15px);
+    color: var(--ink-2);
+  }
+
+  .channel-meta-sep {
+    color: var(--ink-3);
+    font-size: var(--text-caption, 13px);
+  }
+
+  /* ── Sculptural 20px Matte Status Notice Banner (Zero Drop Shadow) ── */
+  .channel-notice {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 48px;
+    padding: 10px 8px 10px 18px;
+    margin-bottom: 22px;
+    border-radius: var(--r-card, 20px);
+    background: var(--surface);
+    border: 1px solid transparent;
+    box-shadow: var(--card-rim);
+    color: var(--ink);
+    font-size: var(--text-sm, 15px);
+    line-height: 1.45;
+    opacity: 1;
+    transform: translateY(0);
+    transition:
+      opacity 180ms var(--ease-out, ease-out),
+      transform 220ms var(--ease-out, ease-out);
+  }
+
+  @starting-style {
+    .channel-notice {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
+  }
+
+  .channel-notice-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    color: var(--ok);
+  }
+
+  .channel-notice-text {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .channel-notice-dismiss {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    margin: -4px 0;
+    flex: none;
+    border-radius: var(--r-pill, 999px);
+    color: var(--ink-2);
+    transition:
+      background-color var(--motion-fast, 180ms) var(--ease-out, ease-out),
+      color var(--motion-fast, 180ms) var(--ease-out, ease-out),
+      transform var(--motion-press, 140ms) var(--ease-out, ease-out);
+  }
+
+  .channel-notice-dismiss:active {
+    background: var(--fill);
+    transform: scale(0.94);
+  }
+
+  /* ── Grouped Sections & Spacious 2-Column Desktop Grid ── */
+  .channel-sections {
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+
+  .channel-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+    min-width: 0;
+  }
+
+  .channel-col-summary,
+  .channel-col-settings {
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+    min-width: 0;
+  }
+
+  /* ── Conditional Reconnect Guidance ── */
+  .channel-reconnect-block {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+  }
+
+  .channel-reconnect-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    margin-top: 1px;
+    flex: none;
+    color: var(--warn);
+  }
+
+  .channel-reconnect-icon[data-tone='danger'] {
+    color: var(--danger);
+  }
+
+  .channel-reconnect-copy {
+    flex: 1;
+    min-width: 0;
+    display: grid;
+    gap: 4px;
+  }
+
+  .channel-reconnect-copy p {
+    margin: 0;
+    font-size: var(--text-sm, 15px);
+    line-height: 1.5;
+    color: var(--ink);
+  }
+
+  .channel-reconnect-copy .channel-reconnect-note {
+    font-size: var(--text-caption, 13px);
+    color: var(--ink-2);
+  }
+
+  .channel-inline-code {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: var(--r-xs, 8px);
+    background: var(--surface-elevated);
+    border: 0.5px solid var(--hair);
+    font-size: 0.875em;
+    font-weight: 500;
+    color: var(--ink);
+  }
+
+  /* ── Apple Settings Key-Value Status Rows ── */
+  .channel-kv-list {
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 0;
+  }
+
+  .channel-kv-row {
+    position: relative;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    min-height: 46px;
+    padding: 12px 18px;
+    border-bottom: 0;
+  }
+
+  .channel-kv-row + .channel-kv-row::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    inset-inline-start: 18px;
+    inset-inline-end: 0;
+    height: 0.5px;
+    background: var(--hair);
+    pointer-events: none;
+  }
+
+  .channel-kv-row dt {
+    flex: 0 0 auto;
+    font-size: var(--text-sm, 15px);
+    font-weight: 400;
+    color: var(--ink-2);
+    line-height: 1.4;
+  }
+
+  .channel-kv-row dd {
+    margin: 0;
+    margin-inline-start: auto;
+    text-align: end;
+    font-size: var(--text-sm, 15px);
+    font-weight: 500;
+    color: var(--ink);
+    line-height: 1.4;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+
+  /* Pure monochrome value + whisper 6px semantic dot (>= 15:1 WCAG AA contrast) */
+  .channel-kv-row dd.channel-stat-warn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .channel-kv-row dd.channel-stat-warn::before {
+    content: '';
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warn);
+    flex: none;
+  }
+
+  /* ── Settings Form (Sculptural Monochrome Controls) ── */
+  .channel-settings-form {
+    display: block;
+  }
+
+  .channel-permission-block .permission-note {
+    padding: 0;
+  }
+
+  .channel-setting-block {
+    display: grid;
+    gap: 10px;
+  }
+
+  .channel-field input,
+  .channel-field select {
+    width: 100%;
+    min-height: 44px;
+    font-size: var(--text-body, 16px);
+    border-radius: var(--r-md, 12px);
+    background-color: var(--surface-elevated);
+    border: 0.5px solid var(--hair-strong);
+  }
+
+  .channel-tz-chips {
+    gap: 8px;
+  }
+
+  .channel-tz-chip {
+    min-height: 36px;
+    padding: 0 14px;
+    border-radius: var(--r-pill, 999px);
+    background: var(--surface-elevated);
+    color: var(--ink);
+    box-shadow: 0 0 0 0.5px var(--hair);
+  }
+
+  .channel-tz-chip[aria-pressed='true'] {
+    background: var(--btn);
+    color: var(--btn-ink);
+    box-shadow: none;
+  }
+
+  .channel-tz-chip small {
+    opacity: 0.78;
+    color: inherit;
+  }
+
+  /* Conditional recipients fieldset */
+  .channel-recipients {
+    border: 0.5px solid var(--hair);
+    border-radius: var(--r-md, 12px);
+    background: var(--surface-elevated);
+    padding: 10px 14px;
+    margin: 2px 0 0;
+    display: grid;
+    gap: 2px;
+    opacity: 1;
+    transform: translateY(0);
+    transition:
+      opacity 180ms var(--ease-out, ease-out),
+      transform 200ms var(--ease-out, ease-out);
+  }
+
+  @starting-style {
+    .channel-recipients {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
+  }
+
+  .channel-recipients legend {
+    font-size: var(--text-caption, 13px);
+    font-weight: 500;
+    color: var(--ink-2);
+    padding: 0 4px;
+  }
+
+  .channel-recipients label,
+  .channel-disconnect-confirm {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 44px;
+    font-size: var(--text-sm, 15px);
+    color: var(--ink);
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  .channel-recipients input,
+  .channel-disconnect-confirm input {
+    width: 18px;
+    height: 18px;
+    min-height: 0;
+    flex-shrink: 0;
+    margin: 0;
+    accent-color: var(--accent);
+  }
+
+  .channel-form-footer {
+    display: grid;
+    gap: 12px;
+  }
+
+  .channel-form-error {
+    margin: 0;
+  }
+
+  .channel-form-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .channel-form-actions .btn,
+  .channel-form-actions .button {
+    border-radius: var(--r-pill, 999px);
+  }
+
+  .channel-dirty-hint {
+    margin-inline-start: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-caption, 13px);
+    font-weight: 500;
+    color: var(--ink-2);
+  }
+
+  .channel-dirty-hint::before {
+    content: '';
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warn);
+    flex: none;
+  }
+
+  /* ── Recent Deliveries Feed ── */
+  .channel-empty-note {
+    margin: 0;
+    font-size: var(--text-sm, 15px);
+    color: var(--ink-2);
+  }
+
+  .channel-recent-list {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    display: grid;
+    gap: 0;
+  }
+
+  .channel-recent-item {
+    position: relative;
+  }
+
+  .channel-recent-item + .channel-recent-item::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    inset-inline-start: 18px;
+    inset-inline-end: 0;
+    height: 0.5px;
+    background: var(--hair);
+    pointer-events: none;
+  }
+
+  .channel-recent-link {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 58px;
+    padding: 13px 16px 13px 18px;
+    color: inherit;
+    text-decoration: none;
+    transition: background-color 140ms var(--ease-out, ease-out);
+  }
+
+  .channel-recent-link:active {
+    background: var(--fill);
+  }
+
+  .channel-recent-link:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+    border-radius: 0;
+  }
+
+  .channel-recent-item:first-child .channel-recent-link:focus-visible {
+    border-start-start-radius: var(--r-card, 20px);
+    border-start-end-radius: var(--r-card, 20px);
+  }
+
+  .channel-recent-content {
+    flex: 1;
+    min-width: 0;
+    display: grid;
+    gap: 4px;
+  }
+
+  .channel-recent-head {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+  }
+
+  .channel-recent-head strong {
+    font-size: var(--text-sm, 15px);
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .channel-recent-body {
+    margin: 0;
+    font-size: var(--text-sm, 15px);
+    line-height: 1.45;
+    color: var(--ink-2);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .channel-recent-time {
+    font-size: var(--text-caption, 13px);
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .channel-recent-chevron {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    color: var(--ink-3);
+    transition: color 140ms var(--ease-out, ease-out);
+  }
+
+  /* ── On-Demand TestSend AdaptiveSheet (Zero Double-Card Nesting) ── */
+  .channel-test-sheet .test-send-panel {
+    margin-top: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  .channel-test-sheet .test-send-heading h2 {
+    font-size: var(--text-sm, 15px);
+    color: var(--ink-2);
+  }
+
+  /* ── Disconnect ConfirmSheet Body ── */
+  .channel-disconnect-target {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 14px;
+    border-radius: var(--r-lg, 14px);
+    background: var(--surface);
+    border: 0.5px solid var(--hair);
+  }
+
+  .channel-disconnect-target-copy {
+    min-width: 0;
+    flex: 1;
+    display: grid;
+    gap: 1px;
+  }
+
+  .channel-disconnect-target-copy strong {
+    font-size: var(--text-sm, 15px);
+    font-weight: 600;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .channel-disconnect-target-copy span {
+    font-size: var(--text-caption, 13px);
+    color: var(--ink-2);
+  }
+
+  .channel-impact-list {
+    margin: 0;
+    padding-inline-start: 18px;
+    display: grid;
+    gap: 6px;
+    font-size: var(--text-sm, 15px);
+    line-height: 1.48;
+    color: var(--ink-2);
+  }
+
+  .channel-impact-list li::marker {
+    color: var(--danger);
+  }
+
+  /* ── Spacious macOS Desktop 2-Column Summary + Settings Layout (>= 960px) ── */
+  @media (min-width: 960px) {
+    .channel-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+      gap: 24px;
+      align-items: start;
+    }
+  }
+
+  /* ── Fine-Pointer Hover ONLY (Prevents Sticky Hover on Touch) ── */
+  @media (hover: hover) and (pointer: fine) {
+    .channel-back-link:hover {
+      background: var(--fill);
+      color: var(--ink);
+    }
+
+    .channel-refresh-btn:not(:disabled):hover {
+      background: var(--surface-hover);
+      color: var(--ink);
+    }
+
+    .channel-notice-dismiss:hover {
+      background: var(--fill);
+      color: var(--ink);
+    }
+
+    .channel-recent-link:hover {
+      background: var(--fill);
+    }
+
+    .channel-recent-link:hover .channel-recent-chevron {
+      color: var(--ink-2);
+    }
+
+    .channel-tz-chip:not([aria-pressed='true']):not(:disabled):hover {
+      background: var(--surface-hover);
+      color: var(--ink);
+    }
+  }
+
+  /* ── Dark Mode Inset Form Wells & Matte Pills ── */
+  @media (prefers-color-scheme: dark) {
+    .channel-field input,
+    .channel-field select,
+    .channel-recipients {
+      background-color: #0e0e10;
+    }
+
+    .channel-inline-code,
+    .channel-tz-chip:not([aria-pressed='true']) {
+      background: #242428;
+      box-shadow:
+        inset 0 0.5px 0 rgba(255, 255, 255, 0.08),
+        0 0 0 0.5px var(--hair);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .channel-tz-chip:not([aria-pressed='true']):not(:disabled):hover {
+        background: #2e2e33;
+      }
+    }
+  }
+
+  /* ── Mobile Layout (375–760px) ── */
+  @media (max-width: 760px) {
+    .channel-detail-nav {
+      display: none;
+    }
+
+    .channel-detail-hero {
+      gap: 14px;
+      margin-bottom: 16px;
+    }
+
+    .channel-refresh-btn {
+      min-height: 44px;
+      min-width: 44px;
+    }
+
+    .channel-sections,
+    .channel-grid,
+    .channel-col-summary,
+    .channel-col-settings {
+      gap: 20px;
+    }
+
+    .channel-tz-chip {
+      min-height: 44px;
+    }
+
+    .channel-kv-row dt,
+    .channel-kv-row dd {
+      font-size: 1rem;
+    }
+  }
+
+  @media (max-width: 480px) {
+    .channel-refresh-btn {
+      width: 44px;
+      height: 44px;
+      padding: 0;
+    }
+
+    .channel-refresh-label {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    .channel-form-actions {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+    }
+
+    .channel-form-actions .btn.primary {
+      width: 100%;
+    }
+
+    .channel-dirty-hint {
+      grid-column: 1 / -1;
+      margin-inline-start: 0;
+    }
+  }
+
+  /* ── Reduced Motion ── */
+  @media (prefers-reduced-motion: reduce) {
+    .channel-back-link,
+    .channel-refresh-btn,
+    .channel-notice,
+    .channel-notice-dismiss,
+    .channel-recipients,
+    .channel-recent-link,
+    .channel-recent-chevron {
+      transition-property: opacity, background-color, color;
+      transition-duration: 140ms;
+      transition-timing-function: ease-out;
+    }
+
+    .channel-back-link:active,
+    .channel-refresh-btn:not(:disabled):active,
+    .channel-notice-dismiss:active {
+      transform: none;
+    }
+
+    @starting-style {
+      .channel-notice,
+      .channel-recipients {
+        opacity: 0;
+        transform: none;
+      }
+    }
+  }
+
+  /* ── Forced Colors ── */
+  @media (forced-colors: active) {
+    .channel-notice,
+    .channel-refresh-btn,
+    .channel-tz-chip,
+    .channel-recipients,
+    .channel-disconnect-target,
+    .channel-inline-code {
+      border: 1px solid CanvasText;
+      box-shadow: none;
+    }
+
+    .channel-kv-row + .channel-kv-row::before,
+    .channel-recent-item + .channel-recent-item::before {
+      height: 1px;
+      background: GrayText;
+    }
+  }
+}

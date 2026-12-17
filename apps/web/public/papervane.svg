@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <style>
+    .pv-bg { fill: #1C1C1E; }
+    .pv-fg { fill: #FFFFFF; }
+    @media (prefers-color-scheme: dark) {
+      .pv-bg { fill: #F5F5F7; }
+      .pv-fg { fill: #1C1C1E; }
+    }
+  </style>
+  <path
+    class="pv-bg"
+    d="M37.6 0H90.4C118.4 0 128 9.6 128 37.6V90.4C128 118.4 118.4 128 90.4 128H37.6C9.6 128 0 118.4 0 90.4V37.6C0 9.6 9.6 0 37.6 0Z"
+    fill="#1C1C1E"
+  />
+  <path class="pv-fg" d="M64 22L28 78L48 98L64 73Z" fill="#FFFFFF" />
+  <path class="pv-fg" d="M64 22L100 78L80 98L64 73Z" fill="#FFFFFF" fill-opacity="0.58" />
+</svg>

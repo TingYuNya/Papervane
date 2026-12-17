@@ -1,0 +1,722 @@
+/* AdaptiveSheet & ConfirmSheet · Pure Monochrome iOS 26 Liquid Glass Primitives
+ * Mobile (<= 760px): iOS bottom sheet (@base-ui/react/drawer)
+ * Desktop (> 760px): Apple center modal / right side sheet (@base-ui/react/dialog)
+ * Interruptibility: CSS transitions + [data-starting-style]/[data-ending-style] only (zero @keyframes).
+ */
+
+/* ── Shared Surface Variables (Pure Monochrome Elevated Sheet Canvas) ── */
+.drawerBackdrop,
+.dialogBackdrop,
+.drawerPopup,
+.dialogPopup {
+  --sheet-surface: #ffffff;
+  --sheet-solid: #ffffff;
+  --sheet-specular-top: rgba(255, 255, 255, 0.9);
+  --sheet-border: var(--hair, rgba(29, 29, 31, 0.08));
+  --sheet-grabber: rgba(29, 29, 31, 0.2);
+  --sheet-ink: var(--ink, #1d1d1f);
+  --sheet-ink-2: var(--ink-2, #6e6e73);
+  --sheet-fill: var(--fill, rgba(29, 29, 31, 0.05));
+  --sheet-fill-2: var(--fill-2, rgba(29, 29, 31, 0.085));
+  --sheet-cancel-bg: #f5f5f7;
+  --sheet-cancel-hover: #ececef;
+  --sheet-accent: #1d1d1f;
+  --sheet-accent-fill: #1d1d1f;
+  --sheet-accent-hover: #000000;
+  --sheet-on-accent: #ffffff;
+  --sheet-danger-fill: #c9342b;
+  --sheet-danger-hover: #b42b23;
+  --sheet-on-danger: #ffffff;
+  --sheet-scrim-opacity: 0.34;
+  --sheet-curve: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+/* Internal grouped cells read as crisp sculptural matte blocks with zero heavy outlines */
+.drawerPopup,
+.dialogPopup {
+  --surface: #f5f5f7;
+  --surface-secondary: #efeff2;
+  --surface-elevated: #f5f5f7;
+  --sheet-bg: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  .drawerBackdrop,
+  .dialogBackdrop,
+  .drawerPopup,
+  .dialogPopup {
+    --sheet-surface: #101012;
+    --sheet-solid: #101012;
+    --sheet-specular-top: rgba(255, 255, 255, 0.16);
+    --sheet-border: var(--hair, rgba(255, 255, 255, 0.09));
+    --sheet-grabber: rgba(255, 255, 255, 0.24);
+    --sheet-ink: var(--ink, #f5f5f7);
+    --sheet-ink-2: var(--ink-2, #98989d);
+    --sheet-fill: var(--fill, rgba(255, 255, 255, 0.065));
+    --sheet-fill-2: var(--fill-2, rgba(255, 255, 255, 0.11));
+    --sheet-cancel-bg: #1c1c1f;
+    --sheet-cancel-hover: #26262a;
+    --sheet-accent: #f5f5f7;
+    --sheet-accent-fill: #f5f5f7;
+    --sheet-accent-hover: #ffffff;
+    --sheet-on-accent: #111113;
+    --sheet-danger-fill: #ff453a;
+    --sheet-danger-hover: #ff5b52;
+    /* Obsidian ink on #FF453A preserves >= 5.5:1 WCAG AA contrast */
+    --sheet-on-danger: #111113;
+    --sheet-scrim-opacity: 0.58;
+  }
+
+  .drawerPopup,
+  .dialogPopup {
+    --surface: #1a1a1e;
+    --surface-secondary: #222226;
+    --surface-elevated: #1a1a1e;
+    --sheet-bg: #101012;
+  }
+}
+
+/* ── Backdrops ── */
+.drawerBackdrop,
+.dialogBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 65;
+  background: #000000;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.drawerBackdrop {
+  opacity: calc(var(--sheet-scrim-opacity) * (1 - var(--drawer-swipe-progress, 0)));
+  transition: opacity 450ms var(--sheet-curve);
+}
+
+.drawerBackdrop[data-swiping] {
+  transition-duration: 0ms;
+}
+
+.dialogBackdrop {
+  opacity: var(--sheet-scrim-opacity);
+  transition: opacity 220ms var(--sheet-curve);
+}
+
+.drawerBackdrop[data-starting-style],
+.drawerBackdrop[data-ending-style],
+.dialogBackdrop[data-starting-style],
+.dialogBackdrop[data-ending-style] {
+  opacity: 0;
+}
+
+.drawerBackdrop[data-ending-style],
+.dialogBackdrop[data-ending-style] {
+  pointer-events: none;
+}
+
+/* ── Viewports ── */
+.drawerViewport,
+.dialogViewport {
+  position: fixed;
+  inset: 0;
+  z-index: 66;
+  display: flex;
+  box-sizing: border-box;
+}
+
+.drawerViewport {
+  align-items: flex-end;
+  justify-content: center;
+  padding: 0;
+}
+
+.dialogViewportCenter {
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+}
+
+.dialogViewportSide {
+  align-items: stretch;
+  justify-content: flex-end;
+  padding: 0;
+}
+
+.drawerViewport[data-ending-style],
+.dialogViewport[data-ending-style] {
+  pointer-events: none;
+}
+
+/* ── Mobile iOS Bottom Sheet Popup ── */
+.drawerPopup {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 100%;
+  max-height: calc(100dvh - env(safe-area-inset-top, 0px) - 24px);
+  color: var(--sheet-ink);
+  background: var(--sheet-surface);
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: 28px 28px 0 0;
+  box-shadow:
+    inset 0 1px 0 var(--sheet-specular-top),
+    0 -0.5px 0 rgba(29, 29, 31, 0.06),
+    0 -10px 32px -6px rgba(0, 0, 0, 0.12);
+  box-sizing: border-box;
+  outline: none;
+  transform: translateY(var(--drawer-swipe-movement-y, 0px));
+  transition: transform calc(500ms * var(--drawer-swipe-strength, 1)) var(--sheet-curve);
+  will-change: transform;
+}
+
+/* Over-drag bottom bleed so upward rubber-banding never exposes a seam */
+.drawerPopup::after {
+  content: '';
+  position: absolute;
+  left: -1px;
+  right: -1px;
+  top: calc(100% - 1px);
+  height: 120px;
+  background: var(--sheet-surface);
+  pointer-events: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  .drawerPopup {
+    box-shadow:
+      inset 0 1px 0 var(--sheet-specular-top),
+      0 -0.5px 0 rgba(255, 255, 255, 0.08),
+      0 -12px 36px -6px rgba(0, 0, 0, 0.62);
+  }
+}
+
+.drawerPopup[data-swiping] {
+  user-select: none;
+  -webkit-user-select: none;
+  transition: none;
+}
+
+.drawerPopup[data-starting-style],
+.drawerPopup[data-ending-style] {
+  transform: translateY(100%);
+}
+
+.drawerPopup[data-ending-style] {
+  pointer-events: none;
+}
+
+.drawerPopup:focus-visible,
+.dialogPopup:focus-visible {
+  outline: 2px solid var(--sheet-accent);
+  outline-offset: -2px;
+}
+
+/* ── Grabber Pill (Mobile Only) ── */
+.grabberBar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 10px 0 6px;
+  touch-action: pan-x;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.drawerPopup[data-swiping] .grabberBar {
+  cursor: grabbing;
+}
+
+.drawerPopup[data-busy] .grabberBar {
+  cursor: default;
+}
+
+.grabberPill {
+  display: block;
+  width: 36px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--sheet-grabber);
+  transition: opacity 160ms ease-out;
+}
+
+.drawerPopup[data-busy] .grabberPill {
+  opacity: 0.4;
+}
+
+/* ── Desktop Dialog Popup (Center Modal & Right Side Sheet) ── */
+.dialogPopup {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: var(--sheet-ink);
+  background: var(--sheet-surface);
+  border: 1px solid transparent;
+  box-sizing: border-box;
+  outline: none;
+}
+
+.dialogPopupCenter {
+  max-height: calc(100dvh - 48px);
+  border-radius: 24px;
+  box-shadow:
+    inset 0 1px 0 var(--sheet-specular-top),
+    0 0 0 0.5px rgba(29, 29, 31, 0.07),
+    0 16px 44px -8px rgba(0, 0, 0, 0.14),
+    0 4px 12px rgba(0, 0, 0, 0.05);
+  opacity: 1;
+  transform: scale(1) translateY(0);
+  transition:
+    transform 240ms var(--sheet-curve),
+    opacity 180ms ease-out;
+  will-change: transform, opacity;
+}
+
+.dialogPopupCenter[data-size='sm'] {
+  width: min(420px, calc(100vw - 32px));
+}
+
+.dialogPopupCenter[data-size='md'] {
+  width: min(520px, calc(100vw - 32px));
+}
+
+.dialogPopupCenter[data-size='lg'] {
+  width: min(640px, calc(100vw - 32px));
+}
+
+.dialogPopupCenter[data-starting-style],
+.dialogPopupCenter[data-ending-style] {
+  opacity: 0;
+  transform: scale(0.96) translateY(4px);
+}
+
+.dialogPopupSide {
+  width: min(540px, 92vw);
+  height: 100dvh;
+  max-height: 100dvh;
+  border-radius: 24px 0 0 24px;
+  border-right: 0;
+  border-top: 0;
+  border-bottom: 0;
+  box-shadow:
+    inset 0 1px 0 var(--sheet-specular-top),
+    -0.5px 0 0 rgba(29, 29, 31, 0.07),
+    -12px 0 36px -6px rgba(0, 0, 0, 0.12);
+  opacity: 1;
+  transform: translateX(0);
+  transition:
+    transform 320ms var(--sheet-curve),
+    opacity 180ms ease-out;
+  will-change: transform, opacity;
+}
+
+.dialogPopupSide[data-size='sm'] {
+  width: min(440px, 92vw);
+}
+
+.dialogPopupSide[data-size='md'] {
+  width: min(540px, 92vw);
+}
+
+.dialogPopupSide[data-size='lg'] {
+  width: min(640px, 92vw);
+}
+
+.dialogPopupSide[data-starting-style],
+.dialogPopupSide[data-ending-style] {
+  opacity: 0.96;
+  transform: translateX(100%);
+}
+
+.dialogPopup[data-ending-style] {
+  pointer-events: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  .dialogPopupCenter {
+    box-shadow:
+      inset 0 1px 0 var(--sheet-specular-top),
+      0 0 0 0.5px rgba(255, 255, 255, 0.1),
+      0 20px 52px -8px rgba(0, 0, 0, 0.68),
+      0 4px 14px rgba(0, 0, 0, 0.42);
+  }
+
+  .dialogPopupSide {
+    box-shadow:
+      inset 0 1px 0 var(--sheet-specular-top),
+      -0.5px 0 0 rgba(255, 255, 255, 0.1),
+      -16px 0 44px -6px rgba(0, 0, 0, 0.64);
+  }
+}
+
+/* ── Header, Title, Description & Close Button ── */
+.header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+  padding: 22px 22px 14px;
+}
+
+.drawerPopup .header {
+  padding-top: 8px;
+}
+
+.headerText {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  color: var(--sheet-ink);
+  word-break: break-word;
+}
+
+.description {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--sheet-ink-2);
+  word-break: break-word;
+}
+
+/* 44x44px hit target with refined 30x30px visual monochrome close pill */
+.closeButton {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  margin: -7px -7px -7px 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--sheet-ink-2);
+  border-radius: 999px;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms ease-out;
+}
+
+.closeButton::before {
+  content: '';
+  position: absolute;
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  background: var(--sheet-cancel-bg);
+  border: 1px solid transparent;
+  transition: background-color 140ms ease-out;
+}
+
+.closeButton > * {
+  position: relative;
+  z-index: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .closeButton:not(:disabled):hover {
+    color: var(--sheet-ink);
+  }
+
+  .closeButton:not(:disabled):hover::before {
+    background: var(--sheet-cancel-hover);
+  }
+}
+
+.closeButton:not(:disabled):active {
+  transform: scale(0.94);
+}
+
+.closeButton:focus-visible {
+  outline: 2px solid var(--sheet-accent);
+  outline-offset: -4px;
+}
+
+.closeButton:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+/* ── Scrollable Body ── */
+.body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 2px 22px 22px;
+}
+
+.bodyNoHeader {
+  padding-top: 22px;
+}
+
+.drawerPopup .bodyNoHeader {
+  padding-top: 8px;
+}
+
+.drawerPopup .bodyStandalone {
+  padding-bottom: calc(22px + env(safe-area-inset-bottom, 0px));
+}
+
+.bodyWithFooter {
+  padding-bottom: 16px;
+}
+
+/* ── Sticky Footer ── */
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-shrink: 0;
+  padding: 14px 22px 22px;
+  border-top: 0.5px solid var(--sheet-border);
+}
+
+.footerCompact {
+  padding-top: 6px;
+  border-top-color: transparent;
+}
+
+.drawerPopup .footer {
+  padding: 14px 22px calc(16px + env(safe-area-inset-bottom, 0px));
+}
+
+.drawerPopup .footerCompact {
+  padding-top: 4px;
+}
+
+/* ── ConfirmSheet Standardized Actions ── */
+.confirmBody {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.confirmActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  width: 100%;
+}
+
+.confirmCancelButton,
+.confirmActionButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 40px;
+  min-width: 88px;
+  padding: 0 20px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    transform 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 140ms ease-out,
+    opacity 140ms ease-out;
+}
+
+.confirmCancelButton {
+  background: var(--sheet-cancel-bg);
+  color: var(--sheet-ink);
+}
+
+.confirmActionButton {
+  font-weight: 600;
+  color: var(--sheet-on-accent);
+}
+
+.confirmPrimary {
+  background: var(--sheet-accent-fill);
+  color: var(--sheet-on-accent);
+}
+
+.confirmDanger {
+  background: var(--sheet-danger-fill);
+  color: var(--sheet-on-danger);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .confirmCancelButton:not(:disabled):hover {
+    background: var(--sheet-cancel-hover);
+  }
+
+  .confirmPrimary:not(:disabled):hover {
+    background: var(--sheet-accent-hover);
+  }
+
+  .confirmDanger:not(:disabled):hover {
+    background: var(--sheet-danger-hover);
+  }
+}
+
+.confirmCancelButton:not(:disabled):active,
+.confirmActionButton:not(:disabled):active {
+  transform: scale(0.97);
+}
+
+.confirmCancelButton:focus-visible,
+.confirmActionButton:focus-visible {
+  outline: 2px solid var(--sheet-accent);
+  outline-offset: 2px;
+}
+
+.confirmCancelButton:disabled,
+.confirmActionButton:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.drawerPopup .confirmActions {
+  flex-direction: column-reverse;
+  gap: 10px;
+}
+
+.drawerPopup .confirmCancelButton,
+.drawerPopup .confirmActionButton {
+  width: 100%;
+  min-height: 48px;
+  border-radius: 999px;
+  font-size: 16px;
+}
+
+/* ── Visually Hidden Accessibility Text ── */
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ── Reduced Transparency Fallback ── */
+@media (prefers-reduced-transparency: reduce) {
+  .drawerPopup,
+  .dialogPopup {
+    background: var(--sheet-solid);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .drawerPopup::after {
+    background: var(--sheet-solid);
+  }
+}
+
+/* ── Increased Contrast Support ── */
+@media (prefers-contrast: more) {
+  .drawerPopup,
+  .dialogPopupCenter,
+  .dialogPopupSide {
+    border-color: var(--hair-strong, rgba(29, 29, 31, 0.24));
+  }
+}
+
+/* ── Reduced Motion (Opacity-Only Fallback; Keeps 1:1 Direct Touch Tracking) ── */
+@media (prefers-reduced-motion: reduce) {
+  .drawerBackdrop,
+  .dialogBackdrop {
+    transition: opacity 150ms ease-out;
+  }
+
+  .drawerPopup {
+    transition: opacity 150ms ease-out;
+    will-change: opacity;
+  }
+
+  .drawerPopup[data-starting-style],
+  .drawerPopup[data-ending-style] {
+    transform: translateY(0);
+    opacity: 0;
+  }
+
+  .dialogPopupCenter,
+  .dialogPopupSide {
+    transition: opacity 150ms ease-out;
+    will-change: opacity;
+  }
+
+  .dialogPopupCenter[data-starting-style],
+  .dialogPopupCenter[data-ending-style],
+  .dialogPopupSide[data-starting-style],
+  .dialogPopupSide[data-ending-style] {
+    transform: none;
+    opacity: 0;
+  }
+
+  .closeButton,
+  .confirmCancelButton,
+  .confirmActionButton {
+    transition: background-color 140ms ease-out, opacity 140ms ease-out;
+  }
+
+  .closeButton:not(:disabled):active,
+  .confirmCancelButton:not(:disabled):active,
+  .confirmActionButton:not(:disabled):active {
+    transform: none;
+  }
+}
+
+/* ── Forced Colors / High Contrast Accessibility ── */
+@media (forced-colors: active) {
+  .drawerPopup,
+  .dialogPopup {
+    background: Canvas;
+    color: CanvasText;
+    border: 1px solid CanvasText;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .drawerPopup::after {
+    display: none;
+  }
+
+  .grabberPill {
+    background: CanvasText;
+  }
+
+  .closeButton::before,
+  .confirmCancelButton,
+  .confirmActionButton {
+    border: 1px solid ButtonText;
+  }
+}

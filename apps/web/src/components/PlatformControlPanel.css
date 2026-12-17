@@ -1,0 +1,416 @@
+@layer reset, tokens, base, primitives, components, pages, overrides;
+
+@layer components {
+  .platform-control {
+    margin-top: 0;
+    padding-top: 0;
+    border-top: 0;
+    display: grid;
+    gap: 14px;
+    min-width: 0;
+  }
+
+  .platform-control-head {
+    margin-bottom: 0;
+    align-items: center;
+  }
+
+  .platform-control-title-row,
+  .platform-pause-head {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .platform-info-trigger {
+    margin-block: -8px;
+  }
+
+  /* Optical alignment: 2px tighter padding on leading-icon side */
+  .platform-icon-btn {
+    padding-inline-start: 12px;
+    padding-inline-end: 14px;
+  }
+
+  .platform-alert-banner {
+    margin: 0;
+    padding: 10px 14px;
+    border-radius: var(--r-sm, 10px);
+    background: var(--danger-soft);
+    border: 0.5px solid var(--hair);
+    color: var(--danger);
+    font-size: var(--text-sm, 15px);
+    line-height: 1.45;
+  }
+
+  .platform-status-note {
+    margin: 0;
+    padding: 10px 14px;
+    border-radius: var(--r-sm, 10px);
+    background: var(--fill);
+    border: 0.5px solid var(--hair);
+    color: var(--ink);
+    font-size: var(--text-sm, 15px);
+    line-height: 1.45;
+  }
+
+  /* ── Policy Grouped Card (Opaque Apple Surface + 0.5px Hairlines) ── */
+  .platform-policy-group {
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .platform-policy-metrics-block {
+    padding: 0;
+  }
+
+  .platform-policy-summary {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    margin: 0;
+    padding: 0;
+  }
+
+  .platform-policy-metric {
+    display: grid;
+    gap: 4px;
+    align-content: start;
+    padding: 14px 16px;
+    border-bottom: 0;
+    min-width: 0;
+    position: relative;
+  }
+
+  .platform-policy-metric + .platform-policy-metric::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 12px;
+    bottom: 12px;
+    width: 0.5px;
+    background: var(--hair);
+    pointer-events: none;
+  }
+
+  .platform-policy-summary dt {
+    color: var(--ink-2);
+    font-size: var(--text-caption, 13px);
+    font-weight: 500;
+    line-height: 1.35;
+  }
+
+  .platform-policy-summary dd {
+    margin: 0;
+    text-align: left;
+    font-size: 22px;
+    font-weight: 500;
+    line-height: 1.2;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .platform-policy-form-block {
+    display: grid;
+    gap: 10px;
+  }
+
+  .platform-policy-form,
+  .platform-target-search {
+    display: flex;
+    align-items: flex-end;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin: 0;
+  }
+
+  .platform-policy-form .field,
+  .platform-policy-form .management-field,
+  .platform-target-search .field,
+  .platform-target-search .management-field {
+    flex: 1 1 180px;
+    min-width: 0;
+  }
+
+  .platform-policy-form > .btn,
+  .platform-target-search > .btn,
+  .platform-policy-submit,
+  .platform-search-submit {
+    min-height: 44px;
+    flex-shrink: 0;
+  }
+
+  .platform-validation-error {
+    margin: 0;
+  }
+
+  .platform-policy-footnote {
+    margin: 0;
+    padding: 0 4px;
+    font-size: var(--text-caption, 13px);
+    line-height: 1.45;
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ── Pause Target Rules Section ── */
+  .platform-pause {
+    margin-top: 6px;
+    padding-top: 18px;
+    border-top: 0.5px solid var(--hair);
+    display: grid;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .platform-pause h3 {
+    margin: 0;
+    font-size: var(--text-card, 17px);
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--ink);
+  }
+
+  .platform-search-box {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 44px;
+    padding: 0 12px;
+    border-radius: var(--r-sm, 10px);
+    background: var(--surface-elevated);
+    border: 0.5px solid var(--hair);
+    color: var(--ink-3);
+    transition:
+      border-color var(--motion-fast, 180ms) var(--ease-out, ease-out),
+      background-color var(--motion-fast, 180ms) var(--ease-out, ease-out),
+      box-shadow var(--motion-fast, 180ms) var(--ease-out, ease-out);
+  }
+
+  .platform-search-box:focus-within {
+    background: var(--surface-elevated);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+
+  .platform-search-box:has(input:disabled) {
+    background: var(--fill);
+    color: var(--ink-3);
+  }
+
+  .platform-search-icon {
+    flex-shrink: 0;
+    color: var(--ink-3);
+  }
+
+  .field .platform-search-box input {
+    width: 100%;
+    min-width: 0;
+    min-height: 42px;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    color: var(--ink);
+    font-size: var(--text-body, 16px);
+    line-height: 1.4;
+  }
+
+  .field .platform-search-box input:focus,
+  .field .platform-search-box input:focus-visible {
+    outline: none;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  .field .platform-search-box input:disabled {
+    background: transparent;
+    color: var(--ink-3);
+  }
+
+  .platform-target-meta {
+    display: block;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .platform-target-id {
+    display: block;
+    margin-top: 2px;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs, 12px);
+    line-height: 1.35;
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+
+  .platform-target-pause {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  /* ── ConfirmSheet Local Target Summary & Consent Row ── */
+  .platform-sheet-target {
+    padding: 12px 14px;
+    border-radius: var(--r-lg, 14px);
+    background: var(--surface);
+    border: 0.5px solid var(--hair);
+    min-width: 0;
+  }
+
+  .platform-sheet-target strong {
+    display: block;
+    font-size: var(--text-body, 16px);
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  .platform-sheet-target-meta {
+    display: block;
+    margin-top: 2px;
+    font-size: var(--text-caption, 13px);
+    line-height: 1.4;
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .platform-pause-consent {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    min-height: 44px;
+    padding: 12px 14px;
+    border-radius: var(--r-lg, 14px);
+    background: var(--surface);
+    border: 0.5px solid var(--hair);
+    font-size: var(--text-sm, 15px);
+    line-height: 1.45;
+    color: var(--ink);
+    cursor: pointer;
+    touch-action: manipulation;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    transition: background-color var(--motion-fast, 180ms) var(--ease-out, ease-out);
+  }
+
+  .platform-pause-consent input {
+    width: 20px;
+    height: 20px;
+    margin: 1px 0 0;
+    flex-shrink: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  .platform-pause-consent:has(input:disabled) {
+    opacity: 0.56;
+    cursor: not-allowed;
+  }
+
+  .platform-pause-consent:has(input:disabled) input {
+    cursor: not-allowed;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .platform-pause-consent:not(:has(input:disabled)):hover {
+      background: var(--fill-2);
+    }
+  }
+
+  @media (max-width: 760px) {
+    .platform-policy-summary {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .platform-policy-metric {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 16px;
+    }
+
+    .platform-policy-metric + .platform-policy-metric::before {
+      left: 16px;
+      right: 0;
+      top: 0;
+      bottom: auto;
+      width: auto;
+      height: 0.5px;
+    }
+
+    .platform-policy-summary dd {
+      font-size: 20px;
+      text-align: right;
+    }
+
+    .platform-policy-form,
+    .platform-target-search {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .platform-policy-form .field,
+    .platform-policy-form .management-field,
+    .platform-target-search .field,
+    .platform-target-search .management-field {
+      flex: 1 1 auto;
+    }
+
+    .platform-policy-form input,
+    .platform-target-search input,
+    .field .platform-search-box input {
+      font-size: max(16px, 1rem);
+    }
+
+    .platform-policy-submit,
+    .platform-search-submit {
+      width: 100%;
+      min-height: 44px;
+    }
+
+    .platform-icon-btn,
+    .platform-target-pause {
+      min-height: 44px;
+    }
+  }
+
+  @media (pointer: coarse) {
+    .platform-icon-btn,
+    .platform-policy-submit,
+    .platform-search-submit,
+    .platform-target-pause,
+    .platform-pause-consent {
+      min-height: 44px;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .platform-search-box,
+    .platform-pause-consent {
+      transition-duration: 120ms;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .platform-alert-banner,
+    .platform-search-box,
+    .platform-status-note,
+    .platform-sheet-target,
+    .platform-pause-consent {
+      border: 1px solid CanvasText;
+    }
+
+    .platform-policy-metric + .platform-policy-metric::before {
+      background: GrayText;
+    }
+  }
+}

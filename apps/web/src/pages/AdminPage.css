@@ -1,0 +1,877 @@
+/* Papervane · AdminPage — Pure Monochrome iOS 26 / macOS 26 */
+@layer reset, tokens, base, primitives, components, pages, overrides;
+
+@layer pages {
+  .admin-page {
+    max-width: 1120px;
+    padding-bottom: var(--space-7, 32px);
+  }
+
+  /* ── Subtle Desktop Back Link (Hidden <= 760px where App.tsx renders floating glass back pill) ── */
+  .admin-back-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 34px;
+    padding: 0 12px 0 8px;
+    margin: 0 0 6px -8px;
+    border-radius: var(--r-pill, 999px);
+    color: var(--ink-2);
+    font-size: var(--text-caption, 13px);
+    font-weight: 500;
+    line-height: 1.25;
+    text-decoration: none;
+    touch-action: manipulation;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    transition:
+      background-color var(--motion-fast, 180ms) var(--ease-out),
+      color var(--motion-fast, 180ms) var(--ease-out),
+      transform var(--motion-press, 140ms) var(--ease-out);
+  }
+
+  .admin-back-link:active {
+    background-color: var(--fill);
+    color: var(--ink);
+    transform: scale(0.97);
+  }
+
+  .admin-back-link:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  /* ── Apple Left-Aligned Header + Segmented View Switcher ── */
+  .admin-header {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    margin-bottom: var(--space-6, 24px);
+  }
+
+  .admin-header .page-header {
+    align-items: center;
+    min-height: 44px;
+    margin-bottom: 0;
+  }
+
+  .admin-header .page-header h1 {
+    margin-bottom: 0;
+  }
+
+  .admin-refresh-btn {
+    min-height: 40px;
+    padding: 0 16px 0 13px;
+    border-radius: var(--r-pill, 999px);
+    background: var(--surface);
+    color: var(--ink);
+    box-shadow: var(--card-rim);
+    font-size: var(--text-caption, 13px);
+  }
+
+  .admin-nav-wrap {
+    width: 100%;
+    max-width: 440px;
+  }
+
+  /* ── View Stack & Interruptible View Transition ── */
+  .admin-stack {
+    display: grid;
+    gap: var(--space-6, 24px);
+  }
+
+  .admin-page .workspace-code-panel {
+    margin-bottom: 0;
+  }
+
+  .admin-view-panel {
+    opacity: 1;
+    transform: translateY(0);
+    transition:
+      opacity var(--motion-fast, 180ms) var(--ease-out),
+      transform var(--motion-fast, 180ms) var(--ease-out);
+  }
+
+  @starting-style {
+    .admin-view-panel {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+  }
+
+  .admin-section {
+    min-width: 0;
+  }
+
+  .admin-group-note {
+    font-size: var(--text-caption, 13px);
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ── Platform & Delivery Counts (Crisp 0.5px Hairline Grid) ── */
+  .platform-counts,
+  .delivery-counts {
+    display: grid;
+    gap: 0;
+    margin: 0;
+    padding: 0;
+  }
+
+  .platform-counts {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+
+  .delivery-counts {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+
+  .admin-stat-cell {
+    position: relative;
+    display: grid;
+    gap: 6px;
+    align-content: start;
+    padding: 18px 20px;
+    min-width: 0;
+  }
+
+  .platform-counts > .admin-stat-cell + .admin-stat-cell::before,
+  .delivery-counts > .admin-stat-cell + .admin-stat-cell::before {
+    content: '';
+    position: absolute;
+    inset-inline-start: 0;
+    top: 16px;
+    bottom: 16px;
+    width: 0.5px;
+    background: var(--hair);
+    pointer-events: none;
+  }
+
+  .admin-stat-cell dt {
+    margin: 0;
+    font-size: var(--text-caption, 13px);
+    font-weight: 400;
+    color: var(--ink-2);
+    line-height: 1.35;
+  }
+
+  .admin-stat-cell dd {
+    margin: 0;
+    text-align: left;
+    font-size: 28px;
+    font-weight: 600;
+    line-height: 1.1;
+    letter-spacing: -0.025em;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ── Native <details> Disclosure inside Opaque GroupedList ── */
+  .admin-disclosure {
+    interpolate-size: allow-keywords;
+    min-width: 0;
+  }
+
+  .admin-disclosure::details-content {
+    block-size: 0;
+    opacity: 0;
+    overflow: clip;
+    transition:
+      block-size 260ms var(--ease-out),
+      opacity 200ms ease-out,
+      content-visibility 260ms allow-discrete;
+  }
+
+  .admin-disclosure[open]::details-content {
+    block-size: auto;
+    opacity: 1;
+  }
+
+  .admin-disclosure-summary {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3, 12px);
+    width: 100%;
+    min-height: 54px;
+    padding: 12px 16px 12px 18px;
+    margin: 0;
+    list-style: none;
+    cursor: pointer;
+    color: var(--ink);
+    font-size: var(--text-body, 16px);
+    font-weight: 500;
+    line-height: 1.38;
+    text-align: start;
+    box-sizing: border-box;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+    transition: background-color var(--motion-press, 140ms) ease-out;
+  }
+
+  .admin-disclosure-summary::-webkit-details-marker,
+  .admin-disclosure-summary::marker {
+    display: none;
+    content: '';
+  }
+
+  .admin-disclosure-summary:active {
+    background-color: var(--fill);
+  }
+
+  .admin-disclosure-summary:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  .admin-disclosure:first-child > .admin-disclosure-summary:focus-visible {
+    border-start-start-radius: var(--r-card, 20px);
+    border-start-end-radius: var(--r-card, 20px);
+  }
+
+  .admin-disclosure:last-child:not([open]) > .admin-disclosure-summary:focus-visible {
+    border-end-start-radius: var(--r-card, 20px);
+    border-end-end-radius: var(--r-card, 20px);
+  }
+
+  .admin-disclosure-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    flex-shrink: 0;
+    color: var(--ink-2);
+  }
+
+  .admin-disclosure-chevron {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-inline-start: auto;
+    flex-shrink: 0;
+    color: var(--ink-3);
+    transform: rotate(0deg);
+    transition:
+      transform 220ms var(--ease-out),
+      color var(--motion-press, 140ms) ease-out;
+  }
+
+  .admin-disclosure[open] > .admin-disclosure-summary .admin-disclosure-chevron {
+    transform: rotate(90deg);
+    color: var(--ink-2);
+  }
+
+  .admin-disclosure-body {
+    padding: 18px;
+    border-top: 0.5px solid var(--hair);
+    display: grid;
+    gap: 20px;
+    min-width: 0;
+    opacity: 1;
+    transform: translateY(0);
+    transition:
+      opacity 200ms ease-out,
+      transform 220ms var(--ease-out);
+  }
+
+  @starting-style {
+    .admin-disclosure[open] > .admin-disclosure-body {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
+  }
+
+  .admin-disclosure-body > section {
+    margin-top: 0;
+    padding-top: 0;
+    border-top: 0;
+    min-width: 0;
+  }
+
+  .admin-disclosure-body > section + section {
+    padding-top: 20px;
+    border-top: 0.5px solid var(--hair);
+  }
+
+  /* ── Errors & Audit Inset Rows ── */
+  .admin-list-row.platform-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: 10px 20px;
+    padding: 14px 18px;
+  }
+
+  .platform-row-main {
+    flex: 1 1 200px;
+    min-width: 0;
+    display: grid;
+    gap: 3px;
+    overflow-wrap: anywhere;
+  }
+
+  .platform-row-main strong {
+    font-size: var(--text-body, 16px);
+    font-weight: 500;
+    line-height: 1.38;
+    color: var(--ink);
+  }
+
+  .platform-row-main span,
+  .platform-row-main small {
+    font-size: var(--text-caption, 13px);
+    color: var(--ink-2);
+    line-height: 1.45;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .platform-row-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    font-size: var(--text-caption, 13px);
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .platform-row-meta code {
+    padding: 3px 9px;
+    border-radius: var(--r-pill, 999px);
+    background: var(--surface-elevated);
+    box-shadow: 0 0 0 0.5px var(--hair);
+    font-family: var(--font-mono);
+    font-size: var(--text-xs, 12px);
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  .admin-muted-code {
+    color: var(--ink-2);
+  }
+
+  .admin-audit-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .admin-audit-row {
+    position: relative;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    padding: 14px 18px;
+  }
+
+  .admin-audit-row + .admin-audit-row::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    inset-inline-start: 18px;
+    inset-inline-end: 0;
+    height: 0.5px;
+    background: var(--hair);
+    pointer-events: none;
+  }
+
+  .admin-audit-row time {
+    font-size: var(--text-caption, 13px);
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  /* ── Shared Flattened Telemetry & Alert Panel Base Styles (Single-Layer Matte) ── */
+  .admin-page .platform-telemetry,
+  .admin-page .alert-notifications {
+    display: grid;
+    gap: 18px;
+    min-width: 0;
+    margin-bottom: 0;
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  .admin-page .telemetry-section {
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    display: grid;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .admin-page .telemetry-section + .telemetry-section {
+    padding-top: 16px;
+    border-top: 0.5px solid var(--hair);
+  }
+
+  .admin-page .telemetry-section .section-heading {
+    margin: 0;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+  }
+
+  .admin-page .telemetry-section h3 {
+    margin: 0;
+    font-size: var(--text-body, 16px);
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  /* Neutral empty / no-observation banner (zero false-alarm amber tint) */
+  .admin-page .telemetry-empty {
+    margin: 0;
+    padding: 12px 14px;
+    border-radius: var(--r-md, 12px);
+    background: var(--surface-elevated);
+    border: 0.5px solid var(--hair);
+    color: var(--ink-2);
+    font-size: var(--text-sm, 15px);
+    line-height: 1.5;
+  }
+
+  .admin-page .operational-alerts,
+  .admin-page .collector-instances,
+  .admin-page .notification-history {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 0;
+    border-radius: var(--r-lg, 14px);
+    background: var(--surface-elevated);
+    border: 0.5px solid var(--hair);
+    overflow: hidden;
+  }
+
+  .admin-page .operational-alerts > li,
+  .admin-page .collector-instances > li {
+    position: relative;
+    padding: 12px 14px;
+    background: transparent;
+    box-shadow: none;
+    border-radius: 0;
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .admin-page .collector-instances > li {
+    gap: 10px;
+  }
+
+  .admin-page .operational-alerts > li + li::before,
+  .admin-page .collector-instances > li + li::before,
+  .admin-page .notification-history > li + li::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    inset-inline-start: 14px;
+    inset-inline-end: 0;
+    height: 0.5px;
+    background: var(--hair);
+    pointer-events: none;
+  }
+
+  .admin-page .operational-alerts > li p,
+  .admin-page .operational-alerts > li small {
+    margin: 0;
+    font-size: var(--text-caption, 13px);
+    color: var(--ink-2);
+    line-height: 1.5;
+  }
+
+  .admin-page .collector-identity {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+  }
+
+  .admin-page .collector-identity strong {
+    font-size: var(--text-sm, 15px);
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .admin-page .collector-identity > span:not(.status-badge) {
+    font-size: var(--text-caption, 13px);
+    color: var(--ink-2);
+  }
+
+  .admin-page .telemetry-times,
+  .admin-page .telemetry-metrics {
+    display: grid;
+    margin: 0;
+  }
+
+  .admin-page .telemetry-times {
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px 16px;
+  }
+
+  .admin-page .telemetry-metrics {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0;
+    border-radius: var(--r-lg, 14px);
+    background: var(--surface-elevated);
+    border: 0.5px solid var(--hair);
+    overflow: hidden;
+  }
+
+  .admin-page .telemetry-metrics > div {
+    position: relative;
+    display: grid;
+    gap: 4px;
+    align-content: start;
+    padding: 13px 16px;
+    min-width: 0;
+  }
+
+  .admin-page .telemetry-metrics > div + div::before {
+    content: '';
+    position: absolute;
+    inset-inline-start: 0;
+    top: 12px;
+    bottom: 12px;
+    width: 0.5px;
+    background: var(--hair);
+    pointer-events: none;
+  }
+
+  .admin-page .telemetry-times dt,
+  .admin-page .telemetry-metrics dt {
+    margin: 0;
+    font-size: var(--text-xs, 12px);
+    color: var(--ink-2);
+    line-height: 1.35;
+  }
+
+  .admin-page .telemetry-times dd,
+  .admin-page .telemetry-metrics dd {
+    margin: 2px 0 0;
+    font-size: var(--text-sm, 15px);
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+
+  .admin-page .telemetry-metrics dd:not(.metric-note) {
+    font-size: 22px;
+    font-weight: 600;
+    line-height: 1.15;
+  }
+
+  .admin-page .telemetry-metrics dd.notification-scan-time {
+    font-size: var(--text-sm, 15px);
+    font-weight: 500;
+  }
+
+  .admin-page .telemetry-metrics .metric-note {
+    font-size: var(--text-xs, 12px);
+    color: var(--ink-2);
+    line-height: 1.4;
+  }
+
+  .admin-page .telemetry-error {
+    margin: 0;
+    padding: 9px 12px;
+    border-radius: var(--r-sm, 10px);
+    background: var(--danger-soft);
+    color: var(--danger);
+    font-size: var(--text-caption, 13px);
+  }
+
+  .admin-page .notification-state {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 14px;
+    align-items: center;
+  }
+
+  .admin-page .notification-history > li {
+    position: relative;
+    padding: 12px 14px;
+    background: transparent;
+    border-radius: 0;
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+  }
+
+  .admin-page .notification-history > li > div {
+    display: grid;
+    gap: 3px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .admin-page .notification-history > li time,
+  .admin-page .notification-history > li small {
+    font-size: var(--text-xs, 12px);
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ── Fine-Pointer Hover Only ── */
+  @media (hover: hover) and (pointer: fine) {
+    .admin-back-link:hover {
+      background-color: var(--fill);
+      color: var(--ink);
+    }
+
+    .admin-refresh-btn:not(:disabled):hover {
+      background-color: var(--surface-hover);
+    }
+
+    .admin-disclosure-summary:hover {
+      background-color: var(--fill);
+    }
+
+    .admin-disclosure-summary:active {
+      background-color: var(--fill-2);
+    }
+
+    .admin-disclosure-summary:hover .admin-disclosure-chevron {
+      color: var(--ink-2);
+    }
+  }
+
+  /* ── Dark Mode Inset Surfaces & Elevated Chips ── */
+  @media (prefers-color-scheme: dark) {
+    .admin-page .telemetry-empty,
+    .admin-page .operational-alerts,
+    .admin-page .collector-instances,
+    .admin-page .notification-history,
+    .admin-page .telemetry-metrics {
+      background: #0e0e10;
+    }
+
+    .platform-row-meta code {
+      background: #242428;
+      box-shadow:
+        inset 0 0.5px 0 rgba(255, 255, 255, 0.08),
+        0 0 0 0.5px var(--hair);
+    }
+  }
+
+  /* ── Tablet (761px – 900px) ── */
+  @media (min-width: 761px) and (max-width: 900px) {
+    .delivery-counts {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .delivery-counts > .admin-stat-cell + .admin-stat-cell::before {
+      display: none;
+    }
+
+    .delivery-counts > .admin-stat-cell:not(:nth-child(3n + 1)) {
+      border-inline-start: 0.5px solid var(--hair);
+    }
+
+    .delivery-counts > .admin-stat-cell:nth-child(n + 4) {
+      border-top: 0.5px solid var(--hair);
+    }
+  }
+
+  /* ── Mobile (<= 760px) ── */
+  @media (max-width: 760px) {
+    .admin-back-link {
+      display: none;
+    }
+
+    .admin-header {
+      gap: 12px;
+      margin-bottom: var(--space-5, 20px);
+    }
+
+    .admin-refresh-btn {
+      min-height: 44px;
+    }
+
+    .admin-nav-wrap {
+      max-width: none;
+    }
+
+    .admin-stack {
+      gap: var(--space-5, 20px);
+    }
+
+    /* 5-item platform-counts: balanced 2x2 grid + full-width 5th summary row (zero orphan void) */
+    .platform-counts,
+    .delivery-counts {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .platform-counts > .admin-stat-cell + .admin-stat-cell::before,
+    .delivery-counts > .admin-stat-cell + .admin-stat-cell::before {
+      display: none;
+    }
+
+    .platform-counts > .admin-stat-cell,
+    .delivery-counts > .admin-stat-cell {
+      padding: 14px 16px;
+      border-inline-start: 0;
+      border-top: 0.5px solid var(--hair);
+    }
+
+    .platform-counts > .admin-stat-cell:nth-child(-n + 2),
+    .delivery-counts > .admin-stat-cell:nth-child(-n + 2) {
+      border-top: 0;
+    }
+
+    .platform-counts > .admin-stat-cell:nth-child(even),
+    .delivery-counts > .admin-stat-cell:nth-child(even) {
+      border-inline-start: 0.5px solid var(--hair);
+    }
+
+    .platform-counts > .admin-stat-cell:last-child:nth-child(odd) {
+      grid-column: 1 / -1;
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      border-inline-start: 0;
+    }
+
+    .admin-stat-cell dd {
+      font-size: 24px;
+    }
+
+    .admin-disclosure-body {
+      padding: 14px 12px 16px;
+      gap: 16px;
+    }
+
+    .admin-disclosure-body > section + section {
+      padding-top: 16px;
+    }
+
+    .admin-list-row.platform-row,
+    .admin-audit-row {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
+    }
+
+    .admin-audit-row time {
+      align-self: flex-start;
+    }
+
+    /* Clean single-column inset rows for 3-item telemetry-metrics (eliminates 2-col orphan collision) */
+    .admin-page .telemetry-metrics {
+      grid-template-columns: 1fr;
+    }
+
+    .admin-page .telemetry-metrics > div + div::before {
+      top: 0;
+      bottom: auto;
+      inset-inline-start: 14px;
+      inset-inline-end: 0;
+      width: auto;
+      height: 0.5px;
+    }
+
+    .admin-page .telemetry-times {
+      grid-template-columns: 1fr;
+      gap: 8px;
+    }
+  }
+
+  /* ── Reduced Motion ── */
+  @media (prefers-reduced-motion: reduce) {
+    .admin-back-link {
+      transition: background-color 120ms ease-out, color 120ms ease-out;
+    }
+
+    .admin-back-link:active {
+      transform: none;
+    }
+
+    .admin-view-panel {
+      transition: opacity 120ms ease-out;
+    }
+
+    @starting-style {
+      .admin-view-panel {
+        opacity: 0;
+        transform: none;
+      }
+    }
+
+    .admin-disclosure::details-content {
+      transition:
+        opacity 140ms ease-out,
+        content-visibility 140ms allow-discrete;
+    }
+
+    .admin-disclosure-chevron {
+      transition: color 120ms ease-out;
+    }
+
+    .admin-disclosure-body {
+      transition: opacity 140ms ease-out;
+    }
+
+    @starting-style {
+      .admin-disclosure[open] > .admin-disclosure-body {
+        opacity: 0;
+        transform: none;
+      }
+    }
+  }
+
+  /* ── Forced Colors ── */
+  @media (forced-colors: active) {
+    .admin-refresh-btn,
+    .platform-row-meta code,
+    .admin-page .telemetry-empty,
+    .admin-page .operational-alerts,
+    .admin-page .collector-instances,
+    .admin-page .notification-history,
+    .admin-page .telemetry-metrics {
+      border: 1px solid CanvasText;
+      box-shadow: none;
+    }
+
+    .platform-counts > .admin-stat-cell + .admin-stat-cell::before,
+    .delivery-counts > .admin-stat-cell + .admin-stat-cell::before,
+    .admin-audit-row + .admin-audit-row::before {
+      background: GrayText;
+    }
+  }
+}
+
+@layer overrides {
+  @media (max-width: 760px) {
+    .page-header.admin-page-header {
+      flex-direction: row;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 12px;
+      margin-bottom: 0;
+    }
+
+    .page-header.admin-page-header .page-header-copy {
+      flex: 1 1 150px;
+      min-width: 0;
+    }
+
+    .page-header.admin-page-header .header-actions {
+      width: auto;
+      justify-content: flex-end;
+      flex-wrap: nowrap;
+    }
+  }
+}

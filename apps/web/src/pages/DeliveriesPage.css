@@ -1,0 +1,1505 @@
+/* Papervane · Pure Monochrome iOS 26 Liquid Glass & macOS 26 Master-Detail Mail */
+@layer reset, tokens, base, primitives, components, pages, overrides;
+
+@layer pages {
+  .deliveries-page {
+    max-width: 1200px;
+    margin: 0 auto;
+    min-width: 0;
+  }
+
+  /* ── Unified Responsive Header: macOS Toolbar (>= 1040px) | iOS Large Title (<= 1039px) ── */
+  .deliveries-header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 10px 10px;
+    margin-bottom: 16px;
+  }
+
+  .deliveries-title-group {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .deliveries-header h1 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 28px;
+    font-weight: 700;
+    line-height: 1.15;
+    letter-spacing: -0.03em;
+    color: var(--ink);
+  }
+
+  .deliveries-page .delivery-result-count {
+    flex: none;
+    margin-left: 0;
+    font-size: 13.5px;
+    font-weight: 400;
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .delivery-toolbar.delivery-search {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+  }
+
+  /* Desktop Liquid Glass Search Pill (Functional Chrome Layer) */
+  .deliveries-page .delivery-search-field {
+    position: relative;
+    isolation: isolate;
+    flex: 1 1 auto;
+    width: 276px;
+    min-width: 0;
+    max-width: none;
+    height: 38px;
+    min-height: 38px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 6px 0 14px;
+    border-radius: var(--r-pill);
+    background: var(--lg-bg-gradient);
+    -webkit-backdrop-filter: var(--lg-blur);
+    backdrop-filter: var(--lg-blur);
+    border: 0;
+    box-shadow:
+      inset 0 1px 0 var(--lg-inner-top),
+      inset 0 -0.5px 0 var(--lg-inner-bot),
+      var(--lg-orb-shadow);
+    color: var(--ink-2);
+    transition:
+      box-shadow var(--motion-fast) var(--ease-out),
+      background-color var(--motion-fast) var(--ease-out);
+  }
+
+  .deliveries-page .delivery-search-field::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    border-radius: inherit;
+    padding: 1px;
+    pointer-events: none;
+    background: linear-gradient(135deg, var(--lg-rim-1) 0%, var(--lg-rim-2) 46%, var(--lg-rim-3) 100%);
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+  }
+
+  .deliveries-page .delivery-search-field::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    pointer-events: none;
+    background: linear-gradient(180deg, var(--lg-sheen) 0%, transparent 56%);
+  }
+
+  .deliveries-page .delivery-search-field:focus-within {
+    background: var(--lg-bg-gradient);
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    box-shadow:
+      inset 0 1px 0 var(--lg-inner-top),
+      inset 0 -0.5px 0 var(--lg-inner-bot),
+      var(--lg-shadow);
+  }
+
+  .deliveries-page .delivery-search-label {
+    position: relative;
+    z-index: 2;
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: text;
+  }
+
+  .deliveries-page .delivery-search-icon {
+    flex: none;
+    color: var(--ink-2);
+  }
+
+  .deliveries-page .delivery-search-field input {
+    flex: 1 1 auto;
+    width: 100%;
+    min-width: 0;
+    height: 36px;
+    padding: 0;
+    border: 0;
+    outline: 0;
+    background: transparent;
+    color: var(--ink);
+    font-size: 13.5px;
+    -webkit-appearance: none;
+    appearance: none;
+  }
+
+  .deliveries-page .delivery-search-field input::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+    appearance: none;
+  }
+
+  .deliveries-page .delivery-search-field input::placeholder {
+    color: var(--ink-2);
+  }
+
+  .delivery-search-clear {
+    position: relative;
+    z-index: 2;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+    border: 0;
+    border-radius: var(--r-pill);
+    background: transparent;
+    color: var(--ink-2);
+    touch-action: manipulation;
+    transition: transform var(--motion-press) var(--ease-out);
+  }
+
+  .delivery-search-clear-dot {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--fill-2);
+    color: var(--ink);
+    transition:
+      background-color var(--motion-fast) var(--ease-out),
+      color var(--motion-fast) var(--ease-out);
+  }
+
+  .delivery-search-clear-dot .icon {
+    width: 10px;
+    height: 10px;
+  }
+
+  .delivery-search-clear:not(:disabled):active {
+    transform: scale(0.92);
+  }
+
+  .delivery-search-clear:disabled {
+    opacity: 0.45;
+  }
+
+  /* Circular Liquid Glass Refresh Orb (Never opacity < 1 on backdrop-filter host) */
+  .delivery-refresh-btn {
+    color: var(--ink);
+  }
+
+  .delivery-refresh-btn:disabled {
+    color: var(--ink-3);
+    cursor: not-allowed;
+  }
+
+  .delivery-refresh-btn:disabled > .icon {
+    opacity: 0.48;
+  }
+
+  /* ── Calm Monochrome Operational Alert Row (6px Whisper Dot Only — Zero Colored Box Borders) ── */
+  .delivery-alert-strip {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 46px;
+    margin-bottom: 14px;
+    padding: 11px 16px;
+    border-radius: var(--r-xl);
+    background: var(--surface);
+    border: 1px solid transparent;
+    box-shadow: var(--card-rim);
+    color: var(--ink);
+    text-decoration: none;
+    touch-action: manipulation;
+    transition: background-color var(--motion-fast) var(--ease-out);
+  }
+
+  .delivery-alert-strip:active {
+    background: var(--surface-hover);
+  }
+
+  .delivery-alert-strip:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .delivery-alert-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex: none;
+  }
+
+  .delivery-alert-strip[data-tone="danger"] .delivery-alert-dot {
+    background: var(--danger);
+  }
+
+  .delivery-alert-strip[data-tone="warning"] .delivery-alert-dot {
+    background: var(--warn);
+  }
+
+  .delivery-alert-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.35;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .delivery-alert-action {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex: none;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink-2);
+    white-space: nowrap;
+    transition: color var(--motion-fast) var(--ease-out);
+  }
+
+  /* ── Monochrome 3-State Obsidian Filter Pills + Removable Scope Pills ── */
+  .delivery-filter-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 12px;
+    margin-bottom: 18px;
+    min-width: 0;
+  }
+
+  .delivery-filter-pills {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: var(--r-pill);
+    background: var(--surface);
+    border: 1px solid transparent;
+    box-shadow: var(--card-rim);
+    max-width: 100%;
+  }
+
+  .delivery-filter-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 32px;
+    min-height: 32px;
+    padding: 0 14px;
+    border-radius: var(--r-pill);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink-2);
+    font-size: 13px;
+    font-weight: 500;
+    letter-spacing: -0.008em;
+    white-space: nowrap;
+    touch-action: manipulation;
+    transition:
+      background-color var(--motion-fast) var(--ease-out),
+      color var(--motion-fast) var(--ease-out),
+      transform var(--motion-press) var(--ease-out);
+  }
+
+  .delivery-filter-pill[aria-pressed="true"] {
+    background: var(--accent-fill);
+    color: var(--on-accent);
+    font-weight: 600;
+  }
+
+  .delivery-filter-pill:not(:disabled):active {
+    transform: scale(0.97);
+  }
+
+  .delivery-filter-pill:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .delivery-filter-pill:disabled {
+    opacity: 0.45;
+  }
+
+  /* Removable Monochrome Filter Pills (Preserves .filter-banner Hook) */
+  .delivery-active-pills {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .deliveries-page .filter-banner,
+  .delivery-status-pill,
+  .delivery-search-pill {
+    display: inline-flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 6px;
+    margin: 0;
+    min-height: 36px;
+    max-width: 100%;
+    padding: 0 2px 0 12px;
+    border-radius: var(--r-pill);
+    background: var(--surface);
+    border: 1px solid transparent;
+    box-shadow: var(--card-rim);
+    color: var(--ink-2);
+    font-size: 13px;
+    font-weight: 500;
+  }
+
+  .delivery-pill-icon {
+    flex: none;
+    color: var(--ink-2);
+  }
+
+  .delivery-pill-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ink);
+  }
+
+  .deliveries-page .delivery-pill-clear {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+    min-height: 32px;
+    padding: 0;
+    border-radius: var(--r-pill);
+    color: var(--ink-2);
+  }
+
+  /* ── Spacious Desktop 2-Column Master-Detail Mail Grid ── */
+  .deliveries-page .delivery-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1.05fr) minmax(360px, 0.95fr);
+    gap: 22px;
+    align-items: start;
+  }
+
+  .delivery-feed {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    min-width: 0;
+  }
+
+  .delivery-day-heading {
+    margin: 0 0 8px 16px;
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: -0.005em;
+    color: var(--ink-2);
+  }
+
+  /* Sculptural Matte 20px-Radius Day Tray (Content Layer — ZERO Glass!) */
+  .delivery-day-cards {
+    display: flex;
+    flex-direction: column;
+    padding: 6px;
+    border-radius: var(--r-card);
+    background: var(--surface);
+    border: 1px solid transparent;
+    box-shadow: var(--card-rim);
+  }
+
+  /* Concentric 14px-Radius Mail Row Inside 20px Tray (20 - 6 = 14) */
+  .deliveries-page .delivery-row {
+    position: relative;
+    display: block;
+    width: 100%;
+    min-height: 64px;
+    padding: 13px 14px;
+    border: 0.5px solid transparent;
+    border-radius: var(--r-lg);
+    text-align: left;
+    color: var(--ink);
+    background: transparent;
+    touch-action: manipulation;
+    transition:
+      background-color var(--motion-fast) var(--ease-out),
+      border-color var(--motion-fast) var(--ease-out),
+      box-shadow var(--motion-fast) var(--ease-out);
+  }
+
+  /* Whisper 0.5px Hairline Separator Between Unselected Mail Rows */
+  .deliveries-page .delivery-row + .delivery-row::before {
+    content: "";
+    position: absolute;
+    left: 14px;
+    right: 14px;
+    top: -0.5px;
+    height: 0.5px;
+    background: var(--hair);
+    pointer-events: none;
+    transition: opacity var(--motion-fast) var(--ease-out);
+  }
+
+  .deliveries-page .delivery-row:not(:disabled):active {
+    background: var(--fill);
+  }
+
+  .deliveries-page .delivery-row:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  /* Mail Row Hierarchy: Top Line (Dot + Handle -> Channel | Time + Chevron) */
+  .delivery-row-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .delivery-row-lead {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .delivery-status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex: none;
+    background: var(--ink-2);
+  }
+
+  .delivery-status-dot[data-tone="danger"] {
+    background: var(--danger);
+  }
+
+  .delivery-status-dot[data-tone="warning"] {
+    background: var(--warn);
+  }
+
+  .delivery-status-dot[data-tone="neutral"] {
+    background: var(--ink-3);
+  }
+
+  .delivery-status-dot.is-pulse {
+    animation: pv-pulse 1.6s var(--ease-out) infinite;
+  }
+
+  .delivery-row-handle {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 55%;
+    font-family: var(--font-display);
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.35;
+    letter-spacing: -0.015em;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .delivery-row-target {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: 1 1 0;
+    min-width: 0;
+    font-size: 13px;
+    font-weight: 400;
+    line-height: 1.35;
+    color: var(--ink-2);
+  }
+
+  .delivery-route-arrow,
+  .delivery-head-arrow {
+    width: 12px;
+    height: 12px;
+    flex: none;
+    color: var(--ink-glyph-muted);
+  }
+
+  .delivery-route-channel {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .delivery-row-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+    font-size: 12.5px;
+    line-height: 1.35;
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .delivery-row-chevron {
+    flex: none;
+    color: var(--ink-glyph-muted);
+  }
+
+  /* 2-Line Post Preview Body */
+  .deliveries-page .delivery-excerpt {
+    margin: 5px 0 0;
+    color: var(--ink-2);
+    font-size: 14px;
+    line-height: 1.48;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+  }
+
+  /* Pure Monochrome Issue Tag + Concise Error Line (Failed / Uncertain ONLY) */
+  .delivery-row-issue {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+    min-width: 0;
+  }
+
+  .delivery-row-status-tag {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    padding: 2px 9px;
+    border-radius: var(--r-pill);
+    background: var(--fill);
+    color: var(--ink);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.35;
+    white-space: nowrap;
+  }
+
+  .delivery-row-error {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 12.5px;
+    line-height: 1.4;
+    color: var(--ink-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .deliveries-page .delivery-pagination {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    padding: 4px 0 16px;
+  }
+
+  .deliveries-page .delivery-load-more {
+    min-height: 40px;
+    padding: 0 20px;
+    border-radius: var(--r-pill);
+    background: var(--surface);
+    border: 0.5px solid var(--hair-strong);
+    color: var(--ink);
+    font-size: 13.5px;
+    font-weight: 500;
+  }
+
+  /* ── Sculptural 24px-Radius Sticky Mail Inspector (Content Layer — ZERO Glass!) ── */
+  .deliveries-page .delivery-detail {
+    position: sticky;
+    top: 24px;
+    max-height: calc(100dvh - 48px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    min-width: 0;
+    padding: 24px 24px 18px;
+    border-radius: var(--r-inspector);
+    background: var(--surface);
+    border: 1px solid transparent;
+    box-shadow: var(--card-rim);
+    scroll-margin-top: 24px;
+    outline: none;
+  }
+
+  .deliveries-page .delivery-detail:focus-visible {
+    box-shadow:
+      var(--card-rim),
+      0 0 0 2px var(--accent);
+  }
+
+  .detail-back-bar {
+    display: none;
+  }
+
+  .delivery-detail-body {
+    opacity: 1;
+    transition: opacity var(--motion-fast) var(--ease-out);
+  }
+
+  @starting-style {
+    .delivery-detail-body {
+      opacity: 0;
+    }
+  }
+
+  .delivery-detail-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .delivery-detail-identity {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .delivery-detail-emblem {
+    width: 36px;
+    height: 36px;
+    border-radius: 11px;
+    background: var(--surface-elevated);
+    border: 0.5px solid var(--hair);
+    display: grid;
+    place-items: center;
+    flex: none;
+    font-family: var(--font-display);
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+    margin-top: 1px;
+  }
+
+  .delivery-detail-titles {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .delivery-detail-titles h2 {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 17.5px;
+    font-weight: 700;
+    line-height: 1.3;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  .delivery-detail-sub {
+    display: block;
+    margin-top: 3px;
+    font-size: 13px;
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .delivery-detail-status {
+    margin-top: 2px;
+  }
+
+  /* Calm Elevated Monochrome Error / Uncertain Notice (6px Whisper Dot Only) */
+  .deliveries-page .delivery-error {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin-top: 16px;
+    padding: 13px 15px;
+    border-radius: var(--r-lg);
+    background: var(--surface-elevated);
+    border: 0.5px solid var(--hair);
+    color: var(--ink);
+    font-size: 13.5px;
+    line-height: 1.5;
+  }
+
+  .delivery-error-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex: none;
+    margin-top: 7px;
+    background: var(--danger);
+  }
+
+  .deliveries-page .delivery-error.warning .delivery-error-dot,
+  .deliveries-page .delivery-error[data-tone="warning"] .delivery-error-dot {
+    background: var(--warn);
+  }
+
+  .delivery-error-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .delivery-error-copy strong {
+    font-weight: 500;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  .delivery-error-copy code {
+    font-size: 12px;
+    color: var(--ink-2);
+    overflow-wrap: anywhere;
+  }
+
+  /* 2x2 Elevated Key-Fact Tiles (#FFFFFF Light / #1C1C1F Dark, Left-Aligned) */
+  .delivery-key-facts {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin: 18px 0 0;
+    padding: 0;
+  }
+
+  .delivery-key-facts > div {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    padding: 13px 15px;
+    border-radius: var(--r-lg);
+    background: var(--surface-elevated);
+    border: 0.5px solid var(--hair);
+    border-bottom: 0.5px solid var(--hair);
+    min-width: 0;
+  }
+
+  .delivery-key-facts dt {
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 1.3;
+    color: var(--ink-2);
+    text-align: left;
+  }
+
+  .delivery-key-facts dd {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 600;
+    line-height: 1.35;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+    text-align: left;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+
+  /* Elevated Post Preview Card */
+  .delivery-preview-section {
+    margin-top: 14px;
+    padding: 16px 18px;
+    border-radius: var(--r-xl);
+    background: var(--surface-elevated);
+    border: 0.5px solid var(--hair);
+  }
+
+  .delivery-preview-section .post-preview {
+    margin: 0;
+    font-size: 14.5px;
+    line-height: 1.65;
+    color: var(--ink);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .delivery-preview-section .media-preview-note {
+    margin: 10px 0 0;
+    font-size: 13px;
+    color: var(--ink-2);
+  }
+
+  /* Monochrome Links & Review Actions */
+  .deliveries-page .delivery-links {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 14px;
+  }
+
+  .deliveries-page .delivery-link-btn {
+    min-height: 38px;
+    padding: 0 14px;
+    border-radius: var(--r-md);
+    background: var(--surface-elevated);
+    border: 0.5px solid var(--hair-strong);
+    box-shadow: none;
+    color: var(--ink);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .deliveries-page .delivery-link-btn:active {
+    background: var(--fill);
+  }
+
+  .deliveries-page .delivery-copy-btn {
+    min-height: 38px;
+    padding: 0 12px;
+    border-radius: var(--r-md);
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink-2);
+  }
+
+  .deliveries-page .delivery-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin-top: 14px;
+    padding-top: 14px;
+    border-top: 0.5px solid var(--hair);
+  }
+
+  .deliveries-page .delivery-action-secondary {
+    flex: 1 1 auto;
+    min-height: 40px;
+    padding: 0 16px;
+    border-radius: var(--r-md);
+    background: var(--surface-elevated);
+    border: 0.5px solid var(--hair-strong);
+    color: var(--ink);
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+
+  .deliveries-page .delivery-action-primary {
+    flex: 1 1 auto;
+    min-height: 40px;
+    padding: 0 16px;
+    border-radius: var(--r-md);
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+
+  /* Collapsible Technical Metadata Disclosure */
+  .delivery-tech-section {
+    margin-top: 16px;
+    border-top: 0.5px solid var(--hair);
+  }
+
+  .delivery-tech-disclosure {
+    margin: 0 -24px;
+  }
+
+  .delivery-tech-summary {
+    padding-inline: 24px 22px;
+  }
+
+  .delivery-tech-content {
+    padding: 0 24px 6px;
+  }
+
+  .deliveries-page .delivery-facts {
+    margin: 0;
+    padding: 0;
+  }
+
+  .deliveries-page .delivery-facts > div {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px 20px;
+    padding: 10px 0;
+    border-bottom: 0;
+  }
+
+  .deliveries-page .delivery-facts > div + div {
+    border-top: 0.5px solid var(--hair);
+  }
+
+  .deliveries-page .delivery-facts dt {
+    font-size: 13px;
+    color: var(--ink-2);
+    flex: none;
+  }
+
+  .deliveries-page .delivery-facts dd {
+    margin: 0;
+    font-size: 13.5px;
+    color: var(--ink);
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+
+  .delivery-fact-code {
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+
+  .delivery-latency-note {
+    margin: 10px 0 4px;
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+
+  /* Pure Monochrome Grouped Checkbox Row Inside Review ConfirmSheet */
+  .delivery-review-check {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 48px;
+    padding: 12px 14px;
+    border-radius: var(--r-lg);
+    background: var(--sheet-card, var(--surface));
+    border: 0.5px solid var(--hair);
+    box-shadow: none;
+    color: var(--ink);
+    font-size: var(--text-sm);
+    line-height: 1.45;
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: manipulation;
+    transition: background-color var(--motion-fast) var(--ease-out);
+  }
+
+  .delivery-review-check:active {
+    background: var(--fill);
+  }
+
+  .delivery-review-check input {
+    width: 20px;
+    height: 20px;
+    flex: none;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  /* ── Desktop Split Selection ONLY (>= 1040px — Elevated White / Dark Sheet, ZERO Blue!) ── */
+  @media (min-width: 1040px) {
+    .deliveries-page .delivery-row.selected {
+      background: var(--surface-elevated);
+      border-color: var(--hair-strong);
+      box-shadow:
+        0 4px 16px rgba(0, 0, 0, 0.045),
+        0 1px 3px rgba(0, 0, 0, 0.025);
+    }
+
+    .deliveries-page .delivery-row.selected::before,
+    .deliveries-page .delivery-row.selected + .delivery-row::before {
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-color-scheme: dark) and (min-width: 1040px) {
+    .deliveries-page .delivery-row.selected {
+      background: var(--surface-elevated);
+      border-color: var(--hair-strong);
+      box-shadow:
+        inset 0 0.5px 0 rgba(255, 255, 255, 0.09),
+        0 6px 22px rgba(0, 0, 0, 0.42);
+    }
+  }
+
+  /* ── Fine-Pointer Hover ONLY (Zero Sticky Touch Hover) ── */
+  @media (hover: hover) and (pointer: fine) {
+    .delivery-alert-strip:hover {
+      background: var(--surface-hover);
+    }
+
+    .delivery-alert-strip:hover .delivery-alert-action {
+      color: var(--ink);
+    }
+
+    .delivery-search-clear:not(:disabled):hover .delivery-search-clear-dot {
+      background: var(--ink-2);
+      color: var(--bg);
+    }
+
+    .delivery-filter-pill:not([aria-pressed="true"]):not(:disabled):hover {
+      color: var(--ink);
+      background: var(--fill);
+    }
+
+    .deliveries-page .delivery-pill-clear:not(:disabled):hover {
+      color: var(--ink);
+      background: var(--fill);
+    }
+
+    .deliveries-page .delivery-row:hover {
+      background: var(--fill);
+    }
+
+    .deliveries-page .delivery-row:hover::before,
+    .deliveries-page .delivery-row:hover + .delivery-row::before {
+      opacity: 0;
+    }
+
+    .deliveries-page .delivery-load-more:not(:disabled):hover {
+      background: var(--surface-hover);
+    }
+
+    .deliveries-page .delivery-link-btn:hover,
+    .deliveries-page .delivery-action-secondary:not(:disabled):hover {
+      background: var(--fill);
+    }
+
+    .deliveries-page .delivery-copy-btn:hover {
+      background: var(--fill);
+      color: var(--ink);
+    }
+
+    .delivery-review-check:hover {
+      background: var(--fill);
+    }
+  }
+
+  @media (min-width: 1040px) and (hover: hover) and (pointer: fine) {
+    .deliveries-page .delivery-row.selected:hover {
+      background: var(--surface-elevated);
+    }
+  }
+
+  /* ── Compact / Tablet & Mobile Master-Detail Split (<= 1039px) ── */
+  @media (max-width: 1039px) {
+    .deliveries-header {
+      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-areas:
+        "title refresh"
+        "search search";
+      align-items: start;
+      gap: 14px 12px;
+      margin-bottom: 14px;
+    }
+
+    .deliveries-title-group {
+      grid-area: title;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 4px;
+    }
+
+    .delivery-refresh-btn {
+      grid-area: refresh;
+      margin-top: 2px;
+    }
+
+    .delivery-toolbar.delivery-search {
+      grid-area: search;
+      width: 100%;
+    }
+
+    /* Recessed Matte Search Pill on Compact / Mobile (Content Layer — ZERO Glass!) */
+    .deliveries-page .delivery-search-field {
+      width: 100%;
+      height: auto;
+      min-height: 44px;
+      padding: 0 6px 0 14px;
+      background: var(--surface);
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+      border: 1px solid transparent;
+      box-shadow: var(--card-rim);
+    }
+
+    .deliveries-page .delivery-search-field::before,
+    .deliveries-page .delivery-search-field::after {
+      display: none;
+    }
+
+    .deliveries-page .delivery-search-field:focus-within {
+      background: var(--surface);
+      outline: 2px solid var(--accent);
+      outline-offset: 0;
+      box-shadow: var(--card-rim);
+    }
+
+    .deliveries-page .delivery-search-field input {
+      height: 42px;
+      font-size: 15px;
+    }
+
+    /* Native Inset-Grouped Feed Cards (Zero Pre-Selected Highlight) */
+    .delivery-day-cards {
+      padding: 0;
+      overflow: hidden;
+    }
+
+    .deliveries-page .delivery-row {
+      padding: 14px 16px;
+      border: 0;
+      border-radius: 0;
+    }
+
+    .deliveries-page .delivery-row + .delivery-row::before {
+      left: 16px;
+      right: 0;
+      top: 0;
+    }
+
+    .deliveries-page .delivery-row:first-child:focus-visible {
+      border-start-start-radius: var(--r-card);
+      border-start-end-radius: var(--r-card);
+    }
+
+    .deliveries-page .delivery-row:last-child:focus-visible {
+      border-end-start-radius: var(--r-card);
+      border-end-end-radius: var(--r-card);
+    }
+
+    .deliveries-page .delivery-layout {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .deliveries-page .delivery-detail {
+      display: none;
+      position: static;
+      max-height: none;
+      overflow: visible;
+    }
+
+    .deliveries-page .detail-is-open .delivery-feed {
+      display: none;
+    }
+
+    .deliveries-page .detail-is-open .delivery-detail {
+      display: block;
+    }
+
+    .detail-back-bar {
+      position: sticky;
+      top: 12px;
+      z-index: 15;
+      display: flex;
+      align-items: center;
+      margin: 0 0 16px;
+      pointer-events: none;
+    }
+
+    .deliveries-page .detail-back {
+      pointer-events: auto;
+      min-height: 40px;
+      padding: 0 16px 0 12px;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+  }
+
+  /* ── Coarse Pointer Touch Guarantees ── */
+  @media (pointer: coarse) {
+    .deliveries-page .delivery-search-field {
+      min-height: 44px;
+    }
+
+    .deliveries-page .delivery-search-field input {
+      height: 44px;
+    }
+
+    .delivery-search-clear {
+      width: 44px;
+      height: 44px;
+      min-width: 44px;
+      min-height: 44px;
+      margin-right: -4px;
+    }
+  }
+
+  /* ── Mobile iOS 26 Pure Monochrome Layout (<= 760px) ── */
+  @media (max-width: 760px) {
+    .deliveries-header h1 {
+      font-size: 34px;
+      font-weight: 700;
+      line-height: 1.12;
+      letter-spacing: -0.03em;
+    }
+
+    .deliveries-page .delivery-result-count {
+      font-size: 14px;
+    }
+
+    .deliveries-page .delivery-search-field {
+      min-height: 44px;
+      padding: 0 4px 0 14px;
+    }
+
+    .deliveries-page .delivery-search-field input {
+      height: 44px;
+      font-size: max(16px, 1rem);
+    }
+
+    .delivery-search-clear {
+      width: 44px;
+      height: 44px;
+      min-width: 44px;
+      min-height: 44px;
+      margin-right: 0;
+    }
+
+    /* Crisp Separate Monochrome Filter Pills on Mobile */
+    .delivery-filter-strip {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+
+    .delivery-filter-pills {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 0;
+      background: transparent;
+      border: 0;
+      box-shadow: none;
+    }
+
+    .delivery-filter-pill {
+      min-height: 44px;
+      height: auto;
+      padding: 0 18px;
+      background: var(--surface);
+      border: 1px solid transparent;
+      box-shadow: var(--card-rim);
+      font-size: 14px;
+    }
+
+    .delivery-filter-pill[aria-pressed="true"] {
+      background: var(--accent-fill);
+      color: var(--on-accent);
+      box-shadow: none;
+    }
+
+    .deliveries-page .filter-banner,
+    .delivery-status-pill,
+    .delivery-search-pill {
+      min-height: 44px;
+    }
+
+    .deliveries-page .delivery-pill-clear {
+      width: 44px;
+      height: 44px;
+      min-width: 44px;
+      min-height: 44px;
+    }
+
+    .deliveries-page .delivery-excerpt {
+      font-size: 15px;
+    }
+
+    .deliveries-page .delivery-load-more {
+      min-height: 44px;
+      padding: 0 22px;
+    }
+
+    .deliveries-page .delivery-detail {
+      padding: 18px 16px 16px;
+      border-radius: var(--r-card);
+    }
+
+    .detail-back-bar {
+      top: calc(60px + env(safe-area-inset-top, 0px));
+      margin-bottom: 14px;
+    }
+
+    .deliveries-page .detail-back {
+      min-height: 44px;
+    }
+
+    .delivery-preview-section {
+      padding: 15px 16px;
+    }
+
+    .delivery-preview-section .post-preview {
+      font-size: 15.5px;
+    }
+
+    .delivery-tech-disclosure {
+      margin: 0 -16px;
+    }
+
+    .delivery-tech-summary {
+      padding-inline: 16px 14px;
+    }
+
+    .delivery-tech-content {
+      padding: 0 16px 4px;
+    }
+
+    .deliveries-page .delivery-facts > div {
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .deliveries-page .delivery-facts dd {
+      text-align: left;
+    }
+
+    .deliveries-page .delivery-links,
+    .deliveries-page .delivery-actions {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .deliveries-page .delivery-links .btn,
+    .deliveries-page .delivery-actions .btn {
+      width: 100%;
+      min-height: 44px;
+    }
+  }
+
+  /* Single-column elevated fact tiles on narrow phones so timestamps never cramp */
+  @media (max-width: 480px) {
+    .delivery-key-facts {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 8px;
+    }
+  }
+
+  /* ── Liquid Glass Browser & Reduced Transparency Fallbacks (Desktop Glass Search Pill) ── */
+  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    @media (min-width: 1040px) {
+      .deliveries-page .delivery-search-field {
+        background: var(--lg-bg-thick);
+      }
+    }
+  }
+
+  @media (prefers-reduced-transparency: reduce) and (min-width: 1040px) {
+    .deliveries-page .delivery-search-field {
+      background: var(--lg-bg-thick);
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+
+    .deliveries-page .delivery-search-field::after {
+      display: none;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .delivery-detail-body {
+      transition: opacity 150ms ease-out;
+    }
+
+    .delivery-status-dot.is-pulse {
+      animation: none;
+    }
+
+    .delivery-search-clear:not(:disabled):active,
+    .delivery-filter-pill:not(:disabled):active {
+      transform: none;
+    }
+  }
+
+  @media (prefers-contrast: more) {
+    .delivery-alert-strip,
+    .delivery-filter-pills,
+    .deliveries-page .filter-banner,
+    .delivery-status-pill,
+    .delivery-search-pill,
+    .delivery-day-cards,
+    .deliveries-page .delivery-detail,
+    .delivery-key-facts > div,
+    .delivery-preview-section,
+    .deliveries-page .delivery-error,
+    .delivery-review-check {
+      border-color: var(--hair-strong);
+    }
+
+    @media (max-width: 1039px) {
+      .deliveries-page .delivery-search-field {
+        border-color: var(--hair-strong);
+      }
+    }
+  }
+
+  @media (forced-colors: active) {
+    .delivery-alert-strip,
+    .deliveries-page .delivery-search-field,
+    .delivery-filter-pills,
+    .delivery-filter-pill,
+    .deliveries-page .filter-banner,
+    .delivery-status-pill,
+    .delivery-search-pill,
+    .delivery-day-cards,
+    .deliveries-page .delivery-detail,
+    .delivery-detail-emblem,
+    .delivery-key-facts > div,
+    .delivery-preview-section,
+    .deliveries-page .delivery-error,
+    .deliveries-page .delivery-link-btn,
+    .deliveries-page .delivery-action-secondary,
+    .deliveries-page .delivery-load-more,
+    .delivery-review-check,
+    .delivery-row-status-tag {
+      border: 1px solid CanvasText;
+      box-shadow: none;
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+
+    .deliveries-page .delivery-search-field::before,
+    .deliveries-page .delivery-search-field::after {
+      display: none;
+    }
+
+    .delivery-filter-pill[aria-pressed="true"] {
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
+    }
+  }
+
+  @media (min-width: 1040px) and (forced-colors: active) {
+    .deliveries-page .delivery-row.selected {
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
+    }
+  }
+}

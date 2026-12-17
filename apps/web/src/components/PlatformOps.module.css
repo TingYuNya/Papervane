@@ -1,0 +1,1036 @@
+/* PlatformAccessPanel & PlatformTelemetryPanel · Apple Purity CSS Module
+ * Strict 2-layer split: opaque content surfaces ONLY (zero backdrop-filter).
+ * Touch-native: >= 44px targets, >= 16px mobile inputs, fine-pointer-only :hover.
+ * Interruptible motion: transitions + @starting-style only (zero @keyframes on overlays/disclosures).
+ */
+
+/* ── Shared Panel Frame ── */
+.panel {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.panelHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  min-width: 0;
+}
+
+.panelTitleGroup {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.panelTitle {
+  margin: 0;
+  font-size: var(--text-section, 20px);
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+  outline: none;
+}
+
+.panelTitle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: 6px;
+}
+
+.sampleTime {
+  margin: 0;
+  font-size: var(--text-caption, 13px);
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.headerMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.headerActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.mutedCaption {
+  font-size: var(--text-caption, 13px);
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ── 44px+ Optical Action Buttons ── */
+.actionButton {
+  min-height: 44px;
+  padding: 0 16px;
+  border-radius: var(--r-sm, 10px);
+  font-size: var(--text-sm, 15px);
+}
+
+.leadingIconButton {
+  /* Optical alignment: 2px tighter on leading icon side */
+  padding-inline-start: 14px;
+  padding-inline-end: 16px;
+}
+
+.trailingIconButton {
+  /* Optical alignment: 2px tighter on trailing icon side */
+  padding-inline-start: 16px;
+  padding-inline-end: 14px;
+}
+
+/* ── Search Field (PlatformAccessPanel) ── */
+.searchForm {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.searchLabel {
+  font-size: var(--text-caption, 13px);
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.searchBar {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  min-width: 0;
+}
+
+.searchInputWrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.searchIcon {
+  position: absolute;
+  inset-inline-start: 13px;
+  color: var(--ink-3);
+  pointer-events: none;
+}
+
+.searchInput {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 10px 44px 10px 38px;
+  border: 0.5px solid var(--hair-strong);
+  border-radius: var(--r-sm, 10px);
+  background: var(--surface-elevated);
+  color: var(--ink);
+  font-size: max(16px, 1rem);
+  line-height: 1.4;
+  appearance: none;
+  -webkit-appearance: none;
+  transition:
+    border-color var(--motion-fast, 180ms) var(--ease-out),
+    box-shadow var(--motion-fast, 180ms) var(--ease-out),
+    background-color var(--motion-fast, 180ms) var(--ease-out);
+}
+
+.searchInput::-webkit-search-cancel-button,
+.searchInput::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.searchInput:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.searchInput:disabled {
+  background: var(--fill);
+  color: var(--ink-3);
+}
+
+.clearButton {
+  position: absolute;
+  inset-inline-end: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm, 10px);
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    color var(--motion-fast, 180ms) var(--ease-out),
+    transform var(--motion-press, 140ms) var(--ease-out);
+}
+
+.clearButton:active {
+  transform: scale(0.92);
+}
+
+.clearButton:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -4px;
+}
+
+/* ── Status, Notice & Feedback Banners ── */
+.statusRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: var(--text-sm, 15px);
+  color: var(--ink-2);
+}
+
+.successBanner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--r-lg, 14px);
+  background: var(--surface-elevated);
+  color: var(--ink);
+  border: 0.5px solid var(--hair);
+  font-size: var(--text-sm, 15px);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.successBanner > svg {
+  margin-top: 3px;
+  flex-shrink: 0;
+  color: var(--ok);
+}
+
+.deniedBanner {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--r-lg, 14px);
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 0.5px solid var(--hair);
+  font-size: var(--text-sm, 15px);
+  line-height: 1.5;
+}
+
+.recoveryRow {
+  display: flex;
+  justify-content: flex-start;
+}
+
+/* ── Role Scope Guide (inside InfoPopover) ── */
+.scopeList {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.scopeItem {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+
+.scopeItem strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.scopeArrow {
+  color: var(--ink-3);
+  flex-shrink: 0;
+}
+
+/* ── Access User List (Opaque Inset Grouped Rows) ── */
+.userItem {
+  display: grid;
+  gap: 12px;
+  padding: 14px 16px;
+  min-width: 0;
+}
+
+.userHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.userIdentity {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+
+.userName {
+  font-size: var(--text-body, 16px);
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--ink);
+}
+
+.userMeta {
+  font-size: var(--text-caption, 13px);
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.roleTag {
+  flex-shrink: 0;
+  padding: 3px 10px;
+  border-radius: var(--r-pill, 999px);
+  background: var(--fill);
+  color: var(--ink-2);
+  font-size: var(--text-xs, 12px);
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.userNote {
+  margin: 0;
+  font-size: var(--text-caption, 13px);
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+
+/* ── Per-Workspace Sub-List inside User Row (Elevated Tile Inside Matte Panel) ── */
+.workspaceList {
+  display: grid;
+  border-radius: var(--r-md, 12px);
+  background: var(--surface-elevated);
+  border: 0.5px solid var(--hair);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.workspaceRow {
+  padding: 10px 14px;
+  min-width: 0;
+  position: relative;
+}
+
+.workspaceRow + .workspaceRow::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  inset-inline-start: 14px;
+  inset-inline-end: 0;
+  height: 0.5px;
+  background: var(--hair);
+}
+
+.workspaceHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.workspaceInfo {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+
+.workspaceInfo strong {
+  font-size: var(--text-sm, 15px);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.workspaceInfo small {
+  font-size: var(--text-caption, 13px);
+  color: var(--ink-2);
+}
+
+.manageToggle {
+  flex-shrink: 0;
+  min-height: 44px;
+  padding-inline-start: 14px;
+  padding-inline-end: 12px;
+  border-radius: var(--r-sm, 10px);
+  font-size: var(--text-caption, 13px);
+}
+
+.chevron,
+.chevronOpen {
+  color: currentColor;
+  opacity: 0.72;
+  transition: transform 200ms var(--ease-out);
+}
+
+.chevron {
+  transform: rotate(0deg);
+}
+
+.chevronOpen {
+  transform: rotate(90deg);
+}
+
+/* ── Inline Role / Provision Editors (Interruptible Reveal) ── */
+.inlineEditor {
+  margin-top: 12px;
+  padding: 14px;
+  border-radius: var(--r-md, 12px);
+  background: var(--surface-elevated);
+  border: 0.5px solid var(--hair);
+  display: grid;
+  gap: 12px;
+  max-width: 520px;
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity 180ms ease-out,
+    transform 200ms var(--ease-out);
+}
+
+.workspaceList .inlineEditor {
+  background: var(--surface);
+}
+
+@starting-style {
+  .inlineEditor {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+.inlineEditor select,
+.inlineEditor input {
+  font-size: max(16px, 1rem);
+  min-height: 44px;
+}
+
+.inlineActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.inlineHint {
+  margin: 0;
+  font-size: var(--text-caption, 13px);
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+
+.provisionTrigger {
+  justify-self: start;
+}
+
+.paginationRow {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* ── ConfirmSheet Content Styling ── */
+.confirmTarget {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--r-lg, 14px);
+  background: var(--surface);
+  border: 0.5px solid var(--hair);
+}
+
+.confirmTargetRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.confirmTargetLabel {
+  font-size: var(--text-caption, 13px);
+  color: var(--ink-2);
+  flex-shrink: 0;
+}
+
+.confirmTargetValue {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 4px 8px;
+  min-width: 0;
+  text-align: end;
+}
+
+.confirmTargetValue strong {
+  font-size: var(--text-sm, 15px);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.confirmTargetValue small {
+  font-size: var(--text-xs, 12px);
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.roleDiff {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-sm, 15px);
+  color: var(--ink);
+}
+
+.roleDiffIcon {
+  color: var(--ink-3);
+  flex-shrink: 0;
+}
+
+.confirmNote {
+  margin: 0;
+  font-size: var(--text-sm, 15px);
+  line-height: 1.55;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.confirmSubnote {
+  margin: 0;
+  font-size: var(--text-caption, 13px);
+  line-height: 1.5;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ * PlatformTelemetryPanel · Flat Opaque Apple Inset Sections
+ * Eliminates triple-nested padding so 375px phones stay spacious.
+ * ═══════════════════════════════════════════════════════════════ */
+.telemetrySections {
+  display: grid;
+  gap: 18px;
+  min-width: 0;
+  opacity: 1;
+  transition: opacity var(--motion-fast, 180ms) ease-out;
+}
+
+@starting-style {
+  .telemetrySections {
+    opacity: 0;
+  }
+}
+
+.telemetryGroup {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.telemetryGroupHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 0 4px;
+  min-width: 0;
+}
+
+.telemetryGroupTitle {
+  margin: 0;
+  font-size: var(--text-sm, 15px);
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--ink);
+}
+
+.telemetryFootnote {
+  margin: 0;
+  padding: 0 4px;
+  font-size: var(--text-caption, 13px);
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+
+/* Neutral empty state (replaces legacy amber .telemetry-empty) */
+.emptyRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 16px;
+  color: var(--ink-2);
+  font-size: var(--text-sm, 15px);
+  line-height: 1.5;
+}
+
+.emptyRowBlock {
+  display: grid;
+  gap: 10px;
+  padding: 16px;
+  justify-items: start;
+  color: var(--ink-2);
+  font-size: var(--text-sm, 15px);
+  line-height: 1.5;
+}
+
+.emptyRowBlock p {
+  margin: 0;
+}
+
+/* Calm degraded / unavailable warning strip (ONLY for real warning states) */
+.noticeWarn {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 0;
+  padding: 12px 16px;
+  background: var(--warn-soft);
+  color: var(--ink);
+  font-size: var(--text-sm, 15px);
+  line-height: 1.5;
+}
+
+.noticeWarn > svg {
+  margin-top: 3px;
+  flex-shrink: 0;
+  color: var(--warn);
+}
+
+.okRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 16px;
+  color: var(--ink-2);
+  font-size: var(--text-sm, 15px);
+  line-height: 1.45;
+}
+
+/* Operational alerts list (beats AdminPage.css .admin-page .operational-alerts chrome) */
+.alertList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.alertList > .alertItem {
+  position: relative;
+  padding: 14px 16px;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.alertList > .alertItem + .alertItem::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  inset-inline-start: 16px;
+  inset-inline-end: 0;
+  height: 0.5px;
+  background: var(--hair);
+}
+
+.alertTitleRow {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.alertTitleRow > svg {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+
+.alertTitle {
+  font-size: var(--text-sm, 15px);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.alertMeta,
+.alertAction,
+.alertTime {
+  margin: 0;
+  font-size: var(--text-caption, 13px);
+  line-height: 1.5;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.alertTime {
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Collector & Worker instance rows inside single opaque GroupedList */
+.instanceList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+}
+
+.instanceItem {
+  position: relative;
+  padding: 14px 16px;
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.instanceItem + .instanceItem::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  inset-inline-start: 16px;
+  inset-inline-end: 0;
+  height: 0.5px;
+  background: var(--hair);
+}
+
+.instanceHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-width: 0;
+}
+
+.instanceTitle {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.instanceTitle strong {
+  font-size: var(--text-sm, 15px);
+  font-weight: 600;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.instancePhase {
+  font-size: var(--text-caption, 13px);
+  color: var(--ink-2);
+}
+
+/* Responsive Timestamps Grid: multi-col on desktop, clean horizontal key-value on narrow phones */
+.timesGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px 16px;
+  margin: 0;
+  min-width: 0;
+}
+
+.timesCell {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.timesCell dt {
+  font-size: var(--text-xs, 12px);
+  color: var(--ink-2);
+  line-height: 1.35;
+}
+
+.timesCell dd {
+  margin: 0;
+  font-size: var(--text-caption, 13px);
+  font-weight: 500;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.errorStrip {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--r-xs, 8px);
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 0.5px solid var(--hair);
+  font-size: var(--text-caption, 13px);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.errorStrip code {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs, 12px);
+}
+
+/* Responsive Metrics Grid: 3-col with vertical hairlines on desktop, zero-orphan 1-col key-value on <= 560px */
+.metricsGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 0;
+  min-width: 0;
+}
+
+.metricCell {
+  position: relative;
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  padding: 14px 16px;
+  min-width: 0;
+}
+
+.metricCell + .metricCell::before {
+  content: '';
+  position: absolute;
+  inset-inline-start: 0;
+  top: 14px;
+  bottom: 14px;
+  width: 0.5px;
+  background: var(--hair);
+}
+
+.metricCell dt {
+  font-size: var(--text-caption, 13px);
+  color: var(--ink-2);
+  line-height: 1.35;
+}
+
+.metricValue {
+  margin: 0;
+  font-size: var(--text-num-md, 24px);
+  font-weight: 500;
+  line-height: 1.15;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.metricNote {
+  margin: 0;
+  font-size: var(--text-xs, 12px);
+  line-height: 1.4;
+  color: var(--ink-2);
+}
+
+/* Popover bullet list for Telemetry InfoPopover */
+.popoverList {
+  margin: 0;
+  padding-inline-start: 16px;
+  display: grid;
+  gap: 6px;
+}
+
+/* ── Fine-Pointer Hover ONLY ── */
+@media (hover: hover) and (pointer: fine) {
+  .clearButton:hover {
+    color: var(--ink);
+  }
+
+  .searchInput:not(:disabled):hover {
+    border-color: var(--hair-strong);
+  }
+}
+
+/* ── Mobile (<= 560px, covers 375px–430px iPhones) ── */
+@media (max-width: 560px) {
+  .searchBar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .searchBar > button {
+    width: 100%;
+  }
+
+  .inlineActions {
+    display: grid;
+    grid-template-columns: 1fr;
+  }
+
+  .inlineActions > button {
+    width: 100%;
+    white-space: normal;
+    text-align: center;
+    padding-block: 8px;
+  }
+
+  .userItem,
+  .instanceItem,
+  .emptyRow,
+  .emptyRowBlock,
+  .noticeWarn,
+  .okRow,
+  .alertList > .alertItem {
+    padding-inline: 14px;
+  }
+
+  .instanceItem + .instanceItem::before,
+  .alertList > .alertItem + .alertItem::before {
+    inset-inline-start: 14px;
+  }
+
+  .workspaceHead {
+    flex-wrap: wrap;
+  }
+
+  /* Crisp iOS key-value rows on 375px: zero mid-timestamp awkward wrapping */
+  .timesGrid {
+    grid-template-columns: 1fr;
+    gap: 0;
+    border-top: 0.5px solid var(--hair);
+  }
+
+  .timesCell {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 0;
+    border-bottom: 0.5px solid var(--hair);
+  }
+
+  .timesCell:last-child {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+
+  .timesCell dt {
+    flex-shrink: 0;
+    font-size: var(--text-caption, 13px);
+  }
+
+  .timesCell dd {
+    text-align: end;
+    font-size: var(--text-caption, 13px);
+  }
+
+  /* 3-item metrics stack into clean inset rows: zero 2+1 orphan cell */
+  .metricsGrid {
+    grid-template-columns: 1fr;
+  }
+
+  .metricCell {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'label value'
+      'note value';
+    align-items: center;
+    gap: 2px 12px;
+    padding: 12px 14px;
+  }
+
+  .metricCell + .metricCell::before {
+    inset-inline-start: 14px;
+    inset-inline-end: 0;
+    top: 0;
+    bottom: auto;
+    width: auto;
+    height: 0.5px;
+  }
+
+  .metricCell dt {
+    grid-area: label;
+  }
+
+  .metricValue {
+    grid-area: value;
+    font-size: 20px;
+    text-align: end;
+  }
+
+  .metricNote {
+    grid-area: note;
+  }
+}
+
+/* ── Reduced Motion ── */
+@media (prefers-reduced-motion: reduce) {
+  .chevron,
+  .chevronOpen,
+  .clearButton,
+  .inlineEditor,
+  .telemetrySections {
+    transition: opacity 140ms ease-out;
+  }
+
+  .clearButton:active {
+    transform: none;
+  }
+
+  @starting-style {
+    .inlineEditor {
+      opacity: 0;
+      transform: none;
+    }
+  }
+}
+
+/* ── Forced Colors / High Contrast ── */
+@media (forced-colors: active) {
+  .searchInput,
+  .roleTag,
+  .workspaceList,
+  .inlineEditor,
+  .confirmTarget,
+  .successBanner,
+  .deniedBanner,
+  .errorStrip,
+  .noticeWarn {
+    border: 1px solid CanvasText;
+  }
+}

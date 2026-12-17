@@ -1,0 +1,413 @@
+@layer reset, tokens, base, primitives, components, pages, overrides;
+
+@layer components {
+  .panel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-5, 20px);
+    min-width: 0;
+  }
+
+  /* ── Header ── */
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px 12px;
+    min-width: 0;
+  }
+
+  .title {
+    margin: 0;
+    font-size: var(--text-card, 17px);
+    font-weight: 600;
+    line-height: 1.3;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+  }
+
+  .refreshButton {
+    min-height: 44px;
+    min-width: 44px;
+    /* Optical alignment: 2px tighter inline-start padding on leading icon side */
+    padding: 0 14px 0 12px;
+    font-size: var(--text-caption, 13px);
+    font-weight: 500;
+    flex-shrink: 0;
+  }
+
+  /* ── Content Container with Smooth Refresh Fade ── */
+  .content {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-5, 20px);
+    min-width: 0;
+    opacity: 1;
+    transition: opacity var(--motion-fast, 180ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  @starting-style {
+    .content {
+      opacity: 0;
+    }
+  }
+
+  .content[data-refreshing='true'] {
+    opacity: 0.52;
+    pointer-events: none;
+  }
+
+  /* ── Status Strip inside Summary GroupedList ── */
+  .statusStrip {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 16px;
+    padding: 12px var(--space-4, 16px);
+  }
+
+  /* ── 3-Metric Responsive Grid (Self-Contained, Immune to AdminPage.css) ── */
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    margin: 0;
+    padding: 0;
+    min-width: 0;
+  }
+
+  .metric {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 14px var(--space-4, 16px);
+    min-width: 0;
+    position: relative;
+  }
+
+  .metric + .metric::before {
+    content: '';
+    position: absolute;
+    inset-block: 14px;
+    inset-inline-start: 0;
+    width: 0.5px;
+    background: var(--hair);
+    pointer-events: none;
+  }
+
+  .metricLabel {
+    margin: 0;
+    font-size: var(--text-caption, 13px);
+    font-weight: 400;
+    line-height: 1.38;
+    color: var(--ink-2);
+  }
+
+  .metricValue {
+    margin: 0;
+    font-size: var(--text-num-md, 24px);
+    font-weight: 600;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  .metricValue[data-alert='true'] {
+    color: var(--warn);
+  }
+
+  .metricTimeValue {
+    margin: 2px 0 0;
+    font-size: var(--text-sm, 15px);
+    font-weight: 500;
+    line-height: 1.38;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  .metricSub {
+    margin: 0;
+    font-size: var(--text-xs, 12px);
+    font-weight: 400;
+    line-height: 1.4;
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ── Calm Inline Truthfulness Notice Rows (No Nested Amber Boxes) ── */
+  .noticeRow {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 12px var(--space-4, 16px);
+    min-width: 0;
+  }
+
+  .noticeIcon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    margin-top: 2px;
+    color: var(--ink-3);
+  }
+
+  .noticeRow[data-tone='warning'] .noticeIcon {
+    color: var(--warn);
+  }
+
+  .noticeText {
+    margin: 0;
+    font-size: var(--text-caption, 13px);
+    font-weight: 400;
+    line-height: 1.5;
+    color: var(--ink-2);
+    overflow-wrap: anywhere;
+  }
+
+  /* ── Disclosure Body Copy ── */
+  .disclosureBody {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .disclosureText {
+    margin: 0;
+    font-size: var(--text-caption, 13px);
+    line-height: 1.55;
+    color: var(--ink-2);
+  }
+
+  /* ── History Section ── */
+  .countLabel {
+    padding-inline-end: 10px;
+    font-size: var(--text-caption, 13px);
+    font-weight: 400;
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .emptyBlock {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 16px;
+  }
+
+  .emptyIcon {
+    flex-shrink: 0;
+    color: var(--ink-3);
+  }
+
+  .emptyText {
+    margin: 0;
+    font-size: var(--text-sm, 15px);
+    line-height: 1.45;
+    color: var(--ink-2);
+  }
+
+  /* ── Notification History Rows (Clean Two-Line Mobile Hierarchy) ── */
+  .historyItem {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 13px var(--space-4, 16px);
+    min-width: 0;
+    list-style: none;
+  }
+
+  .rowTop {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+    min-width: 0;
+  }
+
+  .rowTitle {
+    margin: 0;
+    font-size: var(--text-sm, 15px);
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--ink);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .rowMeta {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    min-width: 0;
+  }
+
+  .rowContext {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 2px 10px;
+    min-width: 0;
+    font-size: var(--text-caption, 13px);
+    line-height: 1.4;
+    color: var(--ink-2);
+  }
+
+  .rowPhase {
+    font-weight: 500;
+    color: var(--ink-2);
+  }
+
+  .rowChannel {
+    color: var(--ink-2);
+    overflow-wrap: anywhere;
+  }
+
+  .rowRecipient {
+    color: var(--ink-2);
+    overflow-wrap: anywhere;
+  }
+
+  .rowTimes {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 2px 10px;
+    font-size: var(--text-xs, 12px);
+    line-height: 1.4;
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ── Conditional Anomaly Detail (Only for uncertain / error_code) ── */
+  .rowDetail {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-top: 2px;
+    min-width: 0;
+  }
+
+  .rowUncertain {
+    margin: 0;
+    font-size: var(--text-caption, 13px);
+    font-weight: 500;
+    line-height: 1.45;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  .rowError {
+    margin: 0;
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    font-size: var(--text-xs, 12px);
+    line-height: 1.45;
+    color: var(--ink-2);
+    overflow-wrap: anywhere;
+  }
+
+  .errorCode {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 6px;
+    background: var(--fill);
+    color: var(--ink-2);
+    font-size: 0.75rem;
+    line-height: 1.4;
+    border: 0.5px solid transparent;
+  }
+
+  /* ── Mobile (375–600px): Clean Stacked Key-Value Metric Rows (Zero Orphan Grid) ── */
+  @media (max-width: 600px) {
+    .metrics {
+      grid-template-columns: 1fr;
+    }
+
+    .metric {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      column-gap: 12px;
+      row-gap: 2px;
+      align-items: center;
+      padding: 12px var(--space-4, 16px);
+    }
+
+    .metric + .metric::before {
+      inset-block: auto;
+      top: 0;
+      inset-inline-start: 16px;
+      inset-inline-end: 0;
+      width: auto;
+      height: 0.5px;
+    }
+
+    .metricLabel {
+      grid-column: 1;
+      grid-row: 1;
+      font-size: var(--text-sm, 15px);
+      color: var(--ink);
+    }
+
+    .metricSub {
+      grid-column: 1;
+      grid-row: 2;
+    }
+
+    .metricValue {
+      grid-column: 2;
+      grid-row: 1 / span 2;
+      align-self: center;
+      text-align: end;
+      margin: 0;
+      font-size: 1.25rem;
+    }
+
+    .metricTimeValue {
+      grid-column: 2;
+      grid-row: 1;
+      align-self: center;
+      text-align: end;
+      margin: 0;
+      font-size: var(--text-caption, 13px);
+      color: var(--ink-2);
+    }
+
+    .rowTop {
+      align-items: flex-start;
+    }
+
+    .rowMeta {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 4px;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .content {
+      transition-duration: 120ms;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .refreshButton {
+      border: 1px solid ButtonBorder;
+    }
+
+    .metric + .metric::before {
+      background: GrayText;
+    }
+
+    .errorCode {
+      border: 1px solid GrayText;
+    }
+  }
+}

@@ -1,0 +1,1224 @@
+/* Papervane · macOS 26 Tahoe Floating Sidebar & iOS 26 Liquid Glass Shell
+ * Complements styles.css within the shared CSS cascade layer order.
+ * Strict 2-layer discipline: Liquid Glass on floating chrome ONLY; opaque matte content surfaces.
+ */
+
+@layer reset, tokens, base, primitives, components, pages, overrides;
+
+@layer components {
+  /* ── Desktop Shell: macOS 26 Tahoe Floating Liquid Glass Sidebar (> 760px) ── */
+  .app-shell.is-desktop {
+    display: grid;
+    grid-template-columns: 264px minmax(0, 1fr);
+    min-height: 100dvh;
+    background-color: var(--bg);
+    background-image: var(--desktop-ambient-stage);
+    background-attachment: fixed;
+  }
+
+  .app-shell .macos-sidebar {
+    margin: 14px 0 14px 14px;
+    position: sticky;
+    top: 14px;
+    height: calc(100dvh - 28px);
+    border-radius: 22px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    z-index: 25;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .app-shell .sidebar-brand-row {
+    display: flex;
+    align-items: center;
+    padding: 4px 6px 8px;
+    flex-shrink: 0;
+  }
+
+  .app-shell .sidebar-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    border-radius: var(--r-sm);
+    color: var(--ink);
+    white-space: nowrap;
+  }
+
+  .app-shell .sidebar-brand-name {
+    font-family: var(--font-display);
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.2;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+  }
+
+  /* Recessed Monochrome Workspace Switcher Pill */
+  .app-shell .sidebar-workspace-btn {
+    width: 100%;
+    height: 36px;
+    padding: 0 10px;
+    margin-bottom: 6px;
+    border-radius: 12px;
+    background: var(--fill);
+    border: 0.5px solid var(--hair);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink);
+    flex-shrink: 0;
+    transition:
+      background-color var(--motion-fast) var(--ease-out),
+      transform var(--motion-press) var(--ease-out);
+  }
+
+  .app-shell .sidebar-workspace-btn:active {
+    transform: scale(0.98);
+  }
+
+  .app-shell .sidebar-workspace-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .app-shell .sidebar-workspace-badge {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    background: var(--accent-fill);
+    color: var(--on-accent);
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+    display: grid;
+    place-items: center;
+    flex: none;
+  }
+
+  .app-shell .sidebar-workspace-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .app-shell .sidebar-workspace-chevrons {
+    color: var(--ink-2);
+    flex: none;
+  }
+
+  /* Scrollable Middle Navigation Region (keeps Liquid Glass bevel rim locked to frame) */
+  .app-shell .sidebar-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .app-shell .sidebar-nav {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .app-shell .sidebar-section-label {
+    margin: 14px 0 4px;
+    padding: 0 12px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.3;
+    letter-spacing: 0.01em;
+    color: var(--ink-2);
+  }
+
+  .app-shell .sidebar-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    height: 38px;
+    padding: 0 12px;
+    border-radius: 12px;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.25;
+    color: var(--ink-2);
+    white-space: nowrap;
+    transition:
+      background-color var(--motion-fast) var(--ease-out),
+      color var(--motion-fast) var(--ease-out),
+      box-shadow var(--motion-fast) var(--ease-out),
+      transform var(--motion-press) var(--ease-out);
+  }
+
+  .app-shell .sidebar-item > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .app-shell .sidebar-item:active {
+    transform: scale(0.98);
+  }
+
+  /* Monochrome Translucent Active Pill (Zero Blue, Zero Glass-on-Glass) */
+  .app-shell .sidebar-item[aria-current='page'],
+  .app-shell .sidebar-item.active {
+    background: var(--lg-active-pill);
+    box-shadow: var(--lg-active-pill-shadow);
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  /* Quiet Bottom Sync Status & Account Row */
+  .app-shell .sidebar-footer {
+    margin-top: auto;
+    padding-top: 10px;
+    border-top: 0.5px solid var(--hair);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .app-shell .sidebar-sync {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 2px 10px;
+    font-size: 12px;
+    line-height: 1.35;
+    color: var(--ink-2);
+  }
+
+  .app-shell .sidebar-sync-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    flex: none;
+  }
+
+  .app-shell .sidebar-sync-dot.online {
+    background: var(--ink);
+    opacity: 0.55;
+  }
+
+  .app-shell .sidebar-sync-dot.offline {
+    background: var(--warn);
+  }
+
+  .app-shell .sidebar-sync-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .app-shell .sidebar-account-btn {
+    width: 100%;
+    min-height: 44px;
+    padding: 6px 8px;
+    border-radius: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    color: var(--ink);
+    text-align: left;
+    transition:
+      background-color var(--motion-fast) var(--ease-out),
+      transform var(--motion-press) var(--ease-out);
+  }
+
+  .app-shell .sidebar-account-btn:active {
+    transform: scale(0.98);
+  }
+
+  .app-shell .sidebar-account-btn[aria-expanded='true'] {
+    background: var(--lg-active-pill);
+    box-shadow: var(--lg-active-pill-shadow);
+  }
+
+  .app-shell .sidebar-account-left {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .app-shell .sidebar-account-avatar {
+    width: 30px;
+    height: 30px;
+    border-radius: 999px;
+    background: var(--accent-fill);
+    color: var(--on-accent);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1;
+    display: grid;
+    place-items: center;
+    flex: none;
+  }
+
+  .app-shell .sidebar-account-meta {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1;
+    gap: 1px;
+  }
+
+  .app-shell .sidebar-account-name {
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.25;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .app-shell .sidebar-account-role {
+    font-size: 11.5px;
+    line-height: 1.25;
+    color: var(--ink-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .app-shell .sidebar-account-more {
+    display: inline-grid;
+    place-items: center;
+    color: var(--ink-2);
+    flex: none;
+  }
+
+  /* Desktop Main Stage */
+  .app-shell .macos-main {
+    min-width: 0;
+    width: 100%;
+    outline: none;
+  }
+
+  .app-shell .macos-main > .content-wrap {
+    width: 100%;
+    max-width: 1200px;
+    margin-inline: auto;
+    padding: 24px 36px 56px;
+  }
+
+  /* ── Account Menu Shared Structure & Desktop Liquid Glass Popover ── */
+  .app-shell .account-menu-backdrop {
+    opacity: 1;
+    transition:
+      opacity var(--motion-scrim) var(--ease-out),
+      display var(--motion-scrim) allow-discrete;
+  }
+
+  .app-shell .account-menu-backdrop[hidden] {
+    display: none;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .app-shell .account-menu {
+    position: fixed;
+    top: auto;
+    right: auto;
+    bottom: 14px;
+    left: 274px;
+    width: min(304px, calc(100vw - 290px));
+    max-height: calc(100dvh - 28px);
+    transform-origin: bottom left;
+    border: 0;
+  }
+
+  .app-shell .account-menu[data-anchor='workspace'] {
+    top: 64px;
+    bottom: auto;
+    transform-origin: top left;
+  }
+
+  .app-shell .account-menu[hidden] {
+    transform: scale(0.96) translateX(-6px);
+  }
+
+  @starting-style {
+    .app-shell .account-menu {
+      opacity: 0;
+      transform: scale(0.96) translateX(-6px);
+    }
+  }
+
+  .app-shell .account-sheet-grabber {
+    display: none;
+  }
+
+  .app-shell .account-menu-head {
+    padding-bottom: 12px;
+  }
+
+  .app-shell .account-menu-close {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    margin: -4px -4px -4px 0;
+    background: transparent;
+  }
+
+  .app-shell .account-menu-close-dot {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: var(--fill);
+    display: inline-grid;
+    place-items: center;
+    color: var(--ink-2);
+    transition:
+      background-color var(--motion-fast) var(--ease-out),
+      color var(--motion-fast) var(--ease-out);
+  }
+
+  .app-shell .account-ws-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    border-radius: var(--r-md);
+    background: var(--sheet-card);
+    border: 0.5px solid var(--hair);
+    overflow: hidden;
+  }
+
+  .app-shell .account-ws-list > li {
+    position: relative;
+  }
+
+  .app-shell .account-ws-list > li + li::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 52px;
+    right: 0;
+    height: 0.5px;
+    background: var(--hair);
+    pointer-events: none;
+  }
+
+  .app-shell .account-ws-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 52px;
+    padding: 10px 14px;
+    text-align: left;
+    color: var(--ink);
+    transition: background-color var(--motion-press) var(--ease-out);
+  }
+
+  .app-shell .account-ws-row:active {
+    background: var(--fill);
+  }
+
+  .app-shell .account-ws-copy {
+    min-width: 0;
+    flex: 1;
+    display: grid;
+    gap: 1px;
+  }
+
+  .app-shell .account-ws-copy strong,
+  .app-shell .account-ws-name {
+    font-size: var(--text-sm);
+    font-weight: 500;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .app-shell .account-ws-copy strong {
+    font-weight: 600;
+  }
+
+  .app-shell .account-ws-copy small {
+    font-size: var(--text-xs);
+    color: var(--ink-2);
+  }
+
+  .app-shell .account-ws-check {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 24px;
+    height: 24px;
+  }
+
+  .app-shell .account-menu-footer {
+    padding-top: 10px;
+    border-top: 0.5px solid var(--hair);
+  }
+
+  .app-shell .account-menu-status {
+    justify-content: space-between;
+  }
+
+  .app-shell .account-menu-status-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  /* ── Toast: Liquid Glass Pill & 44x44px Close Hitbox ── */
+  .app-shell .toast {
+    position: fixed;
+    border: 0;
+  }
+
+  .app-shell .toast .toast-dismiss {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    margin: -4px -4px -4px 0;
+  }
+
+  /* ── Mobile Chrome Base Defaults (Hidden Above 760px) ── */
+  .app-shell .mobile-scroll-edge-top,
+  .app-shell .mobile-dock {
+    display: none;
+  }
+
+  /* ── Login Screen (Pure Monochrome Apple Editorial Canvas) ── */
+  main.login-shell {
+    min-height: 100dvh;
+    background: var(--bg);
+    padding: max(48px, calc(env(safe-area-inset-top, 0px) + 32px)) 24px
+      max(48px, calc(env(safe-area-inset-bottom, 0px) + 32px));
+  }
+
+  main.login-shell .login-stage {
+    width: min(420px, 100%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+  }
+
+  main.login-shell .login-brand-stack {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 28px;
+  }
+
+  main.login-shell .login-brand-name {
+    font-size: 17px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--ink);
+  }
+
+  main.login-shell .login-hero-title {
+    margin: 0 0 12px;
+    font-family: var(--font-display);
+    font-size: clamp(27px, 7.2vw, 32px);
+    font-weight: 700;
+    line-height: 1.18;
+    letter-spacing: -0.028em;
+    color: var(--ink);
+  }
+
+  main.login-shell .login-hero-desc {
+    max-width: 34ch;
+    margin: 0 auto 36px;
+    font-size: 15px;
+    line-height: 1.5;
+    color: var(--ink-2);
+  }
+
+  main.login-shell .login-action-group {
+    width: min(340px, 100%);
+    margin: 0 auto;
+  }
+
+  main.login-shell .login-actions {
+    display: grid;
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+
+  main.login-shell .login-actions .btn {
+    width: 100%;
+    min-height: 52px;
+    padding: 0 20px;
+    border-radius: 14px;
+    border: 0;
+    box-shadow: none;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    gap: 8px;
+  }
+
+  main.login-shell .login-actions .login-cta-primary {
+    background: var(--accent-fill);
+    color: var(--on-accent);
+  }
+
+  main.login-shell .login-actions .login-cta-primary:not(:disabled):active {
+    background: var(--accent-active);
+    transform: scale(0.98);
+  }
+
+  main.login-shell .login-actions .login-cta-secondary {
+    background: var(--fill);
+    color: var(--ink);
+  }
+
+  main.login-shell .login-actions .login-cta-secondary:not(:disabled):active {
+    background: var(--fill-2);
+    transform: scale(0.98);
+  }
+
+  main.login-shell .login-actions .btn:disabled {
+    background: var(--fill-2);
+    color: var(--ink-3);
+    box-shadow: none;
+  }
+
+  main.login-shell .login-foot {
+    display: block;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--ink-2);
+  }
+
+  /* ── Welcome Screen (Pure Monochrome Matte Inset Disclosures) ── */
+  .access-welcome .welcome-identity {
+    margin: 0 0 18px;
+    color: var(--ink-2);
+    font-size: var(--text-caption);
+  }
+
+  .access-welcome .welcome-extras {
+    margin-top: 16px;
+  }
+
+  .access-welcome .welcome-guide-body {
+    padding-top: 2px;
+  }
+
+  .access-welcome .welcome-guide-body .x-developer-guide {
+    margin-top: 0;
+    background: transparent;
+    border-radius: var(--r-sm);
+  }
+
+  .access-welcome .welcome-guide-body .x-developer-guide > summary {
+    min-height: 44px;
+    padding: 8px 4px;
+  }
+
+  .access-welcome .welcome-guide-body .x-guide-content {
+    padding: 8px 0 4px;
+  }
+}
+
+@layer overrides {
+  /* Guarantee 52px Apple editorial CTA height beats mobile .btn 44px rule in styles.css */
+  main.login-shell .login-actions .btn {
+    min-height: 52px;
+  }
+
+  /* Ensure desktop main stage spacing beats styles.css @media (max-width: 900px) .content-wrap */
+  .app-shell .macos-main > .content-wrap {
+    padding: 24px 36px 56px;
+  }
+
+  /* ── Fine-Pointer Hover Only (Zero Sticky Touch Hover) ── */
+  @media (hover: hover) and (pointer: fine) {
+    .app-shell .sidebar-workspace-btn:hover {
+      background: var(--fill-2);
+    }
+
+    .app-shell .sidebar-item:not([aria-current='page']):not(.active):hover {
+      background: var(--fill);
+      color: var(--ink);
+    }
+
+    .app-shell .sidebar-account-btn:hover {
+      background: var(--fill);
+    }
+
+    .app-shell .account-menu-close:hover {
+      background: transparent;
+    }
+
+    .app-shell .account-menu-close:hover .account-menu-close-dot {
+      background: var(--fill-2);
+      color: var(--ink);
+    }
+
+    .app-shell .account-ws-row:hover {
+      background: var(--fill);
+    }
+
+    main.login-shell .login-actions .login-cta-primary:not(:disabled):hover {
+      background: var(--accent-hover);
+    }
+
+    main.login-shell .login-actions .login-cta-secondary:not(:disabled):hover {
+      background: var(--fill-2);
+    }
+  }
+
+  /* ── Compact Desktop / Tablet Sidebar Track (761–1024px) ── */
+  @media (min-width: 761px) and (max-width: 1024px) {
+    .app-shell.is-desktop {
+      grid-template-columns: 232px minmax(0, 1fr);
+    }
+
+    .app-shell .macos-main > .content-wrap {
+      padding: 20px 24px 48px;
+    }
+
+    .app-shell .account-menu {
+      left: 242px;
+      width: min(300px, calc(100vw - 256px));
+    }
+  }
+
+  /* ── Mobile iOS 26 Liquid Glass Floating Top Orbs & Floating Capsule Dock (<= 760px) ── */
+  @media (max-width: 760px) {
+    .app-shell.is-desktop,
+    .app-shell.is-mobile {
+      display: flex;
+      flex-direction: column;
+      background-image: none;
+    }
+
+    .app-shell .macos-sidebar {
+      display: none;
+    }
+
+    /* Soft Masked Scroll Edge Blur Veil Behind Floating Header Controls */
+    .app-shell .mobile-scroll-edge-top {
+      display: block;
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: calc(70px + env(safe-area-inset-top, 0px));
+      margin-bottom: 0;
+      background: var(--lg-scroll-edge-top);
+      -webkit-backdrop-filter: blur(10px);
+      backdrop-filter: blur(10px);
+      -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 52%, transparent 100%);
+      mask-image: linear-gradient(to bottom, #000 0%, #000 52%, transparent 100%);
+      pointer-events: none;
+      z-index: 30;
+      opacity: 0.65;
+      transition: opacity 200ms var(--ease-out);
+    }
+
+    .app-shell .mobile-scroll-edge-top.is-scrolled {
+      opacity: 1;
+    }
+
+    /* Sticky Transparent Top Floating Header (Zero Solid Bar at Rest) */
+    .app-shell .mobile-header {
+      position: sticky;
+      top: 0;
+      z-index: 35;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-height: calc(56px + env(safe-area-inset-top, 0px));
+      padding: calc(10px + env(safe-area-inset-top, 0px)) 16px 6px;
+      background: transparent;
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+      border-bottom: 0;
+      pointer-events: none;
+    }
+
+    .app-shell .mobile-header-left,
+    .app-shell .mobile-header-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 1 1 0;
+      min-width: 0;
+    }
+
+    .app-shell .mobile-header-right {
+      justify-content: flex-end;
+    }
+
+    .app-shell .mobile-back-btn {
+      pointer-events: auto;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      min-height: 44px;
+      min-width: 44px;
+      padding: 0 14px 0 11px;
+      border-radius: var(--r-pill);
+      font-size: 15px;
+      font-weight: 500;
+      letter-spacing: -0.015em;
+      color: var(--ink);
+      white-space: nowrap;
+    }
+
+    .app-shell .mobile-back-btn:active {
+      transform: scale(0.96);
+    }
+
+    .app-shell .mobile-header .mobile-header-title {
+      flex: 0 1 auto;
+      min-width: 0;
+      margin: 0;
+      font-size: 17px;
+      font-weight: 600;
+      line-height: 1.25;
+      letter-spacing: -0.015em;
+      text-align: center;
+      color: var(--ink);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      opacity: 0;
+      transform: translateY(3px);
+      pointer-events: none;
+      transition:
+        opacity 200ms var(--ease-out),
+        transform 220ms var(--ease-out);
+    }
+
+    .app-shell .mobile-header.is-scrolled .mobile-header-title {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    .app-shell .mobile-avatar-orb {
+      pointer-events: auto;
+      width: 44px;
+      height: 44px;
+      min-width: 44px;
+      min-height: 44px;
+      padding: 0;
+      border: 0;
+      border-radius: var(--r-pill);
+      display: inline-grid;
+      place-items: center;
+      color: var(--ink);
+    }
+
+    .app-shell .mobile-avatar-orb[aria-expanded='true'] {
+      box-shadow:
+        0 0 0 2px var(--accent),
+        var(--lg-orb-shadow);
+    }
+
+    .app-shell .mobile-avatar-glyph {
+      font-size: 14px;
+      font-weight: 600;
+      line-height: 1;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+    }
+
+    /* Mobile Main Stage Clearance Above Floating Liquid Glass Dock */
+    .app-shell .main-shell {
+      padding-bottom: calc(112px + env(safe-area-inset-bottom, 0px));
+      outline: none;
+    }
+
+    .app-shell .main-shell > .content-wrap {
+      padding: 6px 16px 0;
+    }
+
+    /* iOS 26 Floating Liquid Glass Bottom Dock (Capsule Tab Bar + Detached + Orb) */
+    .app-shell .mobile-dock {
+      position: fixed;
+      bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+      left: 16px;
+      right: 16px;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      gap: 10px;
+      z-index: 50;
+      pointer-events: none;
+    }
+
+    .app-shell .mobile-dock .mobile-tabbar {
+      pointer-events: auto;
+      position: relative;
+      top: auto;
+      left: auto;
+      right: auto;
+      bottom: auto;
+      height: 62px;
+      padding: 5px;
+      border-radius: var(--r-pill);
+      border-top: 0;
+      flex: 1;
+      max-width: 296px;
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      background: var(--lg-bg-gradient);
+      -webkit-backdrop-filter: var(--lg-blur);
+      backdrop-filter: var(--lg-blur);
+      box-shadow:
+        inset 0 1px 0 var(--lg-inner-top),
+        inset 0 -0.5px 0 var(--lg-inner-bot),
+        var(--lg-shadow);
+    }
+
+    .app-shell .mobile-dock .mobile-tabbar > a {
+      flex: 1;
+      height: 52px;
+      min-width: 44px;
+      min-height: 44px;
+      padding: 4px 2px;
+      border-radius: var(--r-pill);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      font-size: 10px;
+      font-weight: 600;
+      line-height: 1.1;
+      letter-spacing: 0.01em;
+      color: var(--ink-2);
+      background: transparent;
+      transition:
+        background-color var(--motion-fast) var(--ease-out),
+        color var(--motion-fast) var(--ease-out),
+        box-shadow var(--motion-fast) var(--ease-out),
+        transform var(--motion-press) var(--ease-out);
+    }
+
+    /* Concentric Inner Liquid Glass Active Lens Pill (Pure Monochrome, Zero Blue) */
+    .app-shell .mobile-dock .mobile-tabbar > a[aria-current='page'],
+    .app-shell .mobile-dock .mobile-tabbar > a.active {
+      background: var(--lg-active-pill);
+      box-shadow: var(--lg-active-pill-shadow);
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .app-shell .mobile-dock .mobile-tabbar > a:active {
+      transform: scale(0.95);
+    }
+
+    /* Detached Circular Liquid Glass + Action Orb (56x56px) */
+    .app-shell .mobile-dock .mobile-fab-orb {
+      pointer-events: auto;
+      width: 56px;
+      height: 56px;
+      min-width: 56px;
+      min-height: 56px;
+      flex: none;
+      border-radius: var(--r-pill);
+      display: grid;
+      place-items: center;
+      color: var(--ink);
+      transition: transform var(--motion-press) var(--ease-out);
+    }
+
+    .app-shell .mobile-dock .mobile-fab-orb:active {
+      transform: scale(0.94);
+    }
+
+    /* Lift Toast Cleanly Above Floating Liquid Glass Dock */
+    .app-shell .toast {
+      bottom: calc(88px + env(safe-area-inset-bottom, 0px));
+      max-width: calc(100vw - 24px);
+    }
+
+    /* Full-bleed Apple editorial login spacing on mobile */
+    main.login-shell {
+      padding: max(40px, calc(env(safe-area-inset-top, 0px) + 28px)) 24px
+        max(40px, calc(env(safe-area-inset-bottom, 0px) + 28px));
+    }
+
+    main.login-shell .login-hero-title {
+      font-size: clamp(27px, 7.2vw, 32px);
+    }
+
+    /* Flush Bottom Sheet AccountMenu on Mobile (Opaque Matte Sheet Layer) */
+    .app-shell .account-menu-backdrop {
+      background: var(--scrim);
+    }
+
+    @starting-style {
+      .app-shell .account-menu-backdrop {
+        opacity: 0;
+      }
+    }
+
+    .app-shell .account-menu.account-menu-sheet {
+      position: fixed;
+      top: auto;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      width: 100%;
+      max-width: none;
+      max-height: calc(100dvh - env(safe-area-inset-top, 0px) - 24px);
+      padding: 10px 16px calc(16px + env(safe-area-inset-bottom, 0px));
+      border-radius: var(--r-sheet) var(--r-sheet) 0 0;
+      border: 0;
+      gap: 12px;
+      background: var(--sheet-canvas);
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+      box-shadow: var(--shadow-lg);
+      transform-origin: bottom center;
+      opacity: 1;
+      transform: translateY(0);
+      transition:
+        opacity var(--motion-scrim) var(--ease-out),
+        transform var(--motion-drawer) var(--ease-sheet),
+        display var(--motion-drawer) allow-discrete;
+    }
+
+    .app-shell .account-menu.account-menu-sheet[hidden] {
+      display: none;
+      opacity: 0;
+      transform: translateY(100%);
+      pointer-events: none;
+    }
+
+    @starting-style {
+      .app-shell .account-menu.account-menu-sheet {
+        opacity: 0;
+        transform: translateY(100%);
+      }
+    }
+
+    .app-shell .account-menu.account-menu-sheet .account-sheet-grabber {
+      display: block;
+      width: 36px;
+      height: 5px;
+      margin: 0 auto 2px;
+      border-radius: var(--r-pill);
+      background: var(--hair-strong);
+      flex: none;
+    }
+
+    .app-shell .account-menu.account-menu-sheet .account-menu-head {
+      padding-bottom: 10px;
+      border-bottom: 0;
+    }
+
+    .app-shell .account-menu.account-menu-sheet .account-menu-section {
+      padding-bottom: 0;
+      border-bottom: 0;
+    }
+
+    .app-shell .account-menu.account-menu-sheet .account-menu-workspace {
+      padding: 12px 14px;
+      border-radius: var(--r-md);
+      background: var(--sheet-card);
+      border: 0.5px solid var(--hair);
+    }
+
+    .app-shell .account-menu.account-menu-sheet .account-menu-actions {
+      gap: 0;
+      border-radius: var(--r-md);
+      background: var(--sheet-card);
+      border: 0.5px solid var(--hair);
+      overflow: hidden;
+    }
+
+    .app-shell .account-menu.account-menu-sheet .account-menu-item {
+      position: relative;
+      min-height: 48px;
+      padding: 12px 14px;
+      border-radius: 0;
+    }
+
+    .app-shell .account-menu.account-menu-sheet .account-menu-item + .account-menu-item::before {
+      content: '';
+      position: absolute;
+      top: 0;
+      left: 44px;
+      right: 0;
+      height: 0.5px;
+      background: var(--hair);
+      pointer-events: none;
+    }
+
+    .app-shell .account-menu.account-menu-sheet .account-menu-footer {
+      border-top: 0;
+      padding: 2px 4px 0;
+    }
+  }
+
+  /* ── No Backdrop-Filter Fallback ── */
+  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .app-shell .mobile-header {
+      background: transparent;
+    }
+
+    .app-shell .mobile-header.is-scrolled {
+      background: var(--bg);
+      border-bottom: 0.5px solid var(--hair);
+    }
+
+    .app-shell .mobile-dock .mobile-tabbar,
+    .app-shell .mobile-dock .mobile-fab-orb,
+    .app-shell .mobile-back-btn,
+    .app-shell .mobile-avatar-orb {
+      background: var(--lg-bg-thick);
+    }
+  }
+
+  /* ── Reduced Transparency Fallback ── */
+  @media (prefers-reduced-transparency: reduce) {
+    .app-shell.is-desktop {
+      background-image: none;
+    }
+
+    .app-shell .mobile-header {
+      background: transparent;
+    }
+
+    .app-shell .mobile-header.is-scrolled {
+      background: var(--bg);
+      border-bottom: 0.5px solid var(--hair);
+    }
+
+    .app-shell .macos-sidebar,
+    .app-shell .mobile-dock .mobile-tabbar,
+    .app-shell .mobile-dock .mobile-fab-orb,
+    .app-shell .mobile-back-btn,
+    .app-shell .mobile-avatar-orb,
+    .app-shell .account-menu:not(.account-menu-sheet),
+    .app-shell .toast {
+      background: var(--lg-bg-thick);
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+
+    .app-shell .account-menu.account-menu-sheet {
+      background: var(--sheet-canvas);
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+  }
+
+  /* ── Reduced Motion: Remove Spatial Motion, Keep Gentle Opacity Fade ── */
+  @media (prefers-reduced-motion: reduce) {
+    .app-shell .sidebar-workspace-btn:active,
+    .app-shell .sidebar-item:active,
+    .app-shell .sidebar-account-btn:active,
+    .app-shell .mobile-back-btn:active,
+    .app-shell .mobile-dock .mobile-tabbar > a:active,
+    .app-shell .mobile-dock .mobile-fab-orb:active,
+    main.login-shell .login-actions .login-cta-primary:not(:disabled):active,
+    main.login-shell .login-actions .login-cta-secondary:not(:disabled):active {
+      transform: none;
+    }
+
+    .app-shell .mobile-header .mobile-header-title,
+    .app-shell .mobile-header.is-scrolled .mobile-header-title {
+      transform: none;
+      transition: opacity 150ms ease-out;
+    }
+
+    .app-shell .account-menu-backdrop {
+      transition:
+        opacity 150ms ease-out,
+        display 150ms allow-discrete;
+    }
+
+    .app-shell .account-menu,
+    .app-shell .account-menu[hidden],
+    .app-shell .account-menu.account-menu-sheet,
+    .app-shell .account-menu.account-menu-sheet[hidden] {
+      transform: none;
+      transition:
+        opacity 150ms ease-out,
+        display 150ms allow-discrete;
+    }
+
+    @starting-style {
+      .app-shell .account-menu,
+      .app-shell .account-menu.account-menu-sheet {
+        opacity: 0;
+        transform: none;
+      }
+    }
+  }
+
+  /* ── Forced Colors (High Contrast) ── */
+  @media (forced-colors: active) {
+    .app-shell.is-desktop {
+      background-image: none;
+    }
+
+    .app-shell .macos-sidebar,
+    .app-shell .sidebar-workspace-btn,
+    .app-shell .sidebar-account-btn,
+    .app-shell .mobile-back-btn,
+    .app-shell .mobile-avatar-orb,
+    .app-shell .mobile-dock .mobile-tabbar,
+    .app-shell .mobile-dock .mobile-fab-orb,
+    .app-shell .account-ws-list,
+    .app-shell .account-menu,
+    .app-shell .account-menu.account-menu-sheet,
+    .app-shell .account-menu.account-menu-sheet .account-menu-workspace,
+    .app-shell .account-menu.account-menu-sheet .account-menu-actions,
+    main.login-shell .login-actions .login-cta-primary,
+    main.login-shell .login-actions .login-cta-secondary {
+      border: 1px solid CanvasText;
+      box-shadow: none;
+    }
+
+    .app-shell .sidebar-item[aria-current='page'],
+    .app-shell .sidebar-item.active,
+    .app-shell .mobile-dock .mobile-tabbar > a[aria-current='page'],
+    .app-shell .mobile-dock .mobile-tabbar > a.active {
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
+    }
+
+    .app-shell .mobile-header {
+      border: 0;
+    }
+
+    .app-shell .mobile-header.is-scrolled {
+      border-bottom: 1px solid CanvasText;
+    }
+
+    .app-shell .account-menu.account-menu-sheet .account-sheet-grabber {
+      background: CanvasText;
+    }
+  }
+}

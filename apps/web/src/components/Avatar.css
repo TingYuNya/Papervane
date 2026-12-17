@@ -1,0 +1,107 @@
+/* Papervane · Apple Purity Avatar */
+
+@layer components {
+  .entity-avatar {
+    position: relative;
+    width: 44px;
+    height: 44px;
+    flex: none;
+    display: inline-grid;
+    place-items: center;
+    border-radius: 50%;
+    overflow: hidden;
+    isolation: isolate;
+    background: var(--fill-2);
+    color: var(--ink-2);
+    font-size: 17px;
+    font-weight: 600;
+    line-height: 1;
+    letter-spacing: -0.02em;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .entity-avatar::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    box-shadow: inset 0 0 0 0.5px var(--image-outline);
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .entity-avatar[data-size="xs"] {
+    width: 24px;
+    height: 24px;
+    font-size: 11px;
+  }
+
+  .entity-avatar[data-size="sm"] {
+    width: 32px;
+    height: 32px;
+    font-size: 13px;
+  }
+
+  .entity-avatar[data-size="lg"] {
+    width: 56px;
+    height: 56px;
+    font-size: 22px;
+  }
+
+  .entity-avatar[data-size="xl"] {
+    width: 64px;
+    height: 64px;
+    font-size: 26px;
+  }
+
+  .entity-avatar[data-tone="source"],
+  .entity-avatar[data-tone="channel"] {
+    background: var(--fill-2);
+    color: var(--ink-2);
+  }
+
+  .entity-avatar-monogram {
+    position: relative;
+    z-index: 0;
+    opacity: 1;
+    transition: opacity 180ms var(--ease-out, ease-out);
+  }
+
+  .entity-avatar[data-loaded="true"] .entity-avatar-monogram {
+    opacity: 0;
+  }
+
+  .entity-avatar img {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    opacity: 0;
+    transition: opacity 180ms var(--ease-out, ease-out);
+  }
+
+  .entity-avatar img[data-loaded="true"] {
+    opacity: 1;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .entity-avatar-monogram,
+    .entity-avatar img {
+      transition-duration: 120ms;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .entity-avatar {
+      border: 1px solid CanvasText;
+    }
+
+    .entity-avatar::after {
+      box-shadow: none;
+    }
+  }
+}

@@ -1,0 +1,492 @@
+@layer reset, tokens, base, primitives, components, pages, overrides;
+
+@layer components {
+  /* ── Standalone & Embedded iOS Destructive Row (Zero SettingsPage.css dependency) ── */
+  .privacy-settings {
+    min-width: 0;
+    background: var(--surface);
+    border-radius: var(--r-card, 20px);
+    border: 1px solid transparent;
+    box-shadow: var(--card-rim);
+    overflow: hidden;
+  }
+
+  /* Flush inside parent GroupedList ([data-inset]) or legacy .ios-group container */
+  :is(.ios-group, [data-inset]) > .privacy-settings {
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  details > .privacy-settings {
+    margin-top: 8px;
+  }
+
+  .privacy-trigger-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3, 12px);
+    width: 100%;
+    min-height: 56px;
+    padding: 12px 14px 12px 16px;
+    margin: 0;
+    border: 0;
+    background: transparent;
+    text-align: start;
+    color: var(--ink);
+    cursor: pointer;
+    touch-action: manipulation;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    transition: background-color var(--motion-press, 140ms) var(--ease-out, ease-out);
+  }
+
+  .privacy-trigger-row:active {
+    background-color: var(--fill);
+  }
+
+  .privacy-trigger-row:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+    border-radius: inherit;
+  }
+
+  .privacy-row-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    min-height: 24px;
+    flex: none;
+    color: var(--danger);
+  }
+
+  .privacy-row-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .privacy-row-title {
+    font-size: 0.9375rem;
+    font-weight: 500;
+    line-height: 1.38;
+    color: var(--danger);
+    overflow-wrap: anywhere;
+  }
+
+  .privacy-row-subtitle {
+    font-size: var(--text-caption, 13px);
+    font-weight: 400;
+    line-height: 1.4;
+    color: var(--ink-2);
+    overflow-wrap: anywhere;
+  }
+
+  .privacy-row-chevron {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    margin-inline-start: auto;
+    color: var(--ink-3);
+    transition: color var(--motion-press, 140ms) var(--ease-out, ease-out);
+  }
+
+  /* ── Sheet Body Content ── */
+  .privacy-sheet-body {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .privacy-boundary {
+    margin: 0;
+    font-size: var(--text-caption, 13px);
+    line-height: 1.55;
+    color: var(--ink-2);
+    overflow-wrap: anywhere;
+  }
+
+  .privacy-alert {
+    margin: 0;
+    border: 0.5px solid var(--hair);
+  }
+
+  /* ── Smooth Loading -> Preview Transition (Zero @keyframes) ── */
+  .privacy-loading {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    opacity: 1;
+    transition: opacity 180ms var(--ease-out, ease-out);
+  }
+
+  @starting-style {
+    .privacy-loading {
+      opacity: 0;
+    }
+  }
+
+  .privacy-loading-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--text-sm, 15px);
+    font-weight: 500;
+    color: var(--ink-2);
+  }
+
+  .privacy-skeleton-card {
+    border-radius: var(--r-lg, 14px);
+    background: var(--surface);
+    border: 0.5px solid var(--hair);
+    overflow: hidden;
+  }
+
+  .privacy-skeleton-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 13px 16px;
+  }
+
+  .privacy-skeleton-row + .privacy-skeleton-row::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    inset-inline-start: 16px;
+    inset-inline-end: 0;
+    height: 0.5px;
+    background: var(--hair);
+  }
+
+  .privacy-skeleton-bar {
+    display: block;
+    height: 12px;
+    border-radius: 6px;
+    background: var(--fill-2);
+  }
+
+  .privacy-skeleton-bar--label {
+    width: 44%;
+  }
+
+  .privacy-skeleton-bar--value {
+    width: 24%;
+  }
+
+  .privacy-preview {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    opacity: 1;
+    transform: translateY(0);
+    transition:
+      opacity 220ms var(--ease-out, ease-out),
+      transform 220ms var(--ease-out, ease-out);
+  }
+
+  @starting-style {
+    .privacy-preview {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+  }
+
+  /* ── Inset Grouped Counts Table ── */
+  .privacy-counts {
+    margin: 0;
+    padding: 0;
+    border-radius: var(--r-lg, 14px);
+    background: var(--surface);
+    border: 0.5px solid var(--hair);
+    overflow: hidden;
+  }
+
+  .privacy-counts > div {
+    position: relative;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 4px 16px;
+    padding: 11px 16px;
+  }
+
+  .privacy-counts > div + div::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    inset-inline-start: 16px;
+    inset-inline-end: 0;
+    height: 0.5px;
+    background: var(--hair);
+  }
+
+  .privacy-counts dt {
+    color: var(--ink-2);
+    font-size: 14px;
+    line-height: 1.4;
+  }
+
+  .privacy-counts dd {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1.4;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .privacy-scope-note {
+    margin: 0;
+    padding: 0 2px;
+    font-size: var(--text-caption, 13px);
+    line-height: 1.55;
+    color: var(--ink-2);
+    overflow-wrap: anywhere;
+  }
+
+  /* ── Distinct Hard Blockers (--danger) vs Advisory Warnings (--warn) ── */
+  .privacy-callout {
+    padding: 12px 14px;
+    border-radius: var(--r-lg, 14px);
+    font-size: 14px;
+    line-height: 1.5;
+    border: 0.5px solid var(--hair);
+  }
+
+  .privacy-callout--danger {
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+
+  .privacy-callout--warn {
+    background: var(--warn-soft);
+    color: var(--ink);
+  }
+
+  .privacy-callout--warn .privacy-callout-header .icon {
+    color: var(--warn);
+  }
+
+  .privacy-callout-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+  }
+
+  .privacy-callout ul {
+    margin: 8px 0 0;
+    padding-inline-start: 20px;
+    color: var(--ink);
+  }
+
+  .privacy-callout li + li {
+    margin-top: 6px;
+  }
+
+  .privacy-callout--danger li::marker {
+    color: var(--danger);
+  }
+
+  .privacy-callout--warn li::marker {
+    color: var(--warn);
+  }
+
+  .privacy-expired-note {
+    margin: 0;
+    padding: 10px 14px;
+    border-radius: var(--r-sm, 10px);
+    background: var(--warn-soft);
+    border: 0.5px solid var(--hair);
+    color: var(--ink);
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.45;
+  }
+
+  /* ── Confirmation Form (Checkbox + Typed Confirmation) ── */
+  .privacy-confirm-form {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    opacity: 1;
+    transform: translateY(0);
+    transition:
+      opacity 220ms var(--ease-out, ease-out),
+      transform 220ms var(--ease-out, ease-out);
+  }
+
+  @starting-style {
+    .privacy-confirm-form {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+  }
+
+  .privacy-consent {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    min-height: 48px;
+    padding: 12px 14px;
+    border-radius: var(--r-lg, 14px);
+    background: var(--surface);
+    border: 0.5px solid var(--hair);
+    font-size: 14px;
+    line-height: 1.48;
+    color: var(--ink);
+    cursor: pointer;
+    touch-action: manipulation;
+    transition: background-color var(--motion-press, 140ms) var(--ease-out, ease-out);
+  }
+
+  .privacy-consent input {
+    width: 20px;
+    height: 20px;
+    margin: 1px 0 0;
+    flex: none;
+    accent-color: var(--accent);
+  }
+
+  .field.privacy-confirm-field {
+    gap: 6px;
+  }
+
+  .field.privacy-confirm-field > span {
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--ink);
+  }
+
+  .field.privacy-confirm-field .privacy-confirm-input {
+    font-size: 16px;
+    min-height: 44px;
+  }
+
+  /* ── Sticky Sheet Footer Actions ── */
+  .privacy-sheet-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    width: 100%;
+  }
+
+  .privacy-action-btn {
+    min-height: 44px;
+    min-width: 96px;
+  }
+
+  .privacy-confirm-submit:not(:disabled) {
+    background: var(--danger-fill);
+    color: #ffffff;
+  }
+
+  /* ── Fine-Pointer Hover ONLY (Zero Sticky Hover on Touch Devices) ── */
+  @media (hover: hover) and (pointer: fine) {
+    .privacy-trigger-row:hover {
+      background-color: var(--fill);
+    }
+
+    .privacy-trigger-row:active {
+      background-color: var(--fill-2);
+    }
+
+    .privacy-trigger-row:hover .privacy-row-chevron {
+      color: var(--ink-2);
+    }
+
+    .privacy-consent:hover {
+      background-color: var(--fill-2);
+    }
+
+    .privacy-confirm-submit:not(:disabled):hover {
+      filter: brightness(0.94);
+    }
+  }
+
+  /* ── Mobile Layout (<= 760px / Drawer Bottom Sheet) ── */
+  @media (max-width: 760px) {
+    .privacy-row-title {
+      font-size: 1rem;
+    }
+
+    .field.privacy-confirm-field .privacy-confirm-input {
+      font-size: max(16px, 1rem);
+      min-height: 48px;
+    }
+
+    .privacy-sheet-actions {
+      flex-direction: column-reverse;
+      gap: 10px;
+    }
+
+    .privacy-action-btn {
+      width: 100%;
+      min-height: 48px;
+      border-radius: var(--r-md, 12px);
+      font-size: 16px;
+    }
+  }
+
+  [data-surface='drawer'] .field.privacy-confirm-field .privacy-confirm-input {
+    font-size: max(16px, 1rem);
+    min-height: 48px;
+  }
+
+  [data-surface='drawer'] .privacy-sheet-actions {
+    flex-direction: column-reverse;
+    gap: 10px;
+  }
+
+  [data-surface='drawer'] .privacy-action-btn {
+    width: 100%;
+    min-height: 48px;
+    border-radius: var(--r-md, 12px);
+    font-size: 16px;
+  }
+
+  /* ── Reduced Motion (Opacity-Only Fallback) ── */
+  @media (prefers-reduced-motion: reduce) {
+    .privacy-preview,
+    .privacy-confirm-form {
+      transform: none;
+      transition: opacity 150ms ease-out;
+    }
+
+    @starting-style {
+      .privacy-preview,
+      .privacy-confirm-form {
+        opacity: 0;
+        transform: none;
+      }
+    }
+  }
+
+  /* ── Forced Colors / High Contrast ── */
+  @media (forced-colors: active) {
+    .privacy-settings,
+    .privacy-counts,
+    .privacy-callout,
+    .privacy-expired-note,
+    .privacy-consent {
+      border: 1px solid CanvasText;
+      box-shadow: none;
+    }
+
+    .privacy-counts > div + div::before {
+      height: 1px;
+      background: GrayText;
+    }
+  }
+}
