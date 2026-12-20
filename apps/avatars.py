@@ -8,6 +8,7 @@ import time
 from urllib.parse import quote, urlsplit
 
 from apps.bot.telegram_api import TelegramApi
+from apps.network_deadline import addresses as resolve_addresses, DNS_TIMEOUT_SECONDS, SocketDeadline
 from apps.worker.media import _PinnedConnection, _remaining
 
 MAX_BYTES = 512 * 1024
@@ -68,7 +69,10 @@ class AvatarFetcher:
 
     def _addresses(self,host,deadline):
         if not self.dns_slots.acquire(blocking=False): raise ValueError('avatar_dns_busy')
-        try: future=self.dns_pool.submit(socket.getaddrinfo,host,443,type=socket.SOCK_STREAM)
+        # A cancelled avatar cannot occupy an executor thread indefinitely.
+        try:
+            future = self.dns_pool.submit(resolve_addresses, host, 443, time.monotonic() + DNS_TIMEOUT_SECONDS,
+                                          resolver=socket.getaddrinfo)
         except Exception:
             self.dns_slots.release();raise
         future.add_done_callback(lambda _:self.dns_slots.release())
@@ -82,9 +86,13 @@ class AvatarFetcher:
         parsed=urlsplit(url)
         addresses=self._addresses(parsed.hostname,deadline)
         connection=_PinnedConnection(parsed.hostname,addresses[0],deadline)
+        guard = SocketDeadline(deadline)
+        response = None
         try:
             target=parsed.path+('?' + parsed.query if parsed.query else '')
             connection.request('GET',target,headers={'Accept':'image/jpeg,image/png,image/gif,image/webp','Accept-Encoding':'identity'})
+            if connection.sock is not None:
+                guard.attach(connection.sock)
             response=connection.getresponse()
             if response.status!=200 or response.getheader('Content-Encoding','identity').lower()!='identity':return None
             length=response.getheader('Content-Length')
@@ -99,4 +107,8 @@ class AvatarFetcher:
             if not body or len(body)>MAX_BYTES:return None
             mime=image_type(body,response.getheader('Content-Type',''))
             return (bytes(body),mime) if mime else None
-        finally:connection.close()
+        finally:
+            guard.stop()
+            if response is not None:
+                response.close()
+            connection.close()

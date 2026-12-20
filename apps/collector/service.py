@@ -4,7 +4,7 @@ import logging
 import time
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
 from threading import Event
@@ -17,7 +17,7 @@ from apps.api.app.auth.service import formal_workspace
 from apps.api.app.auth.session import normalized_utc
 from apps.api.app.db import (
     ChannelStatus, Subscription, SubscriptionStatus, TelegramChannel,
-    Workspace, WorkspaceSourceStatus, WorkspaceXSource, XPost, XSource, XSourceStatus,
+    Workspace, WorkspaceSourceStatus, WorkspaceXCredential, WorkspaceXSource, XPost, XSource, XSourceStatus,
 )
 from apps.delivery_queue import DeliveryQueue
 from apps.route_limits import limited_ids
@@ -64,6 +64,8 @@ class _Continuation:
     newest: str | None
     visited: frozenset[str] = field(repr=False)
     eligible: frozenset[str]
+    failed_reads: int = 0
+    check_head: bool = False
 
 
 @dataclass(frozen=True)
@@ -90,6 +92,7 @@ class CollectorService:
         *,
         workspace_id: str | None = None,
         credential_fingerprint: str | None = None,
+        credential_epoch: str | None = None,
         stop_event: Event | None = None,
         queue: DeliveryQueue | None = None,
         metrics=None,
@@ -104,6 +107,16 @@ class CollectorService:
     ) -> None:
         self._metrics = metrics
         self._credential_fingerprint = credential_fingerprint
+        self._check_credential = credential_fingerprint is not None or credential_epoch is not None
+        if workspace_id and credential_fingerprint and credential_epoch is None:
+            # Older callers supplied only a fingerprint. Pin the current grant
+            # once, before any reads; reinstalling the same token is a new grant.
+            with session_factory() as db:
+                credential_epoch = db.scalar(select(WorkspaceXCredential.epoch).where(
+                    WorkspaceXCredential.workspace_id == workspace_id,
+                    WorkspaceXCredential.token_fingerprint == credential_fingerprint,
+                ))
+        self._credential_epoch = credential_epoch
         self._stop_event = stop_event
         self._session_factory = session_factory
         self._api = api
@@ -179,7 +192,7 @@ class CollectorService:
 
     def consume_stream(self, stop_event: Event, *, connection_seconds: int) -> int:
         ingested = 0
-        if self._workspace_id and self._credential_fingerprint is not None:
+        if self._check_credential:
             with self._session_factory() as db:
                 if not self._accept_verification(db):
                     return 0
@@ -357,6 +370,11 @@ class CollectorService:
             log_skip(self._logger, stage, "credential_rejected", source_id=source_id)
             return True
         if exc.status_code == 429:
+            if getattr(self._api, "manages_rate_limits", False) is True:
+                # The provider can still admit an independent feed while the
+                # primary timeline is cooling down. Local limits were handled above.
+                log_skip(self._logger, stage, "rate_limited", source_id=source_id)
+                return False
             strikes = min(5, self._source_429_strikes.get(source_id, 0) + 1)
             self._source_429_strikes[source_id] = strikes
             delay = (min(exc.retry_after, 86400) if type(exc.retry_after) is int and exc.retry_after > 0
@@ -369,6 +387,31 @@ class CollectorService:
             reason = "upstream_failure"
         log_skip(self._logger, stage, reason, source_id=source_id)
         return False
+
+    def _page_failure(self, source_id: str, exc: Exception, *, stream_only: bool) -> None:
+        pending = self._continuations.get(source_id)
+        if pending is None:
+            return
+        invalid = isinstance(exc, XApiError) and (
+            exc.status_code in {400, 404} or exc.title == "invalid_response"
+        )
+        if stream_only or self._workspace_id:
+            if invalid:
+                self._continuations.pop(source_id, None)
+            return
+        limited = isinstance(exc, XApiError) and exc.status_code == 429
+        if pending.check_head:
+            # A failed head read says nothing about the older page. Give the
+            # latter another turn once the provider admits timeline reads.
+            self._continuations[source_id] = replace(pending, check_head=limited)
+        elif limited:
+            self._continuations[source_id] = replace(pending, check_head=True)
+        elif invalid or pending.failed_reads:
+            # A stale token can fail with a generic 5xx or timeout indefinitely.
+            # Abandon its entire chain and replay from the durable boundary.
+            self._continuations.pop(source_id, None)
+        else:
+            self._continuations[source_id] = replace(pending, failed_reads=1, check_head=True)
 
     def _poll_sources_with_count(self, *, stream_only: bool = False) -> tuple[int, int]:
         with self._session_factory() as db:
@@ -410,9 +453,9 @@ class CollectorService:
                     # remaining budget on part of a multi-page timeline.
                     advanced = self._continuations.get(source.id) is not previous
                     return 0, False, int(advanced)
-                if exc.status_code in {400, 404} or exc.title == "invalid_response":
-                    self._continuations.pop(source.id, None)
+                self._page_failure(source.id, exc, stream_only=stream_only)
             except Exception as exc:
+                self._page_failure(source.id, exc, stream_only=stream_only)
                 reason = "timeout" if isinstance(exc, TimeoutError) else "source_failed"
                 log_skip(self._logger, stage, reason, source_id=source.id)
                 self._link_health(source, eligible, "source_unavailable")
@@ -495,13 +538,16 @@ class CollectorService:
         if not stream_only:
             cursor["username"] = source.username
         paged = getattr(self._api, "supports_pagination", False) is True
-        token = pending.token if pending else None
+        check_head = pending is not None and pending.check_head
+        token = pending.token if pending and not check_head else None
         visited = set(pending.visited) if pending else set()
         newest = pending.newest if pending else None
         if pending:
             eligible.intersection_update(pending.eligible)
         items: list[XPostEnvelope] = []
         truncated = False
+        snapshot_only = False
+        primary_limited = False
         fetch_error = None
         end = time.monotonic() + self._source_timeout
         for _ in range(self._compensation_max_pages):
@@ -532,6 +578,15 @@ class CollectorService:
                 break
             if not isinstance(page, (list, tuple)):
                 raise XApiError(None, "invalid_response", "时间线格式异常")
+            if check_head or getattr(page, "is_fallback", False) is True:
+                # A snapshot is useful for delivery, never for proving coverage
+                # of the primary timeline. It gets one read and no cursor.
+                if items or token:
+                    raise XApiError(None, "invalid_response", "续页来源发生变化")
+                snapshot_only = True
+                primary_limited = bool(getattr(page, "primary_retry_after", None))
+                items.extend(page)
+                break
             items.extend(page)
             token = getattr(page, "next_token", None)
             truncated = bool(getattr(page, "truncated", False))
@@ -590,13 +645,23 @@ class CollectorService:
                     ingested += int(result.created)
                 # RSS and some public timelines only know the original post's
                 # ID for a repost. It is not a cursor for the repost event.
-                if not failed and envelope.data.get("repost_uses_original_id") is not True:
+                if not snapshot_only and not failed and envelope.data.get("repost_uses_original_id") is not True:
                     safe_prefix = newer_post_id(safe_prefix, post_id)
             except Exception as exc:
                 failed = True
                 reason = "timeout" if isinstance(exc, TimeoutError) else "persist_failed"
                 log_skip(self._logger, stage, reason, source_id=source.id, post_id=post_id)
 
+        if snapshot_only:
+            if pending:
+                self._continuations[source.id] = replace(
+                    pending, eligible=frozenset(eligible), check_head=primary_limited,
+                )
+            if failed:
+                return ingested, False, "storage_error"
+            if primary_limited:
+                return ingested, False, "rate_limited"
+            return ingested, False, "backfill" if pending else "history_gap"
         if token and not failed:
             if safe_prefix:
                 newest = newer_post_id(newest, safe_prefix)
@@ -670,6 +735,7 @@ class CollectorService:
                     db, envelope, source_id=source_id,
                     workspace_id=self._workspace_id,
                     credential_fingerprint=self._credential_fingerprint,
+                    **({"credential_epoch": self._credential_epoch} if self._credential_epoch is not None else {}),
                     compensation=compensation,
                     expected_link_id=expected_link_id,
                     exclude_workspace_ids=excluded,
@@ -730,7 +796,7 @@ class CollectorService:
                 deferred += 1
                 continue
             try:
-                if self._workspace_id and self._credential_fingerprint is not None:
+                if self._check_credential:
                     with self._session_factory() as db:
                         if not self._accept_verification(db):
                             deferred += 1
@@ -772,13 +838,16 @@ class CollectorService:
     def _accept_verification(self, db: Session) -> bool:
         if self._stop_event is not None and self._stop_event.is_set():
             return False
-        if self._excluded_workspaces_provider or (self._workspace_id and self._credential_fingerprint is not None):
+        if self._excluded_workspaces_provider or self._check_credential:
             from apps.platform_policy import lock_policy
             lock_policy(db)
-        if self._workspace_id and self._credential_fingerprint is not None:
-            from apps.api.app.db import WorkspaceXCredential
+        if self._check_credential:
+            if not (self._workspace_id and self._credential_fingerprint and self._credential_epoch):
+                return False
             credential = db.get(WorkspaceXCredential, self._workspace_id, populate_existing=True)
-            if credential is None or credential.token_fingerprint != self._credential_fingerprint:
+            if (credential is None
+                    or credential.token_fingerprint != self._credential_fingerprint
+                    or credential.epoch != self._credential_epoch):
                 db.rollback()
                 return False
         return True

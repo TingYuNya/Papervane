@@ -38,8 +38,9 @@ from apps.collector.posts import PostIngestor
 from apps.collector.service import CollectorService
 from apps.delivery_queue import RedisDeliveryQueue, RedisDeliveryQueueConsumer
 from apps.forward_keys import revoke_key
+from apps.public_rate_limits import PublicRateLimits
 from apps.worker.service import DeliveryWorkerService
-from apps.x_api import XPostEnvelope
+from apps.x_api import XApiError, XPostEnvelope
 from scripts.migrate_sqlite_to_database import DatabaseCopyError, _upgrade, copy_database
 from scripts.sample_posts import PreviewMedia, examples
 from scripts.soak import Transport, initialize
@@ -163,6 +164,7 @@ def run_checks(root, env, stack):
     print("PASS sqlite migration, video and gap fields, overwrite prevention", flush=True)
 
     exercise_queue(db, source, url, client, stack)
+    check_public_limits(db)
     with db.session_factory.begin() as session:
         session.scalar(select(XPost).where(XPost.x_post_id == "20000000")).capture_required = True
     archive = str(root / "check.dump")
@@ -179,7 +181,9 @@ def run_checks(root, env, stack):
 
     def summary(database):
         with database.session_factory() as session:
-            tasks = dict(session.execute(select(DeliveryTask.id, DeliveryTask.status)).all())
+            tasks = session.execute(select(DeliveryTask.id, DeliveryTask.status, DeliveryTask.receipt_parts)
+                                    .order_by(DeliveryTask.id)).all()
+            check(any(parts and len(parts) > 1 for _, _, parts in tasks), "missing multi-part receipts")
             flags = session.scalar(select(WorkspaceXSource.collection_issue))
             return tasks, flags
 
@@ -191,6 +195,43 @@ def run_checks(root, env, stack):
     check_parallel_poll(restored)
     run(["createdb", *pg_args, "legacy"], env)
     check_legacy_upgrade(open_db(stack, local_url(root, "legacy")))
+
+
+def check_public_limits(db):
+    """Separate PostgreSQL connections compete for the same post-cooldown probe."""
+    now = [1000]
+    callers = [PublicRateLimits(db.session_factory, clock=lambda: now[0]) for _ in range(4)]
+
+    def refuse():
+        raise XApiError(429, "rate_limited", "synthetic", 120)
+
+    def call(index, read):
+        try:
+            return callers[index].call("synthetic", "timeline", "actor", read)
+        except XApiError as exc:
+            check(exc.status_code == 429 and exc.retry_after > 0, "unexpected throttle result")
+            return False
+
+    check(not call(0, refuse), "throttle not stored")
+    check(not call(1, lambda: True), "cooldown did not survive a new client")
+    now[0] += 120
+    barrier = Barrier(4, timeout=10)
+    entered = []
+
+    def contend(index):
+        def probe():
+            entered.append(index)
+            barrier.wait()
+            return True
+        won = call(index, probe)
+        if not won:
+            barrier.wait()
+        return won
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        check(sum(pool.map(contend, range(4))) == 1 and len(entered) == 1, "duplicate recovery probe")
+    check(call(0, lambda: True), "successful probe did not release cooldown")
+    print("PASS PostgreSQL public cooldown and four concurrent probe callers", flush=True)
 
 
 def check_parallel_poll(db):

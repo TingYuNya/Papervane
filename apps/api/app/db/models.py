@@ -399,6 +399,7 @@ class WorkspaceXSource(Base):
 
 class WorkspaceXCredential(Base):
     __tablename__ = "workspace_x_credentials"
+    epoch: Mapped[str] = mapped_column(String(36), nullable=False, default=new_uuid)
 
     workspace_id: Mapped[str] = mapped_column(String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), primary_key=True)
     encrypted_token: Mapped[str] = mapped_column(Text, nullable=False)
@@ -459,6 +460,7 @@ class AuditLog(Base):
 
 class XPost(Base):
     __tablename__ = "x_posts"
+    content_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("false"))
     __table_args__ = (
         Index("ix_x_posts_source_created", "x_source_id", "x_created_at"),
         Index("ix_x_posts_source_repost", "x_source_id", "repost_original_id"),
@@ -507,8 +509,32 @@ class XPostMedia(Base):
     post: Mapped[XPost] = relationship(back_populates="media")
 
 
+class XPostVariant(Base):
+    """Content visible only to the subscription and credential which collected it."""
+    __tablename__ = "x_post_variants"
+    __table_args__ = (
+        UniqueConstraint("post_id", "workspace_id", "link_id", "epoch", name="uq_post_variant_scope"),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    post_id: Mapped[str] = mapped_column(String(36), ForeignKey("x_posts.id", ondelete="CASCADE"), nullable=False)
+    workspace_id: Mapped[str] = mapped_column(String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    link_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    epoch: Mapped[str] = mapped_column(String(36), nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    media_data: Mapped[list[dict]] = mapped_column(JSON, nullable=False, default=list)
+    media_short_urls: Mapped[list[str] | None] = mapped_column(JSON)
+    is_reply: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_quote: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    capture_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+
 class DeliveryTask(Base):
     __tablename__ = "delivery_tasks"
+    content_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("false"))
+    variant_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("x_post_variants.id"))
+    variant: Mapped[XPostVariant | None] = relationship()
+    variant_visible: Mapped[bool | None] = query_expression()
+    receipt_parts: Mapped[list[dict] | None] = mapped_column(JSON)
     # Computed by delivery views only. No persisted or cached permissions.
     source_enabled: Mapped[bool] = query_expression()
     trial_pending: Mapped[bool] = query_expression()
@@ -556,6 +582,7 @@ class DeliveryTask(Base):
 
 class TestDelivery(Base):
     __tablename__ = "test_deliveries"
+    receipt_parts: Mapped[list[dict] | None] = mapped_column(JSON)
     __test__ = False
     __table_args__ = (
         Index("ix_test_deliveries_creator_created", "workspace_id", "created_by_user_id", "created_at"),

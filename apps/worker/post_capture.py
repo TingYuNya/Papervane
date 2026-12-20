@@ -4,19 +4,25 @@ from __future__ import annotations
 import asyncio
 import io
 import ipaddress
-import os
 import re
 import socket
+import threading
+import time
 from contextlib import suppress
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 import httpx
 
-from apps.bot.telegram_api import TelegramUpload
-from apps.runtime_guard import remaining_timeout, run_bounded
+from apps.runtime_guard import ReaderBusy, remaining_timeout, run_bounded
+from apps.worker import capture_process
+
+if TYPE_CHECKING:
+    from apps.bot.telegram_api import TelegramUpload
 
 _STATUS = re.compile(r"https://x\.com/(?:[a-zA-Z0-9_]{1,15}|i/web)/status/([0-9]{1,32})")
 _TIMEOUT = 18
+_CAPTURE_SLOTS = threading.BoundedSemaphore(2)
 _LOGIN = "capture_login_required"
 _UNAVAILABLE = "capture_unavailable"
 _TIMEOUT_CODE = "capture_timeout"
@@ -24,7 +30,7 @@ _TIMEOUT_CODE = "capture_timeout"
 
 class CaptureUnavailable(RuntimeError):
     def __init__(self, code: str = _UNAVAILABLE):
-        self.code = code if code in (_LOGIN, _TIMEOUT_CODE) else _UNAVAILABLE
+        self.code = code if code in (_LOGIN, _TIMEOUT_CODE, "capture_busy") else _UNAVAILABLE
         super().__init__(self.code)
 
 
@@ -196,8 +202,7 @@ async def _capture(url: str, post_id: str, timeout: float) -> bytes:
     from playwright.async_api import Error, async_playwright
     from playwright.async_api import TimeoutError as BrowserTimeout
 
-    env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "SYSTEMROOT", "PLAYWRIGHT_BROWSERS_PATH")
-           if k in os.environ}
+    env = capture_process.environment()
     limits = httpx.Limits(max_connections=12, max_keepalive_connections=0)
     async with httpx.AsyncHTTPTransport(trust_env=False, limits=limits) as transport:
         public = _PublicPage(url, transport, Error)
@@ -230,13 +235,19 @@ def capture_post(post_url: str) -> TelegramUpload:
         raise CaptureUnavailable()
     try:
         budget = remaining_timeout(_TIMEOUT)
-        data = run_bounded(lambda: asyncio.run(_capture(post_url, match[1], budget * .9)), budget)
+        end = time.monotonic() + budget
+        # The supervisor keeps its own deadline even if a caller's alarm interrupts the wait.
+        data = run_bounded(lambda: capture_process.render(post_url, end), budget, pool=_CAPTURE_SLOTS)
     except CaptureUnavailable:
         raise
+    except ReaderBusy:
+        raise CaptureUnavailable("capture_busy") from None
     except TimeoutError:
         raise CaptureUnavailable(_TIMEOUT_CODE) from None
     except (ImportError, OSError, RuntimeError, ValueError, httpx.HTTPError):
         raise CaptureUnavailable() from None
-    if not data.startswith(b"\xff\xd8\xff") or len(data) > 10_000_000:
+    if not data.startswith(b"\xff\xd8\xff") or len(data) > capture_process.MAX_IMAGE:
         raise CaptureUnavailable()
+    from apps.bot.telegram_api import TelegramUpload
+
     return TelegramUpload(io.BytesIO(data), "post.jpg", "image/jpeg", len(data))

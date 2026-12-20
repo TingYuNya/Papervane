@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session, aliased, selectinload
 from apps.bot.telegram_api import TelegramApiError, TelegramPreflightError, TelegramPreflightTimeout
 from apps.channel_management import lock_channel, pending_test_review
 from apps.collector.posts import subscription_matches
+from apps.delivery_content import authorized_variant, visible_post
 from apps.forward_cooldown import defer_channel, release_trial, trial_deadline
 from apps.post_content import post_permalink, public_post_id
 from apps.runtime_guard import OperationTimeout, deadline, log_skip
@@ -130,6 +131,7 @@ class ReviewRequest(ConfirmRequest):
 
 
 class TestDeliveryResponse(BaseModel):
+    receipt_parts: list[dict] | None = None
     id: str
     status: Literal["prepared", "sending", "sent", "failed", "uncertain", "expired"]
     channel_id: str
@@ -186,6 +188,7 @@ def payload_from(record: TestDelivery) -> DeliveryPayload:
     allowed = (data.get("capture_allowed") is True and data.get("include_images") is True
                and data.get("content_restricted") is False and not data.get("snapshot_redacted"))
     return DeliveryPayload(chat_id=data["chat_id"], text_chunks=tuple(data["text_chunks"]),
+                           cache_scope=data.get("variant_id"),
                            post_url=data["post_url"], reply_markup={},
                            published_label=data.get("published_label"), bot_username=data.get("bot_username"),
                            media=tuple(DeliveryMedia(**item) for item in data["media"]),
@@ -203,8 +206,12 @@ def publishable(record: TestDelivery) -> bool:
 
 
 def unchanged_visibility(db: Session, record: TestDelivery, *, for_update: bool = False) -> bool:
+    if record.snapshot.get("verified_scope") is not True:
+        return False
     statement = select(XPost.content_restricted).join(DeliveryTask, DeliveryTask.post_id == XPost.id).where(
         DeliveryTask.id == record.source_delivery_id, DeliveryTask.workspace_id == record.workspace_id,
+        DeliveryTask.content_verified.is_(True), DeliveryTask.variant_id == record.snapshot.get("variant_id"),
+        or_(and_(DeliveryTask.variant_id.is_(None), XPost.content_verified.is_(True)), authorized_variant()),
     )
     restricted = db.scalar(statement.with_for_update(of=XPost) if for_update else statement)
     return restricted is not None and restricted == record.snapshot.get("content_restricted", False)
@@ -253,6 +260,7 @@ def response(record: TestDelivery, db: Session) -> TestDeliveryResponse:
     elif blocked:
         error = TEST_ERRORS[blocked]
     return TestDeliveryResponse(
+        receipt_parts=record.receipt_parts,
         id=record.id, status=record.status, channel_id=record.channel_id, channel_title=data["channel_title"],
         source_delivery_id=data["source_delivery_id"], post_text=data["post_text"], post_url=data["post_url"],
         template_layout=data["template_layout"], include_images=data["include_images"], rule_draft=data.get("rule_draft"),
@@ -297,7 +305,9 @@ def prepare_test(payload: PrepareRequest, request: Request, access: WorkspaceAcc
     if blocked := trial_blocker(db, channel.workspace_id, source.id, channel.id):
         raise HTTPException(409, TEST_ERRORS[blocked])
     workspace = db.get(Workspace, access.membership.workspace_id)
-    post = source.post
+    post = visible_post(source)
+    if post is None:
+        raise HTTPException(409, "来源授权已变化或无法核实，请选择已核实的新帖子")
     draft = payload.rule_draft.model_dump(mode="json") if payload.rule_draft else None
     if draft is not None:
         if post.x_source_id != draft["x_source_id"]:
@@ -328,6 +338,7 @@ def prepare_test(payload: PrepareRequest, request: Request, access: WorkspaceAcc
     record = TestDelivery(workspace_id=workspace.id, created_by_user_id=access.user.id, channel_id=channel.id,
         source_delivery_id=source.id, created_at=now, expires_at=now + timedelta(minutes=5), status="prepared",
         snapshot={"source_delivery_id": source.id, "channel_title": channel.title, "chat_id": channel.telegram_chat_id,
+                  "verified_scope": True, "variant_id": source.variant_id,
                   "post_text": post.text, "warning_code": warning, "content_restricted": post.content_restricted,
                   "capture_allowed": capture_allowed, "capture_required": capture_required,
                   "text_chunks": list(split_text(delivery_text(post.text, post.media_short_urls), TELEGRAM_TEXT_LIMIT)), "post_url": post_url,
@@ -508,24 +519,27 @@ def send_test(delivery_id: str, payload: ConfirmRequest, request: Request,
                 raise _TrialCooldown(until, current_time)
         db.commit()
 
-    def primary(message_id: int) -> None:
+    def receipts(message_id: int | None, parts: list[dict]) -> None:
         nonlocal sent_any
-        sent_any = True
-        stored = db.execute(update(TestDelivery).where(TestDelivery.id == record.id, TestDelivery.telegram_message_id.is_(None))
-                            .values(telegram_message_id=message_id))
+        sent_any = message_id is not None
+        previous = None if len(parts) == 1 else message_id
+        stored = db.execute(update(TestDelivery).where(
+            TestDelivery.id == record.id, TestDelivery.telegram_message_id == previous,
+        ).values(telegram_message_id=message_id, receipt_parts=parts))
         # A receipt can arrive after a stalled send was reconciled and marked absent.
-        reopened = db.execute(update(TestDelivery).where(
-            TestDelivery.id == record.id, TestDelivery.status == "failed",
-            TestDelivery.error_code == "trial_confirm_not_sent",
-        ).values(status="uncertain", error_code="trial_late_receipt"))
-        if reopened.rowcount:
-            audit(db, record, "late_receipt")
+        if sent_any and stored.rowcount:
+            reopened = db.execute(update(TestDelivery).where(
+                TestDelivery.id == record.id, TestDelivery.status == "failed",
+                TestDelivery.error_code == "trial_confirm_not_sent",
+            ).values(status="uncertain", error_code="trial_late_receipt"))
+            if reopened.rowcount:
+                audit(db, record, "late_receipt")
         db.commit()
         if not stored.rowcount:
             raise _TestUnavailable()
 
     sender = MessageSender(request.app.state.test_delivery_api, before_request=before_request,
-                           before_capture=lambda: before_request(reserve=False))
+                           before_capture=lambda: before_request(reserve=False), on_receipts=receipts)
     try:
         # Leave headroom before an interrupted preview ages into manual review.
         budget = min(request.app.state.settings.delivery_task_timeout_seconds, 14 * 60)
@@ -538,7 +552,7 @@ def send_test(delivery_id: str, payload: ConfirmRequest, request: Request,
                 prepared = replace(sending_payload, media=(), warning_code=f"{exc.code}_fallback",
                                    capture_required=sending_payload.capture_allowed
                                    and not any(chunk.strip() for chunk in sending_payload.text_chunks))
-            result = sender.send(prepared, on_primary_message=primary)
+            result = sender.send(prepared)
         finish(db, record, "sent", result.warning_code)
     except _TrialCooldown:
         finish(db, record, "failed", "trial_cooldown")

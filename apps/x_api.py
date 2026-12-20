@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+import http.client
 import json
 import logging
 import math
@@ -14,6 +16,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 
 from apps.credential_health import begin_observation, finish_observation
+from apps.network_deadline import SocketDeadline, TimedHandler, TimedProxy, remaining
 from apps.runtime_guard import OperationTimeout, check_deadline, log_skip, remaining_timeout
 
 logger = logging.getLogger(__name__)
@@ -24,8 +27,30 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+@contextmanager
 def urlopen(request, *, timeout):
-    return build_opener(NoRedirect).open(request, timeout=timeout)
+    stream_end = getattr(request, "stream_end", None)
+    end = time.monotonic() + remaining_timeout(timeout)
+    guard = request.guard = SocketDeadline(min(end, stream_end) if stream_end is not None else end)
+    try:
+        opener = build_opener(NoRedirect, TimedHandler(), TimedProxy())
+        try:
+            response = opener.open(request, timeout=remaining(guard.end))
+        except HTTPError as exc:
+            exc.close()  # Only status and headers are used, never a remote error body.
+            remaining(guard.end)
+            raise
+        with response:
+            remaining(guard.end)
+            if stream_end is not None:
+                guard.set_end(stream_end)
+                response.stream_guard = guard
+                response.stream_end = stream_end
+            yield response
+            if stream_end is None:
+                remaining(guard.end)
+    finally:
+        guard.stop()
 
 
 @dataclass
@@ -65,10 +90,14 @@ class XPostPage(list[XPostEnvelope]):
     """A list for legacy consumers, with an optional continuation for the collector."""
 
     def __init__(self, items: Iterable[XPostEnvelope] = (), *, next_token: str | None = None,
-                 truncated: bool = False) -> None:
+                 truncated: bool = False, is_fallback: bool = False,
+                 primary_retry_after: int | None = None) -> None:
         super().__init__(items)
         self.next_token = next_token
         self.truncated = truncated
+        # Even a complete fallback snapshot cannot confirm the primary cursor.
+        self.is_fallback = is_fallback
+        self.primary_retry_after = primary_retry_after
 
 
 _COMMON_FIELDS = (
@@ -111,7 +140,12 @@ def _read_chunk(response: Any, size: int, timeout: float) -> bytes:
     sock = getattr(raw, "_sock", None)
     if isinstance(sock, socket.socket):
         sock.settimeout(timeout)
+    guard = getattr(response, "stream_guard", None)
+    if guard is not None:
+        guard.set_end(min(response.stream_end, time.monotonic() + timeout))
     chunk = response.read1(size)
+    if guard is not None and time.monotonic() < response.stream_end:
+        guard.set_end(response.stream_end)
     check_deadline()
     return chunk
 
@@ -191,6 +225,7 @@ class XApi:
             method="GET",
         )
         started_at = time.monotonic()
+        request.stream_end = started_at + stop_after_seconds
         check_deadline()
         self._check_budget()
         self._observe("attempt")
@@ -274,8 +309,10 @@ class XApi:
             finish_observation(self._credential_observer, credential_ticket, exc.code)
             self._observe("http_error", exc.code)
             raise self._http_error(exc) from None
-        except (URLError, TimeoutError, socket.timeout, OSError):
+        except (URLError, OSError, http.client.HTTPException):
             finish_observation(self._credential_observer, credential_ticket)
+            if time.monotonic() >= request.stream_end:
+                return
             self._observe("network_error")
             log_skip(logger, "x.stream", "network_or_timeout")
             raise XApiError(None, "network_unavailable", "X Filtered Stream 网络不可用") from None
@@ -402,7 +439,7 @@ class XApi:
             finish_observation(self._credential_observer, credential_ticket, exc.code)
             self._observe("http_error", exc.code)
             raise self._http_error(exc) from None
-        except (URLError, TimeoutError, socket.timeout, OSError):
+        except (URLError, OSError, http.client.HTTPException):
             finish_observation(self._credential_observer, credential_ticket)
             self._observe("network_error")
             raise XApiError(None, "network_unavailable", "无法连接 X API") from None

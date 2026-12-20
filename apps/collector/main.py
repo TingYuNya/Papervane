@@ -69,6 +69,7 @@ class WorkspaceWorker:
     fingerprint: str
     stop_event: threading.Event
     thread: threading.Thread
+    epoch: str | None = None
 
 
 def _join(thread: threading.Thread, timeout: float) -> None:
@@ -105,6 +106,7 @@ def run_workspace(
     stopped: threading.Event,
     logger: logging.Logger,
     credential_fingerprint: str | None = None,
+    credential_epoch: str | None = None,
 ) -> None:
     with ExitStack() as cleanup:
         queue = RedisDeliveryQueue(settings.redis_url, stream_name=settings.delivery_queue_stream)
@@ -126,6 +128,7 @@ def run_workspace(
                 credential_observer=credential_observer, budget=XRequestBudget(database.session_factory)),
             workspace_id=workspace_id,
             credential_fingerprint=credential_fingerprint if workspace_id else None,
+            **({"credential_epoch": credential_epoch} if credential_epoch else {}),
             stop_event=stopped,
             queue=queue, metrics=metrics,
             compensation_max_pages=settings.x_compensation_max_pages,
@@ -190,39 +193,42 @@ class WorkspaceCollectorSupervisor:
 
     def refresh(self) -> None:
         with self._database.session_factory() as db:
-            credentials = dict(db.execute(select(
-                WorkspaceXCredential.workspace_id, WorkspaceXCredential.token_fingerprint,
-            ).where(WorkspaceXCredential.workspace_id.in_(select(Workspace.id).where(formal_workspace())))).all())
+            credentials = {
+                key: (fingerprint, epoch)
+                for key, fingerprint, epoch in db.execute(select(
+                    WorkspaceXCredential.workspace_id, WorkspaceXCredential.token_fingerprint, WorkspaceXCredential.epoch,
+                ).where(WorkspaceXCredential.workspace_id.in_(select(Workspace.id).where(formal_workspace()))))
+            }
 
         for workspace_id, worker in list(self._workers.items()):
-            if credentials.get(workspace_id) != worker.fingerprint:
+            if credentials.get(workspace_id) != (worker.fingerprint, worker.epoch):
                 worker.stop_event.set()
             if not worker.thread.is_alive():
                 worker.thread.join()
                 del self._workers[workspace_id]
 
-        for workspace_id, fingerprint in credentials.items():
+        for workspace_id, (fingerprint, epoch) in credentials.items():
             if workspace_id in self._workers:
                 continue
             failed = self._unavailable.get(workspace_id)
-            if failed and failed[0] == fingerprint and time.monotonic() < failed[1]:
+            if failed and failed[0] == epoch and time.monotonic() < failed[1]:
                 continue
             try:
                 with self._database.session_factory() as db:
                     row = db.get(WorkspaceXCredential, workspace_id)
-                    if row is None or row.token_fingerprint != fingerprint:
+                    if row is None or row.token_fingerprint != fingerprint or not epoch or row.epoch != epoch:
                         continue
                     token = resolve_workspace_x_token(db, workspace_id, self._settings.credential_encryption_key)
                     if not _valid_token(token, self._settings.credential_encryption_key, fingerprint):
                         raise CredentialUnavailable("凭据校验不匹配")
             except Exception:
-                self._unavailable[workspace_id] = (fingerprint, time.monotonic() + 60)
+                self._unavailable[workspace_id] = (epoch, time.monotonic() + 60)
                 log_skip(self._logger, "collector.supervisor", "credential_unavailable", source_id=workspace_id)
                 continue
             stopped = threading.Event()
             thread = threading.Thread(
                 target=run_workspace,
-                args=(self._database, self._settings, workspace_id, token, stopped, self._logger, fingerprint),
+                args=(self._database, self._settings, workspace_id, token, stopped, self._logger, fingerprint, epoch),
                 name="x-collector-workspace",
                 daemon=True,
             )
@@ -231,7 +237,7 @@ class WorkspaceCollectorSupervisor:
             except Exception:
                 log_skip(self._logger, "collector.supervisor", "start_failed", source_id=workspace_id)
                 continue
-            self._workers[workspace_id] = WorkspaceWorker(fingerprint, stopped, thread)
+            self._workers[workspace_id] = WorkspaceWorker(fingerprint, stopped, thread, epoch)
             self._unavailable.pop(workspace_id, None)
             self._logger.info("x-collector workspace started")
 

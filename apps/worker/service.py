@@ -32,6 +32,7 @@ from apps.channel_management import lock_delivery_channel, lock_channel, pending
 from apps.collector.enqueue import DeliveryTaskEnqueuer
 from apps.collector.posts import matches_post
 from apps.delivery_queue import DeliveryQueueConsumer, DeliveryQueueError, DeliveryQueueMessage
+from apps.delivery_content import visible_post
 from apps.forward_cooldown import defer_channel, release_task, task_deadline
 from apps.post_content import post_permalink, public_post_id
 from apps.runtime_guard import OperationTimeout, check_deadline, deadline, log_skip, suspend_interrupt
@@ -292,7 +293,10 @@ class DeliveryWorkerService:
             elif task.channel.status != ChannelStatus.active or not task.channel.bot_can_post:
                 task.status = DeliveryTaskStatus.skipped
                 task.last_error_code = "channel_not_publishable"
-            elif not matches_post(task.subscription, task.post):
+            elif (content := visible_post(task)) is None:
+                task.status = DeliveryTaskStatus.skipped
+                task.last_error_code = "content_scope_unavailable"
+            elif not matches_post(task.subscription, content):
                 task.status = DeliveryTaskStatus.skipped
                 task.last_error_code = "delivery_rule_mismatch"
             elif pending_test_review(db, task.workspace_id, task.post_id, task.channel_id):
@@ -311,6 +315,10 @@ class DeliveryWorkerService:
                 db.flush()
                 claim = _Claim(message, task.attempt_count, task.updated_at, task)
                 db.expunge_all()
+                if task.variant_id:
+                    # Only replace the detached projection. Never update XPost or its relationships.
+                    from sqlalchemy.orm.attributes import set_committed_value
+                    set_committed_value(task, "post", content)
                 db.commit()
                 return claim
             task.next_attempt_at = None
@@ -352,14 +360,15 @@ class DeliveryWorkerService:
                 result = MessageSender(
                     self._api, metrics=self._metrics, before_request=lambda: self._confirm_target(claim),
                     before_capture=lambda: self._confirm_target(claim, reserve=False),
-                ).send(
-                    prepared, lambda message_id: self._record_primary_message(claim, message_id),
-                )
+                    on_receipts=lambda first, parts: self._record_receipts(claim, first, parts),
+                ).send(prepared)
                 return _Outcome(DeliveryTaskStatus.sent, result.warning_code or warning, result.message_id)
         except _ForwardDeferred:
             raise
         except CaptureUnavailable as exc:
             log_skip(self._logger, "worker.capture", exc.code, task_id=task_id)
+            if exc.code == "capture_busy":
+                return _Outcome(DeliveryTaskStatus.queued, exc.code)
             return _Outcome(DeliveryTaskStatus.skipped, exc.code)
         except _DeliveryWithdrawn:
             log_skip(self._logger, "worker.task", "permission_changed", task_id=task_id)
@@ -412,8 +421,10 @@ class DeliveryWorkerService:
                 if task is None:
                     raise _DeliveryWithdrawn()
                 channel, rule = task.channel, task.subscription
+                content = visible_post(task)
                 if (
                     task.workspace_id != claim.task.workspace_id or task.post_id != claim.task.post_id
+                    or task.variant_id != claim.task.variant_id or content is None
                     or task.subscription_id != claim.task.subscription_id or task.channel_id != claim.task.channel_id
                     or channel is None or channel.workspace_id != task.workspace_id
                     or channel.telegram_chat_id != claim.task.channel.telegram_chat_id
@@ -423,7 +434,7 @@ class DeliveryWorkerService:
                     or rule is None or rule.status != SubscriptionStatus.active
                     or rule.workspace_id != task.workspace_id or rule.channel_id != channel.id
                     or rule.x_source_id != claim.task.post.x_source_id
-                    or not matches_post(rule, task.post)
+                    or not matches_post(rule, content)
                     or not _active_source(db, task)
                 ):
                     raise _DeliveryWithdrawn()
@@ -448,13 +459,14 @@ class DeliveryWorkerService:
         except OperationTimeout:
             raise TelegramPreflightTimeout() from None
 
-    def _record_primary_message(self, claim: _Claim, message_id: int) -> None:
+    def _record_receipts(self, claim: _Claim, message_id: int | None, parts: list[dict]) -> None:
         # MessageSender suspends timer interruptions around this callback.
         with self._session_factory() as db:
             task = self._owned_task(db, claim)
-            if task is None or task.telegram_message_id is not None:
+            if task is None or task.telegram_message_id != (None if len(parts) == 1 else message_id):
                 raise RuntimeError("delivery claim no longer held")
             task.telegram_message_id = message_id
+            task.receipt_parts = parts
             db.flush()
             claim.updated_at = task.updated_at
             db.commit()
@@ -607,6 +619,7 @@ class DeliveryWorkerService:
         capture_allowed = task.include_images and not post.content_restricted
         return DeliveryPayload(
             chat_id=int(channel.telegram_chat_id),
+            cache_scope=task.variant_id,
             text_chunks=split_text(delivery_text(post.text, post.media_short_urls), TELEGRAM_TEXT_LIMIT),
             post_url=post_url,
             reply_markup={},

@@ -15,7 +15,7 @@ from apps.post_content import (
 from apps.runtime_guard import check_deadline
 from apps.worker.media import MediaCache, MediaPreparationError
 from apps.worker.sender import (
-    DeliveryMedia, DeliveryPayload, MessageSender, SendResult, delivery_text, prepare_media, publication_time,
+    DeliveryMedia, DeliveryPayload, MessageSender, ReceiptCallback, SendResult, delivery_text, prepare_media, publication_time,
 )
 from apps.x_api import XPostEnvelope
 from apps.x_providers import X_USERNAME_RE
@@ -95,10 +95,12 @@ def _payload(data: dict, chat_id: int, bot_username: str) -> DeliveryPayload:
 
 
 def send(data: dict, chat_id: int, bot_username: str, api: TelegramApi, cache: MediaCache,
-         before_request: Callable[[], None], on_primary: Callable[[int], None]) -> SendResult:
+         before_request: Callable[[], None], on_primary: Callable[[int], None] | None,
+         on_receipts: ReceiptCallback | None = None) -> SendResult:
     payload = _payload(data, chat_id, bot_username)
     # A failed capture never starts a Telegram request or reserves a delivery slot.
-    sender = MessageSender(api, before_request=before_request, before_capture=check_deadline)
+    sender = MessageSender(api, before_request=before_request, before_capture=check_deadline,
+                           on_receipts=on_receipts)
     with ExitStack() as files:
         try:
             prepared = files.enter_context(prepare_media(payload, cache, allow_partial_on_transient=True))

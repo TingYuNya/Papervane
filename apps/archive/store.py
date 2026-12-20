@@ -1,5 +1,6 @@
 """One private SQLite file per owner, one live job per channel."""
 from contextlib import contextmanager
+import json
 from pathlib import Path
 import sqlite3
 import time
@@ -37,8 +38,11 @@ class Store:
             # executescript above commits the transaction opened by connect().
             db.execute("BEGIN IMMEDIATE")
             db.execute("INSERT OR IGNORE INTO identity VALUES (?)", (owner,))
-            if not any(c["name"] == "original" for c in db.execute("PRAGMA table_info(item)")):
+            columns = {c["name"] for c in db.execute("PRAGMA table_info(item)")}
+            if "original" not in columns:
                 db.execute("ALTER TABLE item ADD COLUMN original TEXT")
+            if "receipt_parts" not in columns:
+                db.execute("ALTER TABLE item ADD COLUMN receipt_parts TEXT")
             db.execute("CREATE INDEX IF NOT EXISTS repost ON item(original,state)")
             # A crash after the network boundary can never prove non-delivery.
             db.execute("UPDATE item SET state='unknown',body=NULL,note='进程中断，请核对频道' WHERE state='sending'")
@@ -81,8 +85,15 @@ class Store:
         with self.connect(write=False) as db:
             stats = {r['state']: r['n'] for r in db.execute(
                 "SELECT state,count(*) AS n FROM item WHERE job=? GROUP BY state", (key,))}
-            logs = db.execute("SELECT post,state,note,receipt,stamp,body FROM item WHERE job=? "
+            logs = db.execute("SELECT post,state,note,receipt,receipt_parts,stamp,body FROM item WHERE job=? "
                               "ORDER BY stamp,length(post),post LIMIT 9 OFFSET ?", (key, offset)).fetchall()
+            for row in logs:
+                if row["receipt_parts"] is not None:
+                    try:
+                        row["receipt_parts"] = json.loads(row["receipt_parts"])
+                    except (ValueError, TypeError, RecursionError):
+                        row["receipt_parts"] = None
+                        row["note"] = "回执明细无法读取，请核对频道"
             return stats, logs
 
     def action(self, key, verb, budget=0):
@@ -166,9 +177,14 @@ class Store:
                               "AND EXISTS (SELECT 1 FROM job WHERE id=? AND phase='run' AND paused=0)",
                               (key, post, key)).rowcount
 
-    def receipt(self, key, post, receipt):
+    def receipt(self, key, post, receipt, parts=None):
         with self.connect() as db:
-            db.execute("UPDATE item SET receipt=? WHERE job=? AND post=?", (receipt, key, post))
+            previous = receipt if parts and len(parts) > 1 else None
+            saved = db.execute("UPDATE item SET receipt=?,receipt_parts=? WHERE job=? AND post=? "
+                               "AND state='sending' AND receipt IS ?",
+                               (receipt, json.dumps(parts) if parts else None, key, post, previous))
+            if not saved.rowcount:
+                raise sqlite3.IntegrityError("archive receipt no longer owned")
 
     def finish(self, key, post, state, note, delay=0):
         with self.connect() as db:

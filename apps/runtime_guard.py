@@ -139,7 +139,8 @@ def deadline(seconds: float) -> Iterator[None]:
             signal.setitimer(signal.ITIMER_REAL, max(0.0, parent - time.monotonic()))
 
 
-def run_bounded(func: Callable[[], _T], timeout_seconds: float) -> _T:
+def run_bounded(func: Callable[[], _T], timeout_seconds: float, *,
+                pool: threading.BoundedSemaphore | None = None) -> _T:
     """Wait for one read only. Never wrap a DB transaction or Telegram send.
 
     A stalled DNS lookup cannot be cancelled portably. A timed out reader
@@ -148,7 +149,7 @@ def run_bounded(func: Callable[[], _T], timeout_seconds: float) -> _T:
     """
     end = time.monotonic() + remaining_timeout(timeout_seconds)
     # Timed-out readers can outlive the caller and its pool configuration.
-    slots = _slots
+    slots = _slots if pool is None else pool
     if not slots.acquire(blocking=False):
         raise ReaderBusy("read capacity exhausted")
     result: Queue[tuple[bool, object]] = Queue(maxsize=1)

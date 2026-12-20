@@ -187,7 +187,7 @@ def test_late_worker_cannot_override_recovery_or_manual_review(app, batch, later
             db.commit()
         if reply == "429":
             raise TelegramApiError(method, 429, "synthetic")
-        return {"message_id": 55}
+        return {"message_id": 55, "chat": {"id": params["chat_id"]}}
 
     api = Mock()
     api.call.side_effect = supersede
@@ -280,7 +280,7 @@ def test_stalled_send_releases_next_message_but_is_never_repeated(app, batch, ca
         attempts.append(method)
         if len(attempts) == 1:
             time.sleep(2)
-        return {"message_id": 100 + len(attempts)}
+        return {"message_id": 100 + len(attempts), "chat": {"id": params["chat_id"]}}
 
     api.call.side_effect = send
     worker, consumer = build_worker(app, api)
@@ -300,8 +300,9 @@ def test_partial_failure_and_unknown_codes_do_not_resend(app, batch):
         db.commit()
     api = Mock()
     api.call.side_effect = [
-        {"message_id": 20}, TelegramPreflightTimeout(), TelegramApiError("sendMessage", 0, "synthetic"),
-        TelegramPreflightError("sendMessage", None, "synthetic"), {"message_id": 21},
+        {"message_id": 20, "chat": {"id": -10088001}}, TelegramPreflightTimeout(),
+        TelegramApiError("sendMessage", 0, "synthetic"), TelegramPreflightError("sendMessage", None, "synthetic"),
+        {"message_id": 21, "chat": {"id": -10088001}},
     ]
     worker, consumer = build_worker(app, api)
     consumer.read_new = Mock(return_value=batch)

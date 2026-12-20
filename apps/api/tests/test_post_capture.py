@@ -1,12 +1,20 @@
 import asyncio
+import os
 import struct
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
-from apps.runtime_guard import deadline
+from apps import runtime_guard
+from apps.runtime_guard import deadline, run_bounded
 from apps.worker import post_capture as capture
 
 POST = "https://x.com/example/status/123"
@@ -30,14 +38,105 @@ def test_reject_noncanonical_post_before_startup(monkeypatch, url):
 
 
 def test_deadline_and_failure_codes_are_safe(monkeypatch):
-    render = AsyncMock(side_effect=[TimeoutError(), RuntimeError("local path and secret"), b"bad"])
-    monkeypatch.setattr(capture, "_capture", render)
+    render = Mock(side_effect=[TimeoutError(), RuntimeError("local path and secret"), b"bad"])
+    monkeypatch.setattr(capture.capture_process, "render", render)
     with deadline(3):
         check_failure("https://x.com/i/web/status/42", "capture_timeout")
-    assert render.await_args.args[1] == "42"
-    assert 0 < render.await_args.args[2] < 3
+    assert render.call_args.args[0] == "https://x.com/i/web/status/42"
+    assert 0 < render.call_args.args[1] - time.monotonic() < 3
     check_failure(POST, "capture_unavailable")
     check_failure(POST, "capture_unavailable")
+
+
+def test_capture_has_independent_capacity_and_recovers(monkeypatch):
+    monkeypatch.setattr(runtime_guard, "_slots", threading.BoundedSemaphore(1))
+    started = threading.Barrier(3)
+    resume = threading.Event()
+
+    def render(url, end):
+        started.wait(5)
+        assert resume.wait(5)
+        return b"\xff\xd8\xff"
+
+    monkeypatch.setattr(capture.capture_process, "render", render)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        jobs = [executor.submit(capture.capture_post, POST) for _ in range(2)]
+        try:
+            started.wait(5)
+            check_failure(POST, "capture_busy")
+            assert run_bounded(lambda: "ordinary read", 1) == "ordinary read"
+        finally:
+            resume.set()
+        for job in jobs:
+            job.result().file.close()
+
+
+def test_one_hundred_timeouts_reap_children_and_next_capture_works(monkeypatch):
+    renderer = capture.capture_process
+    render = renderer.render
+    launch = subprocess.Popen
+    processes = []
+    directories = []
+
+    def track(*args, **kwargs):
+        assert POST not in str(args) and "TEST_RENDERER_SECRET" not in kwargs["env"]
+        directories.append(Path(kwargs["env"]["TMPDIR"]))
+        proc = launch(*args, **kwargs)
+        processes.append(proc)
+        return proc
+
+    monkeypatch.setenv("TEST_RENDERER_SECRET", "dummy")
+    monkeypatch.setattr(subprocess, "Popen", track)
+    monkeypatch.setattr(renderer, "_COMMAND", (sys.executable, "-B", "-S", "-c", "import time;time.sleep(30)"))
+    # Shorten only the renderer clock. The caller must wait for cleanup so
+    # capacity rejection cannot masquerade as one of the 100 actual timeouts.
+    monkeypatch.setattr(capture, "_TIMEOUT", 3)
+    monkeypatch.setattr(renderer, "render", lambda url, end: render(url, min(end, time.monotonic() + .06)))
+    for _ in range(100):
+        check_failure(POST, "capture_timeout")
+    monkeypatch.setattr(renderer, "render", render)
+    monkeypatch.setattr(renderer, "_COMMAND", (
+        sys.executable, "-B", "-S", "-c",
+        "import sys;sys.stdin.buffer.read();sys.stdout.buffer.write(b'\\xff\\xd8\\xff')",
+    ))
+    capture.capture_post(POST).file.close()
+    assert len(processes) == 101
+    assert all(p.returncode is not None and p.stdin.closed and p.stdout.closed for p in processes)
+    assert all(not directory.exists() for directory in directories)
+
+
+def assert_gone(pid):
+    for _ in range(100):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(.02)
+    pytest.fail("renderer descendant survived timeout")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX session isolation")
+def test_timeout_kills_detached_grandchild_but_not_unrelated_process(monkeypatch, tmp_path):
+    marker = tmp_path / "ids"
+    script = f"""
+import os, subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, "-S", "-c", "import time;time.sleep(30)"], start_new_session=True)
+Path({str(marker)!r}).write_text(f"{{os.getpid()}} {{child.pid}}")
+time.sleep(30)
+"""
+    command = (sys.executable, "-B", "-S", "-c", script)
+    monkeypatch.setattr(capture.capture_process, "_COMMAND", command)
+    monkeypatch.setattr(capture, "_TIMEOUT", 1)
+    other = subprocess.Popen([sys.executable, "-S", "-c", "import time;time.sleep(30)"], start_new_session=True)
+    try:
+        check_failure(POST, "capture_timeout")
+        for pid in map(int, marker.read_text().split()):
+            assert_gone(pid)
+        assert other.poll() is None
+    finally:
+        other.kill()
+        other.wait()
 
 
 def request(url, kind="document", method="GET", **kwargs):
@@ -130,28 +229,63 @@ def chromium(monkeypatch):
         except playwright.Error:
             pytest.skip("sandboxed Chromium unavailable")
 
+    def page(html, stall_marker=""):
+        # A new interpreter cannot inherit parent monkeypatches.
+        command = (sys.executable, "-B", "-m", "apps.api.tests.test_post_capture",
+                   str(Path(playwright.__file__).resolve().parents[2]), html, str(stall_marker))
+        monkeypatch.setattr(capture.capture_process, "_COMMAND", command)
+
+    return page
+
+
+def offline_renderer(playwright_dir, html, stall_marker):
+    """Install both mock transports before the renderer sees the URL."""
+    sys.path.append(playwright_dir)
+
     class Page(httpx.AsyncByteStream):
         async def __aiter__(self):
-            yield self.html.encode()
+            yield html.encode()
 
     async def serve(self, req):
         assert req.url.path == "/example/status/123"
         return httpx.Response(200, headers={"content-type": "text/html; charset=utf-8"}, stream=Page())
 
-    monkeypatch.setattr(capture, "_address", AsyncMock(return_value="1.1.1.1"))
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", serve)
-    return Page
+    capture._address = AsyncMock(return_value="1.1.1.1")
+    httpx.AsyncHTTPTransport.handle_async_request = serve
+    if stall_marker:
+        from playwright.async_api import Browser
+
+        async def blocked(*args, **kwargs):
+            drivers = capture.capture_process._children(os.getpid())
+            browsers = {pid for driver in drivers for pid in capture.capture_process._children(driver)}
+            assert drivers and browsers
+            pids = drivers | browsers | {os.getpid()}
+            Path(stall_marker).write_text(" ".join(map(str, pids)))
+            time.sleep(30)  # noqa: ASYNC251 - deliberately wedge the browser event loop
+
+        Browser.close = blocked
+    return capture.capture_process._main()
 
 
 def test_offline_browser_crops_only_matching_post(chromium):
     reply = ARTICLE.replace("/123", "/1234").replace("500px", "600px")
-    chromium.html = reply + ARTICLE + reply
+    chromium(reply + ARTICLE + reply)
     photo = capture.capture_post(POST)
     with photo.file as stream:
         data = stream.read()
     assert len(data) == photo.size < 10_000_000 and photo.content_type == "image/jpeg"
     start = data.index(b"\xff\xc0")
     assert struct.unpack_from(">HH", data, start + 5) == (360, 1000)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PID verification")
+def test_stuck_browser_close_reaps_real_sandboxed_chromium(monkeypatch, chromium, tmp_path):
+    marker = tmp_path / "browser"
+    chromium(ARTICLE, marker)
+    monkeypatch.setattr(capture, "_TIMEOUT", 4)
+    check_failure(POST, "capture_timeout")
+    for pid in map(int, marker.read_text().split()):
+        assert_gone(pid)
 
 
 @pytest.mark.parametrize("login", [True, False])
@@ -163,7 +297,7 @@ def test_collector_to_sandboxed_capture_to_fake_channel(chromium, client, app, s
     from apps.collector.service import CollectorService
     from apps.delivery_queue import DeliveryQueueMessage
 
-    chromium.html = ('<div role="dialog">Log in to X</div>' if login else '') + ARTICLE
+    chromium(('<div role="dialog">Log in to X</div>' if login else '') + ARTICLE)
     _, _, source, _ = activate_pipeline(client, app, settings, telegram_id=90173, username="example")
     factory = app.state.database.session_factory
     event = envelope(source["id"], post_id="123")
@@ -197,21 +331,25 @@ def test_collector_to_sandboxed_capture_to_fake_channel(chromium, client, app, s
 
 
 def test_offline_browser_rejects_login_and_restrictions(chromium):
-    chromium.html = '<div role="dialog">Log in to X</div>' + ARTICLE
+    chromium('<div role="dialog">Log in to X</div>' + ARTICLE)
     check_failure(POST, "capture_login_required")
-    chromium.html = ARTICLE.replace("Public post", "Sensitive content")
+    chromium(ARTICLE.replace("Public post", "Sensitive content"))
     check_failure(POST, "capture_unavailable")
-    chromium.html = ARTICLE + '<div style="position:fixed;inset:0;background:white">Overlay</div>'
+    chromium(ARTICLE + '<div style="position:fixed;inset:0;background:white">Overlay</div>')
     check_failure(POST, "capture_unavailable")
-    chromium.html = ARTICLE.replace("180px", "3800px")
+    chromium(ARTICLE.replace("180px", "3800px"))
     check_failure(POST, "capture_unavailable")
 
 
 def test_offline_browser_will_not_use_quote_or_unloaded_media(monkeypatch, chromium):
     monkeypatch.setattr(capture, "_TIMEOUT", 2)
-    chromium.html = ARTICLE.replace("/123", "/1234").replace(
+    chromium(ARTICLE.replace("/123", "/1234").replace(
         "Public post", '<a href="/example/status/123"><time datetime="today">quote</time></a>',
-    )
+    ))
     check_failure(POST, "capture_timeout")
-    chromium.html = ARTICLE.replace("Public post", '<img src="https://blocked.invalid/image">')
+    chromium(ARTICLE.replace("Public post", '<img src="https://blocked.invalid/image">'))
     check_failure(POST, "capture_timeout")
+
+
+if __name__ == "__main__":
+    sys.exit(offline_renderer(*sys.argv[1:]))

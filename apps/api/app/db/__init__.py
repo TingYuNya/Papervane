@@ -1,4 +1,5 @@
 from .base import Base
+from .provider_cooldowns import PublicProviderCooldown
 from .models import (
     ForwardCooldown,
     ForwardKey,
@@ -36,6 +37,7 @@ from .models import (
     WorkspaceXSource,
     WorkspaceXCredential,
     XPost,
+    XPostVariant,
     XPostMedia,
     XSource,
     XSourceStatus,
@@ -43,6 +45,7 @@ from .models import (
 from .session import Database, get_db
 
 __all__ = [
+    "PublicProviderCooldown",
     "ForwardCooldown",
     "ForwardKey",
     "PlatformMetricDay",
@@ -81,6 +84,7 @@ __all__ = [
     "WorkspaceXSource",
     "WorkspaceXCredential",
     "XPost",
+    "XPostVariant",
     "XPostMedia",
     "XSource",
     "XSourceStatus",

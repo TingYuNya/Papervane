@@ -50,6 +50,31 @@ def mark_capture(app, *, restricted=False, images=True):
         db.commit()
 
 
+def test_busy_capture_is_deferred_without_sending(client, app, settings, monkeypatch):
+    from apps.api.app.db import DeliveryTaskStatus
+    from apps.api.tests.test_delivery_worker import (
+        FakeDeliveryApi,
+        build_worker,
+        prepare_task,
+    )
+
+    message, _, _ = prepare_task(client, app, settings, telegram_id=79318, username="busy", post_id="700")
+    mark_capture(app)
+
+    def busy(_url):
+        raise post_capture.CaptureUnavailable("capture_busy")
+
+    monkeypatch.setattr(post_capture, "capture_post", busy)
+    api = FakeDeliveryApi()
+    worker, queue = build_worker(app, api)
+    assert worker.process_message(message) == DeliveryTaskStatus.queued
+    assert not api.calls and queue.acked == [message]
+    with app.state.database.session_factory() as db:
+        task = db.get(DeliveryTask, message.task_id)
+        assert task.next_attempt_at and task.last_error_code == "capture_busy"
+        assert task.telegram_message_id is None and task.receipt_parts is None
+
+
 def test_capture_preview_is_offline_and_matches_single_photo_with_footer(client, app, settings, captures):
     path, channel = setup_test(client, app, settings)
     add_media(app, count=2)

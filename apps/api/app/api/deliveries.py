@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload, with_expression
 from apps.channel_management import lock_delivery_channel, pending_test_query, trial_query
 from apps.collector.enqueue import DeliveryTaskEnqueuer
 from apps.collector.posts import matches_post
+from apps.delivery_content import authorized_variant, content_matches, visible_post
 from apps.post_content import post_permalink, public_post_id
 
 from ..auth.origin import require_allowed_origin
@@ -57,6 +58,9 @@ MEDIA_ERROR_MESSAGES = {
 
 
 ERROR_MESSAGES = {
+    "capture_busy": "截图名额已满，尚未开始截图，请稍后重试",
+    "legacy_content_unverified": "旧任务的来源无法确认，已暂停，等待同一来源重新采集",
+    "content_scope_unavailable": "来源授权已变化，内容不可用",
     "forward_cooldown": "普通用户跨频道每 5 分钟转发一帖，已按顺序排队",
     "post_capture_sent": "已转发 X 公开原网页截图",
     "capture_login_required": "X 要求登录或限制访问，已跳过截图",
@@ -116,6 +120,8 @@ class DeliveryResponse(BaseModel):
     last_error_code: str | None
     error_message: str | None
     telegram_message_id: int | None
+    receipt_parts: list[dict] | None = None
+    content_available: bool = True
     previous_telegram_message_id: int | None
     x_post_url: str
     telegram_message_url: str | None
@@ -150,12 +156,14 @@ def require_operator(access: WorkspaceAccess) -> None:
 def _review_version(task: DeliveryTask) -> str:
     # A later attempt can return to the same status and attempt count. The
     # review timestamp also distinguishes it from the previous manual decision.
+    post = visible_post(task)
     values = (
         task.workspace_id, task.id, task.channel_id, task.status.value, str(task.attempt_count),
         task.latest_sent_trial or "", str(bool(task.trial_pending)),
-        repr((task.post_id, task.post.x_post_id, task.post.text, task.post.is_reply, task.post.is_quote,
-              task.post.is_repost, task.post.content_restricted, task.post.media_short_urls,
-              sorted((m.position, m.id, m.media_type, m.url) for m in task.post.media))),
+        repr((task.post_id, task.variant_id, task.receipt_parts)),
+        repr((post.x_post_id, post.text, post.is_reply, post.is_quote,
+              post.is_repost, post.content_restricted, post.media_short_urls,
+              sorted((m.position, m.id, m.media_type, m.url) for m in post.media))) if post else "hidden",
         normalized_utc(task.updated_at).isoformat(), str(task.telegram_message_id),
         normalized_utc(task.reviewed_at).isoformat() if task.reviewed_at else "",
         normalized_utc(task.channel.disconnected_at).isoformat() if task.channel.disconnected_at else "",
@@ -213,7 +221,9 @@ def _retry_checks():
     sent = trial_query(DeliveryTask.workspace_id, DeliveryTask.post_id, DeliveryTask.channel_id).where(
         TestDelivery.status == "sent",
     ).order_by(TestDelivery.finished_at.desc(), TestDelivery.id.desc()).limit(1).correlate(DeliveryTask)
-    return (with_expression(DeliveryTask.source_enabled, case((eligible, source_enabled))),
+    return (with_expression(DeliveryTask.variant_visible, authorized_variant()),
+            selectinload(DeliveryTask.variant),
+            with_expression(DeliveryTask.source_enabled, case((eligible, source_enabled))),
             with_expression(DeliveryTask.trial_pending, case((eligible, pending))),
             with_expression(DeliveryTask.latest_sent_trial, case((eligible, sent.scalar_subquery()))))
 
@@ -262,14 +272,19 @@ def _retry_blocker(task: DeliveryTask) -> str | None:
         return "同帖试发仍在发送或待核对，请先核对目标频道和试发记录"
     if not task.source_enabled or task.post.source.status != XSourceStatus.active:
         return "来源已停用或取消关注，请先检查 X 账号"
+    content = visible_post(task)
+    if content is None:
+        return "来源授权已变化或无法核实，不能重新发送"
     if (rule.workspace_id != task.workspace_id or rule.channel_id != task.channel_id
-            or rule.x_source_id != task.post.x_source_id or not matches_post(rule, task.post)):
+            or rule.x_source_id != content.x_source_id or not matches_post(rule, content)):
         return "帖子已不符合当前转发规则，请核对规则和内容"
     return None
 
 
 def delivery_response(task: DeliveryTask) -> DeliveryResponse:
-    post = task.post
+    content = visible_post(task)
+    post = content or task.post
+    media = content.media if content is not None else []
     source = post.source
     displayed_message_id = task.telegram_message_id or task.previous_telegram_message_id
     retry_candidate = (
@@ -299,14 +314,16 @@ def delivery_response(task: DeliveryTask) -> DeliveryResponse:
         x_source_username=source.username,
         x_source_display_name=source.display_name,
         x_post_id=public_post_id(post.x_post_id),
-        post_text=post.text,
+        post_text=content.text if content else "来源授权已变化或无法核实，已隐藏正文与附件。",
+        content_available=content is not None,
+        receipt_parts=task.receipt_parts,
         x_created_at=post.x_created_at,
         received_at=post.created_at,
-        is_reply=post.is_reply,
-        is_quote=post.is_quote,
-        is_repost=post.is_repost,
-        media_count=len(post.media),
-        media=[{"type": item.media_type, "url": item.url, "preview_url": item.preview_image_url or (item.url if item.media_type == "photo" else None), "alt_text": item.alt_text, "width": item.width, "height": item.height} for item in sorted(post.media, key=lambda item: item.position)],
+        is_reply=bool(content and content.is_reply),
+        is_quote=bool(content and content.is_quote),
+        is_repost=bool(content and content.is_repost),
+        media_count=len(media),
+        media=[{"type": item.media_type, "url": item.url, "preview_url": item.preview_image_url or (item.url if item.media_type == "photo" else None), "alt_text": item.alt_text, "width": item.width, "height": item.height} for item in sorted(media, key=lambda item: item.position)],
         include_images=task.include_images,
         attempt_count=task.attempt_count,
         next_attempt_at=task.next_attempt_at,
@@ -367,7 +384,7 @@ def _history(workspace_id: str, channel_id: str | None, source_id: str | None, s
             TelegramChannel.title.icontains(term, autoescape=True),
             XSource.username.icontains(term, autoescape=True),
             XSource.display_name.icontains(term, autoescape=True),
-            XPost.text.icontains(term, autoescape=True),
+            content_matches(term),
             XPost.x_post_id.icontains(term, autoescape=True),
         ))
     return query
@@ -553,6 +570,7 @@ def review_delivery(
 
     task.previous_telegram_message_id = task.telegram_message_id or task.previous_telegram_message_id
     task.telegram_message_id = None
+    task.receipt_parts = None
     task.status = DeliveryTaskStatus.queued
     task.attempt_count = 0
     task.next_attempt_at = None

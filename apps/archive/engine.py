@@ -8,7 +8,7 @@ import time
 
 from apps.bot.telegram_api import TelegramApi, TelegramApiError, TelegramPreflightTimeout
 from apps.post_content import referenced_types, repost_original_id
-from apps.runtime_guard import deadline
+from apps.runtime_guard import check_deadline, deadline
 from apps.worker.media import MediaCache
 from apps.worker.post_capture import CaptureUnavailable
 from apps.worker.sender import is_permission_error
@@ -49,6 +49,7 @@ def select_posts(job, posts):
     items, skipped = [], getattr(posts, "skipped", 0)
     start, end = (datetime.fromisoformat(job[k]) for k in ("start", "end"))
     for envelope in posts:
+        check_deadline()
         try:
             kinds = referenced_types(envelope.data) or {"original"}
             if job["kind"] != "all" and job["kind"] not in kinds:
@@ -89,24 +90,39 @@ class Engine:
             return
         try:
             if job["phase"] == "scan":
-                target(bot, self.owner, job["channel"])
-                if job["mode"] == "paid":
-                    if not self.bearer:
-                        self.store.defer(key, "缺少 X 凭证，请检查服务器配置")
-                        return
-                    if not self.store.spend(key):
-                        self.store.defer(key, "请确认下一批付费扫描")
-                        return
-
                 def check_scan():
+                    check_deadline()
                     current = self.store.get(key)
-                    if current["paused"] or current["phase"] != "scan":
+                    if not current or current["paused"] or current["phase"] != "scan":
                         raise Interrupted
+                    check_deadline()
 
-                with deadline(90):
-                    posts, cursor, author = source.fetch_page(
-                        job, self.bearer if job["mode"] == "paid" else "", before_request=check_scan)
-                    items, skipped = select_posts(job, posts)
+                # Never abandon a billable lookup in a background reader. The
+                # network transport enforces this deadline on the calling thread.
+                try:
+                    with deadline(90):
+                        target(bot, self.owner, job["channel"])
+                        check_scan()
+                        if job["mode"] == "paid":
+                            if not self.bearer:
+                                self.store.defer(key, "缺少 X 凭证，请检查服务器配置")
+                                return
+                            if not self.store.spend(key):
+                                self.store.defer(key, "请确认下一批付费扫描")
+                                return
+                        posts, cursor, author = source.fetch_page(
+                            job, self.bearer if job["mode"] == "paid" else "", before_request=check_scan)
+                        check_scan()
+                        items, skipped = select_posts(job, posts)
+                        check_scan()
+                except TimeoutError:
+                    self.store.defer(key, "本页扫描超时，进度已保留，请检查网络后手动继续")
+                    return
+                except XApiError as exc:
+                    if exc.title != "network_unavailable":
+                        raise
+                    self.store.defer(key, "无法连接来源，进度已保留，请检查网络后手动继续")
+                    return
                 self.store.append(job, author, cursor, items, skipped)
             elif job["phase"] == "run":
                 item = self.store.oldest(key)
@@ -148,15 +164,15 @@ class Engine:
                 raise Interrupted
             started = True
 
-        def receipt(number):
+        def receipts(number, parts):
             nonlocal received
-            received = True
-            store.receipt(key, post, number)
+            received = number is not None
+            store.receipt(key, post, number, parts)
 
         try:
             with deadline(180):
                 result = delivery.send(json.loads(item["body"]), job["channel"], bot.username,
-                                       bot.api, self.cache, before, receipt)
+                                       bot.api, self.cache, before, None, receipts)
             store.finish(key, post, "sent", "已降级发送" if result.warning_code else "", 1)
         except Exception as exc:
             permission = isinstance(exc, VerificationFailure) or (
@@ -174,6 +190,8 @@ class Engine:
                 store.finish(key, post, "ready", "已暂停")
             elif limited:
                 store.finish(key, post, "ready", "限流，等待重试", max(1, exc.retry_after or 30))
+            elif isinstance(exc, CaptureUnavailable) and exc.code == "capture_busy":
+                store.finish(key, post, "ready", "等待截图名额", 15)
             elif isinstance(exc, (TelegramPreflightTimeout, CaptureUnavailable)) or not started:
                 store.finish(key, post, "skip", "准备超时、内容或截图不可用")
             elif isinstance(exc, TelegramApiError) and exc.error_code in (400, 413):

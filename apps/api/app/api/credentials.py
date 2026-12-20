@@ -7,14 +7,15 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from apps.content_privacy import revoke_credential_snapshots
+
 from ..auth.origin import require_allowed_origin
 from ..auth.service import add_audit_log
 from ..auth.session import WorkspaceAccess, normalized_utc, require_workspace_member
 from ..config import Settings
 from ..credentials import CredentialUnavailable, encrypt_workspace_x_token
 from ..db import WorkspaceRole, WorkspaceXCredential, get_db
-from ..db.models import utc_now
-
+from ..db.models import new_uuid, utc_now
 from .management import locked_management_access
 
 router = APIRouter(prefix="/api/v1/workspaces/{workspace_id}/x-credential", tags=["workspace credentials"])
@@ -108,8 +109,11 @@ def put_x_credential(
         credential = WorkspaceXCredential(workspace_id=access.membership.workspace_id, encrypted_token=ciphertext, token_fingerprint=fingerprint)
         db.add(credential)
     else:
+        revoke_credential_snapshots(db, credential.workspace_id, credential.epoch)
         credential.encrypted_token = ciphertext
         credential.token_fingerprint = fingerprint
+        # Re-saving the same token also invalidates previously issued grants.
+        credential.epoch = new_uuid()
         credential.updated_at = utc_now()
     add_audit_log(db, action=action, actor_user_id=access.user.id, workspace_id=access.membership.workspace_id, target_type="workspace_x_credential", target_id=access.membership.workspace_id)
     try:
@@ -136,6 +140,7 @@ def delete_x_credential(
     ):
         raise HTTPException(409, "凭据已变更，请重新查看后再决定是否移除")
     if credential is not None:
+        revoke_credential_snapshots(db, credential.workspace_id, credential.epoch)
         db.delete(credential)
         add_audit_log(db, action="workspace_x_credential.delete", actor_user_id=access.user.id, workspace_id=access.membership.workspace_id, target_type="workspace_x_credential", target_id=access.membership.workspace_id)
         db.commit()

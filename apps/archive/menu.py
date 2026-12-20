@@ -40,6 +40,23 @@ def status(job):
     return ("暂停 · " if job["paused"] and job["phase"] in ("scan", "run") else "") + PHASE[job["phase"]]
 
 
+def receipt_summary(item):
+    first, parts = item["receipt"], item["receipt_parts"]
+    if not isinstance(parts, list) or not parts:
+        return f"首条回执 #{first} · 总数未知" if first else ""
+    ids = []
+    for part in parts:
+        if not isinstance(part, dict) or not isinstance(part.get("message_ids"), list):
+            return "回执明细异常，请核对频道"
+        ids.extend(n for n in part["message_ids"] if type(n) is int and 0 < n <= 2**63 - 1)
+    summary = f"已收 {len(ids)} 条回执"
+    if ids:
+        summary += " · " + "、".join(f"#{n}" for n in ids[:5]) + ("…" if len(ids) > 5 else "")
+    if not all(part.get("complete") is True for part in parts):
+        summary += " · 回执不全"
+    return summary
+
+
 class Menu:
     def __init__(self, engine, pages):
         self.engine, self.pages = engine, pages
@@ -200,6 +217,8 @@ class Menu:
                          else "没有可发送的帖子。请取消以释放频道。")
         for item in items[:8]:
             lines.append(f"{local(item['stamp'])} · {item['post']} · {STATE[item['state']]} {item['note']}")
+            if summary := receipt_summary(item):
+                lines.append(f"  {summary}")
             if j["phase"] == "preview" and item["body"]:
                 body = json.loads(item["body"])
                 excerpt = " ".join(body["text"].split())[:92]

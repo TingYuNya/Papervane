@@ -25,6 +25,7 @@ LOGGER = logging.getLogger("delivery-worker")
 TELEGRAM_TEXT_LIMIT = 4000
 TELEGRAM_CAPTION_LIMIT = 1000
 TELEGRAM_MEDIA_GROUP_LIMIT = 10
+ReceiptCallback = Callable[[int | None, list[dict[str, Any]]], None]
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,7 @@ class DeliveryPayload:
     bot_username: str | None = None
     capture_allowed: bool = False
     capture_required: bool = False
+    cache_scope: str | None = None
 
     @property
     def needs_capture(self) -> bool:
@@ -305,7 +307,8 @@ def prepare_media(payload: DeliveryPayload, cache: MediaCache, *,
                             and (item.width + item.height > 10_000
                                  or max(item.width, item.height) > 20 * min(item.width, item.height))):
                         raise MediaPreparationError("media_size_invalid", retryable=False)
-                    upload = cache.prepare(item.url, item.media_type, deadline=deadline)
+                    scope = {"scope": payload.cache_scope} if payload.cache_scope else {}
+                    upload = cache.prepare(item.url, item.media_type, deadline=deadline, **scope)
                 except MediaPreparationError as exc:
                     if exc.code == "media_timeout":
                         log_skip(LOGGER, "media.prepare", "timeout", post_id=payload.post_url)
@@ -340,18 +343,42 @@ def _receipt_id(result: Any, chat_id: int) -> int:
     message_id = result.get("message_id")
     chat = result.get("chat")
     if (type(message_id) is not int or not 0 < message_id <= 2**63 - 1
-            or (chat is not None and (not isinstance(chat, dict) or chat.get("id") != chat_id))):
+            or ("chat" in result and (not isinstance(chat, dict) or type(chat.get("id")) is not int
+                                      or chat["id"] != chat_id))):
         raise ValueError("invalid_send_response")
     return message_id
 
 
+def _receipt_part(item: PlannedMessage, result: Any, seen: set[int]) -> dict[str, Any]:
+    """Salvage valid IDs even when the first album entry is missing or malformed."""
+    album = item.method == "sendMediaGroup"
+    expected = len(item.params["media"]) if album else 1
+    entries = result if isinstance(result, list) else [result]
+    ids: list[int | None] = []
+    # A malformed response must not turn the receipt log into unbounded storage.
+    for entry in entries[:TELEGRAM_MEDIA_GROUP_LIMIT]:
+        try:
+            number = _receipt_id(entry, item.params["chat_id"])
+        except ValueError:
+            ids.append(None)
+            continue
+        ids.append(None if number in seen else number)
+        seen.add(number)
+    ids.extend([None] * (expected - len(ids)))
+    # A bare ID can prevent a replay but cannot prove which channel received it.
+    complete = (isinstance(result, list) == album and len(entries) == expected
+                and None not in ids and all("chat" in entry for entry in entries))
+    return {"method": item.method, "expected": expected, "message_ids": ids, "complete": complete}
+
+
 class MessageSender:
     def __init__(self, api: TelegramApi, metrics=None, *, before_request: Callable[[], None] | None = None,
-                 before_capture: Callable[[], None] | None = None):
+                 before_capture: Callable[[], None] | None = None, on_receipts: ReceiptCallback | None = None):
         self._api = api
         self._metrics = metrics
         self._before_request = before_request
         self._before_capture = before_capture or before_request
+        self._on_receipts = on_receipts
 
     def _request(self, item: PlannedMessage) -> Any:
         if self._before_request:
@@ -375,12 +402,14 @@ class MessageSender:
                 self._metrics.publish_finished(item.method)
             raise
 
-    def send(self, payload: DeliveryPayload, on_primary_message: Callable[[int], None]) -> SendResult:
+    def send(self, payload: DeliveryPayload, on_primary_message: Callable[[int], None] | None = None) -> SendResult:
+        if on_primary_message is None and self._on_receipts is None:
+            raise ValueError("missing_receipt_callback")
         if payload.needs_capture:
             return self._capture(payload, on_primary_message)
         return self._send(payload, on_primary_message)
 
-    def _capture(self, payload: DeliveryPayload, on_primary_message: Callable[[int], None]) -> SendResult:
+    def _capture(self, payload: DeliveryPayload, on_primary_message: Callable[[int], None] | None) -> SendResult:
         if not payload.capture_allowed or not payload.post_url:
             raise ValueError("capture_not_allowed")
         # Validate the link and caption before opening a browser. Recheck the
@@ -398,7 +427,7 @@ class MessageSender:
         with upload.file:
             return self._send(_capture_payload(payload, upload), on_primary_message, capturing=True)
 
-    def _send(self, payload: DeliveryPayload, on_primary_message: Callable[[int], None], *,
+    def _send(self, payload: DeliveryPayload, on_primary_message: Callable[[int], None] | None, *,
               capturing: bool = False) -> SendResult:
         try:
             check_deadline()
@@ -408,6 +437,8 @@ class MessageSender:
         except OperationTimeout:
             raise TelegramPreflightTimeout() from None
         first_id: int | None = None
+        parts: list[dict[str, Any]] = []
+        seen: set[int] = set()
         media_sent = False
         rejected = False
         while pending:
@@ -443,20 +474,21 @@ class MessageSender:
                     pending.extendleft(reversed(fallback))
                 continue
 
-            album = item.method == "sendMediaGroup"
-            responses = result if album else [result]
             try:
-                if not isinstance(responses, list) or not responses:
-                    raise ValueError("invalid_send_response")
-                message_id = _receipt_id(responses[0], payload.chat_id)
-                if first_id is None:
-                    first_id = message_id
-                    with suspend_interrupt():
-                        on_primary_message(message_id)
-                if album:
-                    ids = {_receipt_id(entry, payload.chat_id) for entry in responses}
-                    if len(ids) != len(responses) or len(responses) != len(item.params["media"]):
-                        raise ValueError("invalid_album_response")
+                with suspend_interrupt():
+                    part = _receipt_part(item, result, seen)
+                    parts.append(part)
+                    if first_id is None:
+                        first_id = next((value for value in part["message_ids"] if value is not None), None)
+                    # The durable callbacks write the legacy ID and every known
+                    # part atomically before another network request may start.
+                    if self._on_receipts:
+                        self._on_receipts(first_id, parts.copy())
+                    if len(parts) == 1 and first_id is not None and on_primary_message:
+                        on_primary_message(first_id)
+                if not part["complete"]:
+                    raise ValueError("invalid_album_response" if item.method == "sendMediaGroup"
+                                     else "invalid_send_response")
             except Exception:
                 if self._metrics is not None:
                     self._metrics.publish_finished(item.method)

@@ -83,6 +83,7 @@ def replay(database: Database, *, seconds: int, interval: float, rounds: int | N
             result = ingest.persist(db, event, source_id=source)
         if len(result.delivery_task_ids) != 2:
             raise RuntimeError("unexpected number of queued tasks")
+        before = api.calls
         for i, task_id in enumerate(result.delivery_task_ids):
             message = DeliveryQueueMessage(f"{index + 1}-{i}", task_id)
             if worker.process_message(message) != DeliveryTaskStatus.sent:
@@ -92,6 +93,17 @@ def replay(database: Database, *, seconds: int, interval: float, rounds: int | N
             if api.calls != sent:
                 raise RuntimeError("reclaimed task sent twice")
         with database.session_factory() as db:
+            delivered = db.scalars(select(DeliveryTask).where(
+                DeliveryTask.id.in_(result.delivery_task_ids)
+            )).all()
+            if len(delivered) != 2 or sum(len(row.receipt_parts or []) for row in delivered) != api.calls - before:
+                raise RuntimeError("missing receipt batch")
+            for row in delivered:
+                if not row.receipt_parts or not all(part["complete"] for part in row.receipt_parts):
+                    raise RuntimeError("incomplete receipt")
+                ids = [mid for part in row.receipt_parts for mid in part["message_ids"]]
+                if not ids or None in ids or ids[0] != row.telegram_message_id or len(ids) != len(set(ids)):
+                    raise RuntimeError("receipt identifiers diverged")
             duplicate = ingest.persist(db, event, source_id=source)
             if duplicate.created or duplicate.delivery_task_ids:
                 raise RuntimeError("duplicate source event was requeued")

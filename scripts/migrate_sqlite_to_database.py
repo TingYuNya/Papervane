@@ -100,8 +100,14 @@ def _normalize_rows(
     for row in rows_by_table.get("audit_logs", []):
         remap = id_remaps.get((audit_tables.get(row["target_type"]), "id"), {})
         row["target_id"] = remap.get(row["target_id"], row["target_id"])
+    for row in rows_by_table.get("x_post_variants", []):
+        link = row["link_id"]
+        row["link_id"] = id_remaps.get(("workspace_x_sources", "id"), {}).get(link, link)
     for row in rows_by_table.get("test_deliveries", []):
         snapshot = row["snapshot"]
+        if isinstance(snapshot, dict) and isinstance(snapshot.get("variant_id"), str):
+            value = snapshot["variant_id"]
+            snapshot["variant_id"] = id_remaps.get(("x_post_variants", "id"), {}).get(value, value)
         if isinstance(snapshot, dict) and "source_delivery_id" in snapshot:
             value = snapshot["source_delivery_id"]
             snapshot["source_delivery_id"] = id_remaps.get(("delivery_tasks", "id"), {}).get(value, value)

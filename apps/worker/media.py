@@ -20,7 +20,8 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 from apps.bot.telegram_api import TelegramUpload
-from apps.runtime_guard import OperationTimeout, check_deadline, remaining_timeout, run_bounded
+from apps.network_deadline import addresses as resolve_addresses
+from apps.runtime_guard import OperationTimeout, check_deadline, remaining_timeout
 
 
 class MediaPreparationError(RuntimeError):
@@ -59,9 +60,8 @@ def _validate_url(url: str):
 
 def _resolve(host: str, deadline: float) -> list[str]:
     try:
-        records = run_bounded(lambda: socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM),
-                              _remaining(deadline))
-    except OperationTimeout:
+        records = resolve_addresses(host, 443, deadline)
+    except TimeoutError:
         check_deadline()
         raise _error('media_timeout', True) from None
     except OSError:
@@ -150,7 +150,8 @@ class MediaCache:
         if min(ttl_seconds, max_bytes, download_timeout_seconds) <= 0:
             raise ValueError('media cache limits must be positive')
 
-    def prepare(self, url: str, media_type: str, *, deadline: float | None = None) -> TelegramUpload:
+    def prepare(self, url: str, media_type: str, *, deadline: float | None = None,
+                scope: str | None = None) -> TelegramUpload:
         if fcntl is None:
             # Real media workers require POSIX file locks. Never use an unlocked cache.
             raise _error("media_cache_error")
@@ -158,7 +159,8 @@ class MediaCache:
         if media_type not in {'photo', 'video', 'animation'}:
             raise _error('media_type_invalid')
         limit = min(10_000_000 if media_type == 'photo' else 50_000_000, self.max_bytes)
-        key = hashlib.sha256((media_type + '\0' + url).encode()).hexdigest()
+        # Never reuse a pre-upgrade cache entry whose authorization is unknown.
+        key = hashlib.sha256(('v2\0' + (scope or 'public') + '\0' + media_type + '\0' + url).encode()).hexdigest()
         path = self.directory / f'rd-{key}.media'
         deadline = min(deadline if deadline is not None else float("inf"),
                        time.monotonic() + self.download_timeout_seconds)

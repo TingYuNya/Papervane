@@ -24,6 +24,8 @@ from xml.parsers import expat
 import zlib
 
 from apps.avatars import valid_x_avatar_url
+from apps.public_rate_limits import MAX_RETRY_AFTER_SECONDS, PublicRateLimits
+from apps.network_deadline import SocketDeadline, addresses as resolve_addresses, remaining
 from apps.runtime_guard import OperationTimeout, check_deadline, log_skip, remaining_timeout
 from apps.x_api import XApiError, XPostEnvelope, XPostPage, XUser
 
@@ -34,7 +36,6 @@ DEFAULT_USER_AGENT = "RelayDesk/0.6"
 MAX_USER_AGENT_LENGTH = 256
 MAX_CURSOR_LENGTH = 1024
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
-MAX_RETRY_AFTER_SECONDS = 86400
 MAX_XML_DEPTH = 64
 MAX_XML_ELEMENTS = 20_000
 MAX_HTML_INPUT_CHARS = 256_000
@@ -124,8 +125,10 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         family = socket.AF_INET6 if ":" in self._pinned_ip else socket.AF_INET
         sock = socket.socket(family, socket.SOCK_STREAM)
         try:
+            end = time.monotonic() + self.timeout
             sock.settimeout(self.timeout)
             sock.connect((self._pinned_ip, self.port))
+            sock.settimeout(remaining(end))
             self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
         except BaseException:
             sock.close()
@@ -141,12 +144,14 @@ class _PooledHttpResponse:
         conn: http.client.HTTPConnection,
         response: http.client.HTTPResponse,
         reusable: bool,
+        guard: SocketDeadline,
     ) -> None:
         self._pool = pool
         self._key = key
         self._conn = conn
         self._response = response
         self._reusable = reusable
+        self._guard = guard
         self._eof = False
         self._closed = False
         self.headers = response.headers
@@ -166,12 +171,14 @@ class _PooledHttpResponse:
     def read1(self, size: int = -1) -> bytes:
         reader = getattr(self._response, "read1", None) or self._response.read
         chunk = reader(size)
+        remaining(self._guard.end)
         if not chunk:
             self._eof = True
         return chunk
 
     def read(self, size: int = -1) -> bytes:
         chunk = self._response.read(size)
+        remaining(self._guard.end)
         if not chunk or size < 0:
             self._eof = True
         return chunk
@@ -180,9 +187,10 @@ class _PooledHttpResponse:
         if self._closed:
             return
         self._closed = True
+        in_time = self._guard.stop()
         conn_header = (self.headers.get("Connection") or "").lower() if self.headers else ""
         can_reuse = (
-            reusable
+            in_time and reusable
             and self._reusable
             and self._eof
             and not getattr(self._response, "will_close", True)
@@ -219,13 +227,15 @@ class _SafeHttpConnectionPool:
         self._max_hosts = max_hosts
         self._idle_ttl = idle_ttl
         self._connection_factory = connection_factory
-        self._resolver = resolver or socket.getaddrinfo
+        self._resolver = resolver
         self._lock = threading.Lock()
         self._idle: dict[tuple[str, str, int, bool], list[tuple[float, http.client.HTTPConnection]]] = {}
 
-    def _resolve_pinned_ip(self, host: str, port: int, *, allow_private: bool) -> str:
+    def _resolve_pinned_ip(self, host: str, port: int, *, allow_private: bool, end: float) -> str:
         try:
-            records = self._resolver(host, port, type=socket.SOCK_STREAM)
+            records = resolve_addresses(host, port, end, resolver=self._resolver)
+        except TimeoutError:
+            raise
         except OSError as exc:
             raise URLError("DNS resolution failed") from exc
         addresses = list(
@@ -253,10 +263,11 @@ class _SafeHttpConnectionPool:
         *,
         allow_private: bool,
     ) -> http.client.HTTPConnection:
+        end = time.monotonic() + timeout
         ctx = _get_ssl_context() if scheme == "https" else None
         if self._connection_factory is not None:
             return self._connection_factory(scheme, host, port, timeout, ctx)
-        pinned_ip = self._resolve_pinned_ip(host, port, allow_private=allow_private)
+        pinned_ip = self._resolve_pinned_ip(host, port, allow_private=allow_private, end=end)
         if scheme == "https":
             if ctx is None:
                 raise RuntimeError("TLS context unavailable")
@@ -345,26 +356,40 @@ class _SafeHttpConnectionPool:
         key = (scheme, hostname, port, allow_private)
         reusable = method == "GET"
 
+        end = time.monotonic() + remaining_timeout(timeout)
         for attempt in range(2):
-            timeout = remaining_timeout(timeout)
+            timeout = remaining(end)
             conn, from_pool = self._checkout(key, float(timeout)) if reusable else (
                 self._open_new_connection(scheme, hostname, port, float(timeout), allow_private=allow_private),
                 False,
             )
+            guard = SocketDeadline(end)
             try:
-                check_deadline()
+                if isinstance(conn, (_PinnedHTTPConnection, _PinnedHTTPSConnection)) and conn.sock is None:
+                    conn.timeout = remaining(end)
+                    conn.connect()
+                if getattr(conn, "sock", None) is not None:
+                    guard.attach(conn.sock)
+                remaining(end)
                 conn.request(method, target, headers=headers)
-                check_deadline()
+                remaining(end)
                 response = conn.getresponse()
+                try:
+                    remaining(end)
+                except BaseException:
+                    response.close()
+                    raise
             except (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError):
+                in_time = guard.stop()
                 try:
                     conn.close()
                 except Exception:
                     pass
-                if from_pool and attempt == 0:
+                if in_time and from_pool and attempt == 0:
                     continue
                 raise
-            except Exception:
+            except BaseException:
+                guard.stop()
                 try:
                     conn.close()
                 except Exception:
@@ -372,6 +397,7 @@ class _SafeHttpConnectionPool:
                 raise
 
             if response.status in REDIRECT_STATUS_CODES or response.status >= 400:
+                guard.stop()
                 status = response.status
                 reason = getattr(response, "reason", "")
                 resp_headers = response.headers
@@ -390,6 +416,7 @@ class _SafeHttpConnectionPool:
                 conn=conn,
                 response=response,
                 reusable=reusable,
+                guard=guard,
             )
         raise URLError("Connection retry exhausted")
 
@@ -2436,13 +2463,26 @@ class RssXProvider(_BaseHttpXProvider):
 
 class FallbackXProvider:
     supports_stream = False
+    manages_rate_limits = True
 
-    def __init__(self, primary: XSourceProvider, fallback: XSourceProvider, *, allow_verified_404: bool = False) -> None:
+    def __init__(self, primary: XSourceProvider, fallback: XSourceProvider | None, *, allow_verified_404: bool = False,
+                 rate_limits: PublicRateLimits | None = None) -> None:
         self.primary = primary
         self.fallback = fallback
         self.provider_name = primary.provider_name
         self.supports_pagination = getattr(primary, "supports_pagination", False) is True
         self._allow_verified_404 = allow_verified_404 and isinstance(fallback, RssXProvider)
+        self._limits = rate_limits or PublicRateLimits()
+        self._primary_endpoint = self._endpoint(primary)
+        self._fallback_endpoint = self._endpoint(fallback) if fallback is not None else None
+
+    @staticmethod
+    def _endpoint(provider):
+        if isinstance(provider, RssXProvider):
+            return provider._url_template
+        if isinstance(provider, FxTwitterProvider):
+            return provider._base_url
+        return provider.provider_name
 
     def _should_fallback(self, exc: XApiError) -> bool:
         if exc.title in {"local_request_limit", "local_budget_unavailable"}:
@@ -2468,6 +2508,9 @@ class FallbackXProvider:
             # to an unrelated 404 returned by the optional feed.
             if secondary.title in {"local_request_limit", "local_budget_unavailable"}:
                 raise
+            if (failure.status_code == secondary.status_code == 429
+                    and (secondary.retry_after or 0) < (failure.retry_after or 0)):
+                raise
             if failure.status_code == 429 or secondary.status_code == 404:
                 raise failure from None
             raise
@@ -2475,12 +2518,17 @@ class FallbackXProvider:
             raise failure from None
 
     def lookup_user(self, username: str) -> XUser:
+        account = _validate_username(username)
         try:
-            return self.primary.lookup_user(username)
+            return self._limits.call(
+                self._primary_endpoint, "lookup", account, lambda: self.primary.lookup_user(username),
+            )
         except XApiError as exc:
-            if not self._should_fallback(exc):
+            if self.fallback is None or not self._should_fallback(exc):
                 raise
-            return self._retry(exc, username, lambda: self.fallback.lookup_user(username))
+            return self._retry(exc, username, lambda: self._limits.call(
+                self._fallback_endpoint, "lookup", account, lambda: self.fallback.lookup_user(username),
+            ))
 
     def fetch_user_posts(
         self,
@@ -2493,35 +2541,46 @@ class FallbackXProvider:
         pagination_token: str | None = None,
         return_page: bool = False,
     ) -> list[XPostEnvelope]:
+        account = _validate_source(x_user_id, username) or f"id:{x_user_id}"
         options = {}
         if pagination_token is not None or return_page:
             options = {"pagination_token": pagination_token, "return_page": return_page}
         try:
-            return self.primary.fetch_user_posts(
-                x_user_id,
-                username=username,
-                since_id=since_id,
-                start_time=start_time,
-                max_pages=max_pages,
-                **options,
+            return self._limits.call(
+                self._primary_endpoint, "timeline", account,
+                lambda: self.primary.fetch_user_posts(
+                    x_user_id, username=username, since_id=since_id, start_time=start_time,
+                    max_pages=max_pages, **options,
+                ),
             )
         except XApiError as exc:
             # A cursor is opaque and provider-specific. Switching to a fresh
             # RSS snapshot here would silently skip the remaining FX pages.
-            if pagination_token is not None or not self._should_fallback(exc):
+            if self.fallback is None or pagination_token is not None or not self._should_fallback(exc):
                 raise
             posts = self._retry(
                 exc, x_user_id,
-                lambda: self.fallback.fetch_user_posts(
-                    x_user_id, username=username, since_id=since_id, start_time=start_time, max_pages=max_pages,
+                lambda: self._limits.call(
+                    self._fallback_endpoint, "timeline", account,
+                    lambda: self.fallback.fetch_user_posts(
+                        x_user_id, username=username, since_id=since_id, start_time=start_time, max_pages=max_pages,
+                    ),
                 ),
             )
             if exc.status_code == 404 and not posts:
                 raise
-            return posts
+            return XPostPage(
+                posts, is_fallback=True, truncated=getattr(posts, "truncated", False),
+                primary_retry_after=exc.retry_after if exc.status_code == 429 else None,
+            )
 
 
 def build_public_x_provider(settings: Any, *, observer=None, budget=None) -> XSourceProvider:
+    from apps.platform_policy import XRequestBudget
+
+    # API lookups and collector reads already share a persistent request budget.
+    # Keep standalone single-provider adapters unchanged when no store is present.
+    limits = PublicRateLimits(budget.session_factory) if isinstance(budget, XRequestBudget) else None
     provider_kind = (getattr(settings, "x_collector_provider", None) or "fxtwitter").strip().lower()
     timeout_seconds = getattr(settings, "x_api_timeout_seconds", 20) or 20
     raw_rss_template = getattr(settings, "x_rss_url_template", None)
@@ -2530,12 +2589,13 @@ def build_public_x_provider(settings: Any, *, observer=None, budget=None) -> XSo
     base_url = raw_base_url.strip() if isinstance(raw_base_url, str) and raw_base_url.strip() else DEFAULT_FXTWITTER_BASE_URL
 
     if provider_kind == "rss":
-        return RssXProvider(
+        rss = RssXProvider(
             url_template=rss_template or DEFAULT_RSS_URL_TEMPLATE,
             timeout_seconds=timeout_seconds,
             observer=observer,
             budget=budget,
         )
+        return FallbackXProvider(rss, None, rate_limits=limits) if limits else rss
     if provider_kind in {"fxtwitter", "auto"}:
         fx = FxTwitterProvider(
             base_url=base_url,
@@ -2550,6 +2610,6 @@ def build_public_x_provider(settings: Any, *, observer=None, budget=None) -> XSo
                 observer=observer,
                 budget=budget,
             )
-            return FallbackXProvider(fx, rss, allow_verified_404=True)
-        return fx
+            return FallbackXProvider(fx, rss, allow_verified_404=True, rate_limits=limits)
+        return FallbackXProvider(fx, None, rate_limits=limits) if limits else fx
     raise ValueError("Unsupported public X collector provider")

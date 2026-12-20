@@ -24,7 +24,7 @@ Papervane routes new posts from public X accounts to Telegram channels. Manage f
 - **History import** — Use your own server and bots. Select dates in Beijing time, preview the results and publish oldest first. See the [history guide](docs/历史搬运.md).
 - **Local demo** — Run `python3.12 scripts/start_demo.py` with Node.js 22.12+ and npm installed. It uses simulated channels and receipts.
 
-**Before upgrading**, back up your database and keys, configure both required chats and migrate to revision 0025. See the [change log](CHANGELOG.md).
+**Before upgrading**, stop all services, back up your database and keys, configure both required chats and migrate to revision 0026. Older tasks with unverified content are held for a fresh, authorized read. Check partially delivered posts in the destination channel before taking action. See the [change log](CHANGELOG.md).
 
 ## What it does
 

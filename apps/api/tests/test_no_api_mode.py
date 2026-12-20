@@ -607,7 +607,8 @@ def test_auto_mode_public_poller_skips_credentialed_only_sources_and_fans_out_sh
         db.commit()
 
     # Official worker for w1 ingests post "500" first into XPost
-    official_service = CollectorService(app.state.database.session_factory, FakePublicProvider(), workspace_id=w1)
+    official_service = CollectorService(app.state.database.session_factory, FakePublicProvider(),
+                                        workspace_id=w1, credential_fingerprint=fingerprint)
     post_500 = timed_post(shared_source["id"], "500", instant(10))
     assert official_service.process_envelope(post_500, source_id=shared_source["id"]) is True
 

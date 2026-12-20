@@ -227,6 +227,22 @@ def _decisions(c: Console, record: dict) -> dict:
     return choices
 
 
+def _receipts(record: dict) -> list[str]:
+    parts = record.get("receipt_parts")
+    if not parts:
+        return []
+    received = sum(sum(mid is not None for mid in part["message_ids"]) for part in parts)
+    lines = [f"🧾 已记录 {len(parts)} 段响应 · {received} 个消息编号"]
+    for index, part in enumerate(parts[:6], 1):
+        ids = [mid for mid in part["message_ids"] if mid is not None]
+        first = f" · 首条 #{ids[0]}" if ids else ""
+        mark = "✅" if part["complete"] else "⚠️"
+        lines.append(f"{mark} 第 {index} 段 {len(ids)}/{part['expected']}{first}")
+    if len(parts) > 6:
+        lines.append("仅列前 6 段，请到频道核对其余消息。")
+    return lines
+
+
 def _detail(c: Console, record: dict, data: dict, notice: str = "") -> Page:
     kind = "、".join(label for key, label in (("is_reply", "回复"), ("is_quote", "引用"), ("is_repost", "转帖"))
                     if record[key]) or "原帖"
@@ -247,13 +263,14 @@ def _detail(c: Console, record: dict, data: dict, notice: str = "") -> Page:
         if duration.total_seconds() >= 0:
             lines.append(f"收到至发出共 {duration.total_seconds():.1f} 秒")
     lines += [f"投递编号 {_id(record['id'])}", *_links(record)]
+    lines.extend(_receipts(record))
     lines.append(_media(m["type"] for m in record["media"]) + ("" if record["include_images"] else " · 仅发文字"))
     context = {"delivery_id": record["id"], "back": data.get("back", {})}
     rows = []
     lines.append(_body(record["post_text"], data.get("part", 0), rows, "records.detail", context))
     for decision, label in _decisions(c, record).items():
         rows.append([btn(label, "records.review", **context, decision=decision, version=record["review_version"])])
-    if c.manager and record["status"] != "uncertain":
+    if c.manager and record["status"] != "uncertain" and record.get("content_available", True):
         rows.append([btn("用这条帖子试发", "trial", delivery_id=record["id"])])
     rows.append([btn("刷新", "records.detail", **context), btn("返回日志", "records", **context["back"])])
     return Page("\n".join(lines), rows)
@@ -334,6 +351,7 @@ def _preview(c: Console, item: dict, data: dict, *, confirm: bool = False) -> Pa
              ("规则草稿" if item["rule_draft"] else "已保存的模板") +
              (" · 文字优先" if item["template_layout"] == "text_first" else " · 自动排版"),
              f"预计 {count} 条消息 · {_media(item['media_types'])}", *_links(item)]
+    lines.extend(_receipts(item))
     rows = []
     if item["error_message"]:
         lines.append(clean(item["error_message"], 160))

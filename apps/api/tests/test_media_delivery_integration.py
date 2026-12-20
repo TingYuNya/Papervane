@@ -105,10 +105,11 @@ def telegram_receiver(media_transport, monkeypatch):
             else:
                 fields = {key: value[0].encode() for key, value in parse_qs(body.decode()).items()}
             requests.append((method, fields, uploads))
+            chat = {'id': int(fields['chat_id'])}
             if method == 'sendMediaGroup':
-                result = [{'message_id': next(message_ids)} for _ in json.loads(fields['media'])]
+                result = [{'message_id': next(message_ids), 'chat': chat} for _ in json.loads(fields['media'])]
             else:
-                result = {'message_id': next(message_ids)}
+                result = {'message_id': next(message_ids), 'chat': chat}
             response = json.dumps({'ok': True, 'result': result}).encode()
             self.send_response(200)
             self.send_header('Content-Length', str(len(response)))

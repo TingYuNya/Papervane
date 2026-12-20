@@ -26,6 +26,10 @@ def upload():
     return TelegramUpload(BytesIO(b"synthetic"), "item.png", "image/png", 9)
 
 
+def receipt(number):
+    return {"message_id": number, "chat": {"id": -100001}}
+
+
 def album(count=2, text=""):
     media = [{"media_key": str(i), "type": "photo", "url": f"https://pbs.twimg.com/media/{i}.jpg"}
              for i in range(count)]
@@ -36,7 +40,7 @@ def album(count=2, text=""):
 def target():
     events = []
     api = Mock()
-    api.call.return_value = {"message_id": 51}
+    api.call.return_value = receipt(51)
     cache = Mock(download_timeout_seconds=10)
     cache.prepare.side_effect = lambda *args, **kwargs: upload()
 
@@ -116,8 +120,8 @@ def test_mixed_album_best_video_animation_and_primary_order(target):
     def call(method, **params):
         events.append(method)
         if method == "sendMediaGroup":
-            return [{"message_id": 1}, {"message_id": 2}]
-        return {"message_id": 3}
+            return [receipt(1), receipt(2)]
+        return receipt(3)
 
     api.call.side_effect = call
     assert deliver(data) == SendResult(1)
@@ -148,7 +152,7 @@ def test_capture_failure_never_submits_or_calls_primary(target):
 
 def test_content_rejected_checks_again_before_capture_upload(target, monkeypatch):
     deliver, api, _, events = target
-    api.call.side_effect = [TelegramApiError("sendMessage", 400, "content_rejected"), {"message_id": 12}]
+    api.call.side_effect = [TelegramApiError("sendMessage", 400, "content_rejected"), receipt(12)]
     capture = Mock(return_value=upload())
     monkeypatch.setattr(post_capture, "capture_post", capture)
     data = snapshot(repost_uses_original_id=True, retweeted_from="writer",
@@ -192,13 +196,13 @@ def test_timeout_does_not_replay_media(target):
 def test_second_part_rate_limit_preserves_first_receipt(target):
     deliver, api, _, events = target
     failure = TelegramApiError("sendMessage", 429, "rate_limited", retry_after=17)
-    api.call.side_effect = [{"message_id": 51}, failure]
+    api.call.side_effect = [receipt(51), failure]
     with pytest.raises(TelegramApiError) as error:
         deliver(snapshot(text="长" * 5100))
     assert error.value is failure and events == ["before", 51, "before"]
 
 
-@pytest.mark.parametrize("response,events_expected", [([], ["before"]), ([{"message_id": 51}], ["before", 51])])
+@pytest.mark.parametrize("response,events_expected", [([], ["before"]), ([receipt(51)], ["before", 51])])
 def test_broken_album_receipt_is_not_replayed(target, response, events_expected):
     deliver, api, _, events = target
     api.call.return_value = response

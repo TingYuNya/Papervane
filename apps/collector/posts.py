@@ -1,16 +1,17 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import logging
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
-import logging
 from urllib.parse import urlsplit
 
 from sqlalchemy import and_, select, update
-from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
+from apps.api.app.auth.session import normalized_utc
 from apps.api.app.db import (
     ChannelStatus,
     DeliveryTask,
@@ -25,21 +26,21 @@ from apps.api.app.db import (
     XSource,
     XSourceStatus,
 )
-from apps.x_api import XPostEnvelope
-from apps.api.app.auth.session import normalized_utc
 from apps.post_content import (
     MAX_MEDIA_PER_POST,
     PostContent,
-    confirmed_media_short_urls as confirmed_media_short_urls,
     is_valid_x_post_id,
     normalize_post_content,
     post_permalink,
+    referenced_types,
     repost_key,
     repost_original_id,
-    referenced_types,
 )
-from apps.runtime_guard import ReaderBusy, log_skip, run_bounded
+from apps.post_content import confirmed_media_short_urls as confirmed_media_short_urls
+from apps.post_variants import load_variant, redact_variants, save_variant, variant_post
 from apps.route_limits import limited_ids
+from apps.runtime_guard import ReaderBusy, log_skip, run_bounded
+from apps.x_api import XPostEnvelope
 
 from .rules import source_id_from_tag
 
@@ -119,17 +120,24 @@ class PostIngestor:
         exclude_workspace_ids: set[str] | frozenset[str] | None = None,
         advance_cursor: bool = True,
         allowed_link_ids: frozenset[str] | None = None,
+        credential_epoch: str | None = None,
     ) -> PostPersistResult:
-        if workspace_id and (credential_fingerprint is not None or compensation):
+        scoped = credential_fingerprint is not None or credential_epoch is not None
+        if workspace_id is not None and not workspace_id:
+            return PostPersistResult(None, False, ())
+        if scoped and (not workspace_id or not credential_fingerprint or not credential_epoch):
+            return PostPersistResult(None, False, ())
+        if workspace_id:
             from apps.api.app.db import WorkspaceXCredential
             from apps.platform_policy import lock_policy
             # Match credential mutation/deletion lock order before channel locks.
-            lock_policy(db)
-            if credential_fingerprint is not None:
-                credential = db.get(WorkspaceXCredential, workspace_id, populate_existing=True)
-                if credential is None or credential.token_fingerprint != credential_fingerprint:
-                    db.rollback()
-                    return PostPersistResult(None, False, ())
+            if scoped or compensation:
+                lock_policy(db)
+            credential = db.get(WorkspaceXCredential, workspace_id, populate_existing=True)
+            if ((credential is None and scoped) or (credential is not None and (
+                    credential.token_fingerprint != credential_fingerprint or credential.epoch != credential_epoch))):
+                db.rollback()
+                return PostPersistResult(None, False, ())
         resolved_source_id = source_id or managed_source_id(envelope, workspace_id)
         if resolved_source_id is None:
             return PostPersistResult(None, False, ())
@@ -218,7 +226,9 @@ class PostIngestor:
 
         # Two simultaneous providers can both see an absent row at different
         # keys. Serialize those lookups on their shared, existing source row.
-        if original_id and not _lock_repost_source(db, source):
+        # SQLite ignores FOR UPDATE on the identity row. Serialize its writers
+        # before reading the restriction flag, even for non-reposts.
+        if (original_id or db.get_bind().dialect.name == "sqlite") and not _lock_source(db, source):
             return PostPersistResult(None, False, ())
 
         # Older feeds used a single ID for the original and the repost. Move only
@@ -257,17 +267,12 @@ class PostIngestor:
         if post is None:
             post = XPost(x_post_id=stored_id, x_source_id=source.id,
                 author_x_user_id=author_id,
-                conversation_id=conversation_id,
-                repost_original_id=original_id, content_restricted=content.restricted,
-                capture_required=capture,
-                text=content.text, media_short_urls=content.media_short_urls,
-                x_created_at=created_at, is_reply="replied_to" in types,
-                is_quote="quoted" in types, is_repost=incoming_is_repost)
+                conversation_id=conversation_id if workspace_id is None else None,
+                repost_original_id=original_id, content_verified=False, text="",
+                x_created_at=created_at, is_repost=incoming_is_repost)
             try:
                 with db.begin_nested():
                     db.add(post)
-                    db.flush()
-                    self._add_media(post, content.media)
                     db.flush()
             except IntegrityError:
                 post = _locked_post(db, stored_id)
@@ -291,16 +296,47 @@ class PostIngestor:
                     # including completed ones, remain bound to the same UUID.
                     post.x_post_id = x_post_id
                     post.x_created_at = created_at
-            if conversation_id and (not post.conversation_id or post.conversation_id == x_post_id):
+            if workspace_id is None and conversation_id and (not post.conversation_id or post.conversation_id == x_post_id):
                 post.conversation_id = conversation_id
-            enriched = self._enrich(post, content, types)
-            if post.content_restricted or any(item.url for item in post.media):
-                post.capture_required = False
-            elif enriched or post.text == content.text:
-                post.capture_required = capture
-            if post.content_restricted:
-                from apps.content_privacy import redact_test_snapshots
+
+        # Only the identity and an irreversible restriction cross authorization boundaries.
+        variant = None
+        if link is not None:
+            variant = load_variant(db, post, workspace_id, link.id, credential_epoch or "unbound")
+        if content.restricted or post.content_restricted:
+            from apps.content_privacy import redact_test_snapshots
+            if content.restricted:
+                self._enrich(post, content, types)
+            elif not post.content_verified:
+                post.text = "内容可能敏感或受限，请在 X 查看 " + post_permalink("", x_post_id)
+                post.media_short_urls = []
+                post.media.clear()
+            post.content_verified = True
+            post.capture_required = False
+            if not created:
+                redact_variants(db, post.id)
                 redact_test_snapshots(db, post.id)
+            visible = post
+        else:
+            if variant is None and not post.content_verified:
+                # A legacy row may contain content from an unknown private feed.
+                # Replace it, including old short links and media keys, before any merge.
+                if not created:
+                    post.text = ""
+                    post.media_short_urls = []
+                    post.is_reply = post.is_quote = False
+                    post.media.clear()
+                    db.flush()
+                post.content_verified = True
+                enriched = True
+            visible = variant_post(post, variant) if variant is not None else post
+            enriched = self._enrich(visible, content, types) or enriched
+            if any(item.url for item in visible.media):
+                visible.capture_required = False
+            elif enriched or visible.text == content.text:
+                visible.capture_required = capture
+            if variant is not None:
+                save_variant(variant, visible)
         if advance_cursor and workspace_id is None:
             source.last_seen_post_id = newer_post_id(source.last_seen_post_id, x_post_id)
 
@@ -309,6 +345,8 @@ class PostIngestor:
         if not created:
             pending_query = select(DeliveryTask.id).where(
                 DeliveryTask.post_id == post.id,
+                DeliveryTask.content_verified.is_(True),
+                DeliveryTask.variant_id == (variant.id if variant is not None else None),
                 DeliveryTask.status == DeliveryTaskStatus.queued,
                 DeliveryTask.enqueued_at.is_(None),
             )
@@ -364,32 +402,38 @@ class PostIngestor:
                 WorkspaceXSource.x_source_id == source.id).execution_options(populate_existing=True))
             if link_now is None or link_now.status != WorkspaceSourceStatus.enabled:
                 continue
+            if variant is not None and link_now.id != variant.link_id:
+                continue
             if allowed_link_ids is not None and link_now.id not in allowed_link_ids:
                 continue
             if compensation and created_at < max(normalized_utc(link_now.created_at),
                                                  normalized_utc(subscription.activated_at or subscription.updated_at)):
                 continue
-            if db.scalar(select(DeliveryTask.id).where(DeliveryTask.channel_id == channel.id,
-                    DeliveryTask.post_id == post.id)) is not None:
+            prior = db.scalar(select(DeliveryTask).where(DeliveryTask.channel_id == channel.id,
+                DeliveryTask.post_id == post.id).with_for_update().execution_options(populate_existing=True))
+            if prior is not None and not _recoverable(prior, subscription, link_now):
                 continue
-            if not post.text and (not subscription.include_images or not any(
-                    item.media_type in {"photo", "video", "animated_gif"} and item.url for item in post.media)):
+            if not visible.text and (not subscription.include_images or not any(
+                    item.media_type in {"photo", "video", "animated_gif"} and item.url for item in visible.media)):
                 continue
             workspace_counts[(subscription.workspace_id, 'generated')] += 0
             workspace_counts[(subscription.workspace_id, 'filtered')] += 0
-            if not matches_post(subscription, post):
+            if not matches_post(subscription, visible):
                 filtered += 1
                 workspace_counts[(subscription.workspace_id, 'filtered')] += 1
                 continue
-            task = DeliveryTask(
+            task = prior or DeliveryTask(
                 workspace_id=subscription.workspace_id,
                 subscription_id=subscription.id,
                 channel_id=channel.id,
                 post_id=post.id,
-                include_images=subscription.include_images,
-                template_layout=channel.template_layout or subscription.workspace.template_layout,
-                status=DeliveryTaskStatus.queued,
             )
+            task.content_verified = True
+            task.variant = variant
+            task.include_images = subscription.include_images
+            task.template_layout = channel.template_layout or subscription.workspace.template_layout
+            task.status = DeliveryTaskStatus.queued
+            task.last_error_code = task.redis_message_id = task.enqueued_at = task.next_attempt_at = None
             db.add(task)
             db.flush()
             task_ids.append(task.id)
@@ -400,6 +444,7 @@ class PostIngestor:
                 WorkspaceXSource.workspace_id == workspace_id,
                 WorkspaceXSource.x_source_id == source.id).with_for_update().execution_options(populate_existing=True))
             if (current_link is not None and current_link.status == WorkspaceSourceStatus.enabled
+                    and current_link.id == link.id
                     and (allowed_link_ids is None or current_link.id in allowed_link_ids)
                     and (not compensation or current_link.id == expected_link_id)):
                 current_link.last_seen_post_id = newer_post_id(current_link.last_seen_post_id, x_post_id)
@@ -516,6 +561,19 @@ class PostIngestor:
         return changed
 
 
+def _recoverable(task: DeliveryTask, subscription: Subscription, link: WorkspaceXSource) -> bool:
+    return (
+        not task.content_verified and task.status == DeliveryTaskStatus.skipped
+        and task.last_error_code == "legacy_content_unverified" and task.variant_id is None
+        and task.workspace_id == subscription.workspace_id and task.subscription_id == subscription.id
+        and normalized_utc(task.created_at) >= normalized_utc(link.created_at)
+        and (not subscription.activated_at or normalized_utc(task.created_at) >= normalized_utc(subscription.activated_at))
+        and task.attempt_count == 0 and task.sent_at is None and not task.receipt_parts
+        and task.telegram_message_id is None and task.previous_telegram_message_id is None
+        and task.review_action is None
+    )
+
+
 def _media_identity(url: str) -> tuple[str, str]:
     parsed = urlsplit(_attachment_url(url) or "")
     return parsed.hostname or "", parsed.path
@@ -531,7 +589,7 @@ def _same_actor(post: XPost, source: XSource, author_id: str) -> bool:
             and source.x_user_id == author_id and is_valid_x_post_id(author_id))
 
 
-def _lock_repost_source(db: Session, source: XSource) -> bool:
+def _lock_source(db: Session, source: XSource) -> bool:
     conditions = (XSource.id == source.id, XSource.x_user_id == source.x_user_id,
                   XSource.username == source.username, XSource.status == XSourceStatus.active)
     if db.get_bind().dialect.name == "sqlite":

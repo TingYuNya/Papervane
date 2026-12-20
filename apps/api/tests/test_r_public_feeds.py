@@ -335,12 +335,19 @@ def test_restricted_account_never_triggers_rss(monkeypatch):
 
 def test_configured_fallback_verified_404_unavailable_backoff_and_continuation(monkeypatch):
     provider = build_public_x_provider(SimpleNamespace(x_collector_provider="fxtwitter", x_rss_url_template=FEED))
+    now = [1000]
+    monkeypatch.setattr(provider._limits, "_clock", lambda: now[0])
     calls = stub(monkeypatch, 404, feed(row()), 404, feed(row()), 429, 404, 503)
     assert provider.lookup_user("alice").id == "rss:alice"
     assert provider.fetch_user_posts("123", username="alice", return_page=True)[0].data["id"] == "100"
     with pytest.raises(XApiError) as rate:
         provider.fetch_user_posts("123", username="alice")
     assert rate.value.status_code == 429 and rate.value.retry_after == 34
+    now[0] += 33
+    with pytest.raises(XApiError) as cooling:
+        provider.fetch_user_posts("123", username="alice", pagination_token="resume", return_page=True)
+    assert cooling.value.retry_after == 1 and len(calls) == 6
+    now[0] += 1
     with pytest.raises(XApiError) as continued:
         provider.fetch_user_posts("123", username="alice", pagination_token="resume", return_page=True)
     assert continued.value.status_code == 503 and len(calls) == 7

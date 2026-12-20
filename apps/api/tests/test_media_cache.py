@@ -50,6 +50,15 @@ def transport(monkeypatch):
     return state
 
 
+def test_same_url_different_grants_and_public_cache_are_isolated(tmp_path, transport):
+    transport["responses"] = [Response() for _ in range(3)]
+    cache = MediaCache(tmp_path)
+    for scope in ("first", "second", None, "first"):
+        cache.prepare(URL, "photo", scope=scope).file.close()
+    assert len(transport["calls"]) == 3
+    assert len(list(tmp_path.glob("*.media"))) == 3
+
+
 def test_cache_reuses_validated_file_and_preserves_expiry(tmp_path, transport):
     transport['responses'] = [Response()]
     cache = MediaCache(tmp_path)
@@ -209,7 +218,7 @@ def test_cached_hit_while_slow_download_is_in_progress(tmp_path, transport):
 @pytest.mark.parametrize("mode", ["symlink", "hardlink", "fifo"])
 def test_cache_rejects_non_regular_or_linked_files_without_reading_targets(tmp_path, transport, mode):
     import hashlib
-    key = hashlib.sha256(('photo\0' + URL).encode()).hexdigest()
+    key = hashlib.sha256(('v2\0public\0photo\0' + URL).encode()).hexdigest()
     target = tmp_path / 'private'
     target.write_bytes(PNG)
     path = tmp_path / f'rd-{key}.media'

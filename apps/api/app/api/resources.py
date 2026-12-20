@@ -20,6 +20,7 @@ from ..credentials import CredentialUnavailable, resolve_workspace_x_token
 from apps.x_sources import apply_verified_user
 from apps.runtime_guard import log_skip, run_bounded
 from apps.delivery_stats import channel_failure_streaks
+from apps.delivery_content import visible_post
 from apps import route_limits
 
 from ..auth.origin import require_allowed_origin
@@ -1117,7 +1118,9 @@ def preview_subscription(payload: SubscriptionPreviewRequest, request: Request,
         DeliveryTask.workspace_id == workspace_id, XPost.x_source_id == source.id))
     if sample is None:
         raise HTTPException(404, "样本投递不存在或不属于当前来源")
-    post = sample.post
+    post = visible_post(sample)
+    if post is None:
+        raise HTTPException(409, "样本的来源授权已变化，请选择已核实的新帖子")
     rule = Subscription(**payload.model_dump(exclude={"sample_delivery_id"}))
     types_match = subscription_matches(rule, is_reply=post.is_reply, is_quote=post.is_quote,
                                        is_repost=post.is_repost, has_image=True, has_video=True)

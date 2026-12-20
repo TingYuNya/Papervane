@@ -18,6 +18,7 @@ class FakeApi:
         self.calls = []
         self.errors = list(errors)
         self.on_call = None
+        self.next_id = 101
 
     def call(self, method, **params):
         self.calls.append((method, params))
@@ -25,10 +26,12 @@ class FakeApi:
             self.on_call(len(self.calls))
         error = self.errors.pop(0) if self.errors else None
         if error:
+            self.next_id += 1
             raise error
-        if method == 'sendMediaGroup':
-            return [{'message_id': 100 + index} for index, _ in enumerate(params['media'])]
-        return {"message_id": 100 + len(self.calls)}
+        count = len(params['media']) if method == 'sendMediaGroup' else 1
+        messages = [{'message_id': self.next_id + index, 'chat': {'id': params['chat_id']}} for index in range(count)]
+        self.next_id += count
+        return messages if method == 'sendMediaGroup' else messages[0]
 
 
 class FakeCache:

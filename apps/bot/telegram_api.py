@@ -6,6 +6,7 @@ import re
 import secrets
 import socket
 import threading
+import time
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, BinaryIO, Iterator
@@ -14,6 +15,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 from apps.credential_health import begin_observation, finish_observation
+from apps.network_deadline import addresses
 from apps.runtime_guard import OperationTimeout, check_deadline, deadline, remaining_timeout, run_bounded
 
 
@@ -70,8 +72,14 @@ class _Transport:
     def connect(self, address, timeout, source_address):
         # Resolve once and connect to a numeric address. A DNS result that
         # arrives after expiry has no socket or request to resume.
-        records = run_bounded(lambda: socket.getaddrinfo(*address, type=socket.SOCK_STREAM),
-                              remaining_timeout(self.timeout))
+        try:
+            records = addresses(*address, time.monotonic() + remaining_timeout(self.timeout))
+            if not records:
+                raise OSError("no_telegram_address")
+        except OSError:
+            # A failed resolver cannot have sent anything. Use the existing
+            # pre-write interruption path, never the media-rejection fallback.
+            raise OperationTimeout("DNS unavailable") from None
         self.timer = threading.Timer(remaining_timeout(self.timeout), self._interrupt)
         self.timer.daemon = True
         self.timer.start()

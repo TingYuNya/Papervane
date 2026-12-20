@@ -53,7 +53,9 @@ def assert_branch_merge_preserves_data(engine, starting_revision):
     with engine.begin() as connection:
         upgrade_on_connection(connection, 'head')
     with engine.connect() as connection:
-        assert connection.execute(text('SELECT version_num FROM alembic_version')).scalars().all() == ['20261220_0025']
+        assert connection.execute(text('SELECT version_num FROM alembic_version')).scalars().all() == ['20261221_0026']
+        assert not connection.execute(text("SELECT content_verified FROM delivery_tasks")).scalar_one()
+        assert not connection.execute(text("SELECT content_verified FROM x_posts")).scalar_one()
         assert connection.execute(text("SELECT capture_required FROM x_posts")).scalar_one() == 0
         assert connection.execute(text("SELECT require_video FROM subscriptions")).scalar_one() == 0
         for table in metadata.sorted_tables:
@@ -80,7 +82,8 @@ def test_both_migration_branches_preserve_every_existing_column(tmp_path, starti
 
 def test_migration_graph_has_one_merged_head():
     script = ScriptDirectory.from_config(Config('alembic.ini'))
-    assert script.get_heads() == ['20261220_0025']
+    assert script.get_heads() == ['20261221_0026']
+    assert script.get_revision('20261221_0026').down_revision == '20261220_0025'
     assert script.get_revision('20261220_0025').down_revision == '20261220_0024'
     assert script.get_revision('20261220_0024').down_revision == '20261217_0023'
     assert script.get_revision('20261217_0023').down_revision == '20261217_0022'
@@ -89,3 +92,30 @@ def test_migration_graph_has_one_merged_head():
     assert script.get_revision('20261017_0020').down_revision == '20261016_0019'
     assert script.get_revision('20261016_0019').down_revision == '20261016_0018'
     assert set(script.get_revision('20261016_0018').down_revision) == {'20261016_0017', '20261005_0008'}
+
+
+def test_quarantine_before_replay_and_guard_nonempty_downgrade(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'queue.db'}")
+    try:
+        with engine.begin() as db:
+            upgrade_on_connection(db, "20261220_0025")
+            for key, status, receipt in (("a", "queued", None), ("b", "queued", 73),
+                                         ("c", "processing", None), ("d", "sent", 91)):
+                db.execute(text("""INSERT INTO delivery_tasks
+                    (id,workspace_id,channel_id,post_id,status,telegram_message_id,created_at,updated_at)
+                    VALUES (:key,'ws','channel',:key,:status,:receipt,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+                """), {"key": key, "status": status, "receipt": receipt})
+            upgrade_on_connection(db, "head")
+            rows = db.execute(text("""SELECT id,status,telegram_message_id,content_verified
+                                      FROM delivery_tasks ORDER BY id""")).all()
+            assert rows == [("a", "skipped", None, 0), ("b", "uncertain", 73, 0),
+                            ("c", "uncertain", None, 0), ("d", "sent", 91, 0)]
+            assert db.scalar(text("SELECT last_error_code FROM delivery_tasks WHERE id='a'")) == "legacy_content_unverified"
+        with pytest.raises(RuntimeError, match="隔离库"), engine.begin() as db:
+            config = Config("alembic.ini")
+            config.attributes["connection"] = db
+            command.downgrade(config, "20261220_0025")
+        with engine.connect() as db:
+            assert db.scalar(text("SELECT count(*) FROM delivery_tasks")) == 4
+    finally:
+        engine.dispose()
