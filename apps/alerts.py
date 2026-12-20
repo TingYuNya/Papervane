@@ -1,10 +1,12 @@
 """Read-only operational alerts evaluated at the time of a platform sample."""
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, case, func, select
 from sqlalchemy.exc import SQLAlchemyError
 
+from apps.api.app.auth.session import normalized_utc
 from apps.api.app.db import ChannelStatus, DeliveryTask, DeliveryTaskStatus, Subscription, SubscriptionStatus, TelegramChannel, WorkspaceXSource, WorkspaceSourceStatus, XSource, XSourceStatus
+from apps.api.app.db.models import ProviderCredentialState, WorkspaceXCredential
 from apps.delivery_stats import channel_failure_streaks
 
 
@@ -48,6 +50,23 @@ def _collector_inactive_since(item, now: datetime) -> datetime:
     return datetime.fromisoformat(stamp)
 
 
+def _collector_health(instances, truncated, now, poll_window):
+    if any(
+        (item.get('stream_status') == 'connected' and item.get('phase') != 'stopped')
+        or _collector_polling_healthy(item, now, poll_window)
+        for item in instances
+    ):
+        return 'ok', None
+    if truncated or not instances:
+        return 'unknown', None
+    since = max(_collector_inactive_since(item, now) for item in instances)
+    if any(item.get('collector_mode') != 'polling' and item.get('phase') != 'stopped'
+           and now - _collector_inactive_since(item, now) < timedelta(minutes=2)
+           for item in instances):
+        return 'ok', None
+    return 'alert', since
+
+
 def operational_alerts(db, snapshot, *, limit=20, credential_settings=None):
     now = datetime.fromisoformat(snapshot['observed_at'])
     checks = {'stream': 'unknown', 'worker': 'unknown', 'queue': 'unknown', 'channel_failures': 'unknown', 'source_invalid': 'unknown', 'channel_permission_lost': 'unknown'}
@@ -55,6 +74,7 @@ def operational_alerts(db, snapshot, *, limit=20, credential_settings=None):
         checks.update(x_credentials='unknown', telegram_credentials='unknown')
     items = []
     truncated = False
+    scopes = set()
     try:
         if credential_settings is not None:
             from apps.credential_health import credential_snapshot
@@ -64,6 +84,37 @@ def operational_alerts(db, snapshot, *, limit=20, credential_settings=None):
                     else 'not_required' if state == 'not_configured' else 'ok' if state == 'healthy' else 'unknown')
                 if state == 'authentication_rejected':
                     items.append({'code': item['provider'] + '_authentication_rejected', 'since': item['rejected_at'].isoformat()})
+            provider = getattr(credential_settings, 'x_collector_provider', None)
+            if provider in {'x_api', 'auto'}:
+                # Only consider observations for the currently installed credential.
+                rows = db.execute(select(
+                    WorkspaceXCredential.workspace_id, ProviderCredentialState.rejected_at,
+                ).join(ProviderCredentialState,
+                    WorkspaceXCredential.token_fingerprint == ProviderCredentialState.credential_fingerprint
+                ).where(
+                    ProviderCredentialState.provider == 'x',
+                    ProviderCredentialState.rejected_sequence > ProviderCredentialState.success_sequence,
+                    ProviderCredentialState.rejected_at.is_not(None),
+                ).order_by(WorkspaceXCredential.workspace_id).limit(None if limit is None else limit + 1)).all()
+                if rows:
+                    checks['x_credentials'] = 'alert'
+                    truncated = limit is not None and len(rows) > limit
+                    for workspace_id, since in rows[:limit]:
+                        items.append({'code': 'x_authentication_rejected', 'workspace_id': workspace_id,
+                                      'since': normalized_utc(since).isoformat()})
+                elif checks['x_credentials'] in {'ok', 'not_required'}:
+                    total, healthy = db.execute(select(
+                        func.count(WorkspaceXCredential.workspace_id),
+                        func.count(case((ProviderCredentialState.last_result == 'success', 1))),
+                    ).select_from(WorkspaceXCredential).outerjoin(ProviderCredentialState, and_(
+                        ProviderCredentialState.provider == 'x',
+                        WorkspaceXCredential.token_fingerprint == ProviderCredentialState.credential_fingerprint,
+                    ))).one()
+                    if total:
+                        checks['x_credentials'] = 'ok' if total == healthy else 'unknown'
+                scopes = set(db.scalars(select(WorkspaceXCredential.workspace_id).select_from(Subscription)
+                    .outerjoin(WorkspaceXCredential, WorkspaceXCredential.workspace_id == Subscription.workspace_id)
+                    .where(Subscription.status == SubscriptionStatus.active).distinct()))
         active_rules = db.scalar(select(func.count()).select_from(Subscription).where(Subscription.status == SubscriptionStatus.active))
         due_at = func.coalesce(DeliveryTask.next_attempt_at, DeliveryTask.created_at)
         overdue = db.execute(select(
@@ -73,13 +124,16 @@ def operational_alerts(db, snapshot, *, limit=20, credential_settings=None):
             Subscription, DeliveryTask.subscription_id == Subscription.id,
         ).where(
             DeliveryTask.status == DeliveryTaskStatus.queued,
+            DeliveryTask.workspace_id == TelegramChannel.workspace_id,
+            Subscription.workspace_id == TelegramChannel.workspace_id,
+            Subscription.channel_id == TelegramChannel.id,
             due_at <= now - timedelta(minutes=5),
             Subscription.status == SubscriptionStatus.active,
             TelegramChannel.status == ChannelStatus.active,
             TelegramChannel.bot_can_post.is_(True),
         ).group_by(TelegramChannel.id, TelegramChannel.workspace_id, TelegramChannel.title).order_by(func.min(due_at), TelegramChannel.id).limit(None if limit is None else limit + 1)).all()
         checks['queue'] = 'alert' if overdue else 'ok'
-        truncated = limit is not None and len(overdue) > limit
+        truncated = truncated or (limit is not None and len(overdue) > limit)
         for channel_id, workspace_id, title, since, count in overdue[:limit]:
             items.append({'code': 'queue_overdue', 'channel_id': channel_id, 'workspace_id': workspace_id, 'channel_title': title, 'since': since.replace(tzinfo=since.tzinfo or timezone.utc).astimezone(timezone.utc).isoformat(), 'count': count})
 
@@ -124,24 +178,22 @@ def operational_alerts(db, snapshot, *, limit=20, credential_settings=None):
     poll_window = _collector_poll_window(credential_settings)
     if not active_rules:
         checks['stream'] = 'not_required'
-    elif any(
-        (item.get('stream_status') == 'connected' and item.get('phase') != 'stopped')
-        or _collector_polling_healthy(item, now, poll_window)
-        for item in collector['instances']
-    ):
-        checks['stream'] = 'ok'
-    elif collector['instances'] and not collector['instances_truncated']:
-        in_stream_grace = any(
-            item.get('collector_mode') != 'polling'
-            and now - datetime.fromisoformat(item.get('stream_disconnected_at') or item.get('last_stream_activity_at') or item['started_at']) < timedelta(minutes=2)
-            for item in collector['instances']
-        )
-        if in_stream_grace:
-            checks['stream'] = 'ok'
-        else:
-            since = max(_collector_inactive_since(item, now) for item in collector['instances'])
+    else:
+        # A healthy public poller must not mask a disconnected workspace stream.
+        groups = [collector['instances']]
+        if scopes:
+            by_scope = {}
+            for instance in collector['instances']:
+                by_scope.setdefault(instance.get('workspace_id'), []).append(instance)
+            groups = [by_scope.get(scope, []) for scope in scopes]
+        results = [_collector_health(group, collector['instances_truncated'], now, poll_window)
+                   for group in groups]
+        failures = [since for status, since in results if status == 'alert']
+        if failures:
             checks['stream'] = 'alert'
-            items.append({'code': 'stream_inactive', 'since': since.isoformat()})
+            items.append({'code': 'stream_inactive', 'since': min(failures).isoformat()})
+        else:
+            checks['stream'] = 'ok' if all(status == 'ok' for status, _ in results) else 'unknown'
 
     worker = snapshot['worker']
     if not active_rules and not overdue:

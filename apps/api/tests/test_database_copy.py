@@ -68,6 +68,7 @@ def test_copy_database_normalizes_oversized_internal_ids_and_foreign_keys(tmp_pa
                     "is_reply": False,
                     "is_quote": False,
                     "is_repost": False,
+                    "capture_required": True,
                     "created_at": now,
                 },
             )
@@ -91,12 +92,13 @@ def test_copy_database_normalizes_oversized_internal_ids_and_foreign_keys(tmp_pa
         assert post["id"] != oversized_post_id
         assert len(post["id"]) == 36
         assert media["post_id"] == post["id"]
+        assert post["capture_required"] is True
     finally:
         source.dispose()
         target.dispose()
 
 
-@pytest.mark.parametrize("revision", [*(f"20260826_000{i}" for i in range(1, 7)), "20261015_0007", "20261015_0008", "20261016_0009", "20261016_0010", "20261016_0011", "head"])
+@pytest.mark.parametrize("revision", [*(f"20260826_000{i}" for i in range(1, 7)), "20261015_0007", "20261015_0008", "20261016_0009", "20261016_0010", "20261016_0011", "20261217_0023", "head"])
 def test_copy_upgrades_snapshot_and_preserves_original(tmp_path, revision):
     path = tmp_path / "source.db"
     source = create_engine(f"sqlite:///{path}")
@@ -285,6 +287,28 @@ def test_non_fk_references_follow_internal_id_mapping():
     assert rows["operational_alerts"][0]["fingerprint"] == "queue_overdue:" + rows["telegram_channels"][0]["id"]
 
 
+def test_cooldowns_follow_remapped_subject_and_reservation_ids():
+    from scripts.migrate_sqlite_to_database import _normalize_rows
+
+    rows = {table.name: [] for table in Base.metadata.sorted_tables}
+    old = "synthetic:" + "a" * 40
+    for name in ("telegram_users", "workspaces", "delivery_tasks", "test_deliveries"):
+        row = dict.fromkeys(Base.metadata.tables[name].columns.keys())
+        row["id"] = old
+        rows[name].append(row)
+    post = dict(subject=f"user:{old}", reserved_by=f"post:{old}:2", next_allowed_at=None)
+    trial = dict(subject=f"workspace:{old}", reserved_by=f"trial:{old}", next_allowed_at=None)
+    route = dict(subject=f"routes:{old}", reserved_by="3", next_allowed_at=None)
+    rows["forward_cooldowns"] = [post, trial, route]
+    _normalize_rows(list(Base.metadata.sorted_tables), rows)
+    assert post["subject"] == f"user:{rows['telegram_users'][0]['id']}"
+    assert route["subject"] == f"routes:{rows['telegram_users'][0]['id']}"
+    assert route["reserved_by"] == "3"
+    assert post["reserved_by"] == f"post:{rows['delivery_tasks'][0]['id']}:2"
+    assert trial["subject"] == f"workspace:{rows['workspaces'][0]['id']}"
+    assert trial["reserved_by"] == f"trial:{rows['test_deliveries'][0]['id']}"
+
+
 def test_naive_sqlite_timestamps_are_explicit_utc():
     from scripts.migrate_sqlite_to_database import _normalize_rows
     rows = {table.name: [] for table in Base.metadata.sorted_tables}
@@ -395,3 +419,33 @@ def test_channel_alert_fingerprint_and_source_snapshot_remap(tmp_path):
     finally:
         source.dispose()
         target.dispose()
+
+
+def test_audit_target_remap_keeps_private_references_attached():
+    from scripts.migrate_sqlite_to_database import _normalize_rows
+    tables = list(Base.metadata.sorted_tables)
+    rows = {table.name: [] for table in tables}
+    references = {
+        "user": "telegram_users", "telegram_user": "telegram_users",
+        "workspace_x_credential": "workspaces", "workspace_x_source": "workspace_x_sources",
+        "workspace_creation_code": "workspace_creation_codes", "workspace_code_redemption": "workspace_code_redemptions",
+        "workspace_invitation": "workspace_invitations", "channel_binding_request": "channel_binding_requests",
+        "forward_key": "forward_keys",
+    }
+    old = "synthetic-" + "a" * 40
+    for name in set(references.values()):
+        row = dict.fromkeys(Base.metadata.tables[name].columns.keys())
+        row["id"] = old
+        rows[name].append(row)
+    child = dict.fromkeys(Base.metadata.tables["forward_keys"].columns.keys())
+    child.update(id="child", parent_key_id=old)
+    rows["forward_keys"].append(child)
+    for kind in references:
+        audit = dict.fromkeys(Base.metadata.tables["audit_logs"].columns.keys())
+        audit.update(id=kind, target_type=kind, target_id=old)
+        rows["audit_logs"].append(audit)
+    _normalize_rows(tables, rows)
+    assert child["parent_key_id"] == rows["forward_keys"][0]["id"]
+    for audit in rows["audit_logs"]:
+        assert audit["target_id"] != old
+        assert audit["target_id"] == rows[references[audit["target_type"]]][0]["id"]

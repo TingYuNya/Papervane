@@ -101,7 +101,10 @@ def test_verify_x_source_requires_configuration(client: TestClient, app, setting
     assert response.json()["detail"] == "请先在工作空间设置中配置 X API 凭证"
 
 
-def test_missing_x_user_becomes_invalid_and_pauses_rules(client: TestClient, app, settings, monkeypatch) -> None:
+@pytest.mark.parametrize("initial_status", [XSourceStatus.pending_verification, XSourceStatus.active])
+def test_missing_x_user_audited_without_changing_shared_source_or_rules(
+    client: TestClient, app, settings, monkeypatch, initial_status,
+) -> None:
     workspace_id = login(client, settings, 33001)["current_workspace"]["id"]
     channel = create_channel(client, workspace_id, -10033001)
     source = create_source(client, workspace_id, "missing_user")
@@ -110,6 +113,7 @@ def test_missing_x_user_becomes_invalid_and_pauses_rules(client: TestClient, app
         db_channel = db.get(TelegramChannel, channel["id"])
         db_rule = db.get(Subscription, rule["id"])
         assert db_channel is not None and db_rule is not None
+        db.get(XSource, source["id"]).status = initial_status
         db_channel.bot_can_post = True
         db_channel.status = ChannelStatus.active
         db_rule.status = SubscriptionStatus.active
@@ -124,8 +128,12 @@ def test_missing_x_user_becomes_invalid_and_pauses_rules(client: TestClient, app
     with app.state.database.session_factory() as db:
         db_source = db.get(XSource, source["id"])
         db_rule = db.get(Subscription, rule["id"])
-        assert db_source is not None and db_source.status == XSourceStatus.invalid
-        assert db_rule is not None and db_rule.status == SubscriptionStatus.paused
+        assert db_source is not None and db_source.status == initial_status
+        assert db_rule is not None and db_rule.status == SubscriptionStatus.active
+        assert db.scalar(select(AuditLog.id).where(
+            AuditLog.action == "x_source.verification_failed", AuditLog.workspace_id == workspace_id,
+            AuditLog.target_id == source["id"],
+        )) is not None
 
 
 def test_stream_rule_sync_manages_only_active_relaydesk_sources(app, settings) -> None:

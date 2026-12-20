@@ -60,6 +60,7 @@ def test_preview_type_filter_and_origin_role_scope(preview_setup, client, app, s
 @pytest.mark.parametrize('include_images', [True, False])
 @pytest.mark.parametrize('media_count', [1, 2])
 def test_preview_removes_only_confirmed_attachment_url_regardless_of_media_setting(preview_setup, client, app, include_images, media_count):
+    app.state.settings.telegram_bot_username = 'sky_demo_bot'
     workspace, channel, source, _ = preview_setup
     original = '正文 https://t.co/article\nhttps://t.co/media'
     with app.state.database.session_factory() as db:
@@ -90,9 +91,11 @@ def test_preview_removes_only_confirmed_attachment_url_regardless_of_media_setti
     assert data['messages'][0]['entities'][0]['type'] == 'italic'
     if include_images and media_count == 2:
         assert data['messages'][0]['kind'] == 'album'
-        assert rendered == f'正文 https://t.co/article\n\n— 作者😀 · X / {username}\n\n在 X 查看原帖'
-        assert data['messages'][0]['entities'][1]['type'] == 'text_link'
-        assert data['messages'][0]['entities'][1]['url'] == post_url
+    assert rendered == (f'正文 https://t.co/article\n\n— 作者😀 · X / {username}\n'
+                        '发布于 2026-10-15 08:00 北京时间\n\n在 X 查看原帖  ·  @sky_demo_bot')
+    assert [e['url'] for e in data['messages'][0]['entities'] if e['type'] == 'text_link'] == [
+        post_url, 'https://t.me/sky_demo_bot',
+    ]
     with app.state.database.session_factory() as db:
         assert db.scalar(select(DeliveryTask)).post.text == original
 
@@ -154,3 +157,34 @@ def test_requirement_migration_defaults_old_rules_to_false(tmp_path):
     assert 'require_image' not in {column['name'] for column in inspect(engine).get_columns('subscriptions')}
     _upgrade(engine,'head')
     engine.dispose()
+
+
+@pytest.mark.parametrize("media_types,also_photo,expected", [
+    ([], False, False),
+    (["animated_gif"], False, False),
+    (["photo"], False, False),
+    (["video"], False, True),
+    (["video"], True, False),
+    (["photo", "video"], True, True),
+])
+def test_video_rule_is_independent_of_photo_and_delivery_layout(
+    client, app, preview_setup, media_types, also_photo, expected
+):
+    workspace, channel, source, rule = preview_setup
+    with app.state.database.session_factory() as db:
+        task = db.scalar(select(DeliveryTask))
+        for i, kind in enumerate(media_types):
+            db.add(XPostMedia(post_id=task.post_id, media_key=str(i), media_type=kind,
+                              url="https://example.test/preview", position=i))
+        db.commit()
+    path = f"/api/v1/workspaces/{workspace}/subscriptions"
+    options = dict(require_image=also_photo, require_video=True, include_images=False)
+    saved = client.patch(f"{path}/{rule['id']}", json=options)
+    assert saved.status_code == 200 and saved.json()["require_video"] is True
+    preview = client.post(path + "/preview", json=body(channel, source, **options))
+    assert preview.status_code == 200
+    assert preview.json()["matched"] is expected
+    assert not preview.json()["media"]
+    if not expected:
+        assert preview.json()["reason"] == ("image_required" if also_photo else "video_required")
+    assert client.patch(f"{path}/{rule['id']}", json={"require_video": None}).status_code == 422

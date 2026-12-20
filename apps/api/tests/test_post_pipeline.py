@@ -137,6 +137,21 @@ def test_video_media_uses_highest_bitrate_mp4_variant(client, app, settings) -> 
         assert media.preview_image_url == "https://pbs.twimg.com/video-preview.jpg"
 
 
+def test_animation_accepts_gif_variant_and_prefers_mp4(client, app, settings):
+    _, _, source, _ = activate_pipeline(client, app, settings, telegram_id=41502)
+    post = envelope(source["id"])
+    gif = {"url": "https://pbs.twimg.com/demo.gif", "content_type": "image/gif"}
+    playlist = {"url": "https://video.twimg.com/live.m3u8", "content_type": "image/gif"}
+    mp4 = {"url": "https://video.twimg.com/demo.mp4", "content_type": "video/mp4"}
+    for media, variants in zip(post.includes["media"], ([gif, playlist], [gif, mp4]), strict=True):
+        media.pop("url")
+        media.update(type="animated_gif", variants=variants)
+    assert CollectorService(app.state.database.session_factory, FakePostApi()).process_envelope(post)
+    with app.state.database.session_factory() as db:
+        items = db.scalars(select(XPostMedia).order_by(XPostMedia.position)).all()
+        assert [(m.media_type, m.url) for m in items] == [("animated_gif", gif["url"]), ("animated_gif", mp4["url"])]
+
+
 def test_queue_failure_keeps_task_recoverable_and_duplicate_retries_enqueue(client, app, settings) -> None:
     _, _, source, _ = activate_pipeline(client, app, settings, telegram_id=42001, username="xdevelopers")
     failing_queue = FakeQueue(failing=True)

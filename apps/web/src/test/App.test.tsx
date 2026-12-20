@@ -197,6 +197,7 @@ describe('身份门禁', () => {
     expect(await screen.findByRole('heading', { name: '转发' })).toBeInTheDocument()
 
     fireEvent(document, new Event('visibilitychange'))
+    expect(meRequests).toBe(2)
 
     expect(await screen.findByRole('heading', { name: /把 X 上的新帖，\s*自动送到 Telegram 频道/ })).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: '转发' })).not.toBeInTheDocument()
@@ -453,6 +454,7 @@ describe('真实资源 API 页面', () => {
       include_reposts: false,
       include_images: true,
       require_image: false,
+      require_video: false,
     }))
   })
 

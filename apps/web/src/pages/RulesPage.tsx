@@ -1,6 +1,7 @@
 import { type FormEvent, type PointerEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { Avatar } from '../components/Avatar'
+import { RuleSamplePreview } from '../components/RuleSamplePreview'
 import { Icon } from '../components/Icon'
 import { ResourceEmpty, ResourceError, ResourceLoading } from '../components/ResourceState'
 import { ConfirmSheet } from '../components/ui/AdaptiveSheet'
@@ -31,7 +32,7 @@ import { useDialogFocus } from '../lib/useDialogFocus'
 import { MEDIA_QUERIES, useMediaQuery } from '../lib/useMediaQuery'
 import './RulesPage.css'
 
-type RulePresetKey = 'all' | 'originals' | 'media'
+type RulePresetKey = 'all' | 'originals' | 'pure' | 'media'
 type ActiveRulePreset = RulePresetKey | 'custom'
 type RuleStatusFilter = '全部状态' | '运行中' | '已暂停'
 
@@ -49,10 +50,21 @@ function getRuleTypes(rule: Subscription) {
   ].filter((item): item is string => Boolean(item))
 }
 
+function requiredMedia(rule: Pick<Subscription, 'require_image' | 'require_video'>) {
+  if (rule.require_image && rule.require_video) return '需照片和视频'
+  if (rule.require_video) return '需视频'
+  return rule.require_image ? '需照片' : ''
+}
+
+function mediaCondition(rule: Pick<Subscription, 'require_image' | 'require_video'>) {
+  const label = requiredMedia(rule)
+  return label ? `（${label}）` : ''
+}
+
 function describeRule(rule: Subscription) {
   const types = getRuleTypes(rule)
   const typeText = types.length === 1 && types[0] === '原帖' ? '只转原帖' : joinChinese(types)
-  const filterText = rule.require_image ? '（仅含图片）' : ''
+  const filterText = mediaCondition(rule)
   const mediaText = rule.include_images ? '带图片和视频' : '仅文字'
   return `${typeText}${filterText} · ${mediaText}`
 }
@@ -66,15 +78,15 @@ function describeRuleScope(rule: Subscription) {
   const origOnly =
     rule.include_originals && !rule.include_quotes && !rule.include_replies && !rule.include_reposts
 
-  if (allFour) return rule.require_image ? '仅含图片全部帖子' : '全部帖子'
-  if (origAndQuote) return rule.require_image ? '仅含图片原帖与引用' : '原帖与引用'
-  if (origOnly) return rule.require_image ? '仅含图片原帖' : '仅原帖'
-  return `${joinChinese(types)}${rule.require_image ? '（仅含图）' : ''}`
+  const condition = mediaCondition(rule)
+  if (allFour) return condition ? '全部类型' + condition : '全部帖子'
+  if (origAndQuote) return '原帖与引用' + condition
+  if (origOnly) return condition ? '原帖' + condition : '仅原帖'
+  return joinChinese(types) + condition
 }
 
 function describeRuleMediaChip(rule: Subscription) {
   if (!rule.include_images) return '仅文字'
-  if (rule.require_image) return '仅图片'
   return '含媒体'
 }
 
@@ -85,16 +97,16 @@ function describeRuleTypesTile(rule: Subscription) {
 }
 
 function describeRuleMediaTile(rule: Subscription) {
-  if (!rule.include_images && rule.require_image) return '仅含图触发 · 仅文字'
+  const label = requiredMedia(rule)
+  if (label) return label + (rule.include_images ? ' · 附媒体' : ' · 仅文字')
   if (!rule.include_images) return '仅文字'
-  if (rule.require_image) return '仅含图片 · 附媒体'
   return '含图片和视频'
 }
 
 function describeRuleSentence(rule: Subscription, sourceLabel: string, channelTitle: string) {
   const types = getRuleTypes(rule)
   const typePhrase = joinChinese(types) || '帖子'
-  const imageFilterPhrase = rule.require_image ? '（仅含图片）' : ''
+  const imageFilterPhrase = mediaCondition(rule)
   const mediaPhrase = rule.include_images ? '，连同图片和视频，' : '（仅文字），'
   const core = `${sourceLabel} 的${typePhrase}${imageFilterPhrase}${mediaPhrase}会自动转发到「${channelTitle}」。`
   return rule.status === 'active' ? core : `当前已暂停。恢复后，${core}`
@@ -129,9 +141,12 @@ function detectRulePreset(options: {
   include_reposts: boolean
   include_images: boolean
   require_image?: boolean
+  require_video?: boolean
 }): ActiveRulePreset {
   const requireImg = Boolean(options.require_image)
-  if (!options.include_images) return 'custom'
+  if (!options.include_images || options.require_video) return 'custom'
+  if (options.include_originals && !options.include_quotes && !options.include_replies &&
+      !options.include_reposts && !requireImg) return 'pure'
   if (
     options.include_originals &&
     options.include_quotes &&
@@ -268,6 +283,7 @@ export function RulesPage({
   const [channelId, setChannelId] = useState('')
   const [extraChannels, setExtraChannels] = useState<string[]>([])
   const [requireImage, setRequireImage] = useState(false)
+  const [requireVideo, setRequireVideo] = useState(false)
   const [creationResults, setCreationResults] = useState<{ channelId: string; message: string }[]>([])
   const [needsRead, setNeedsRead] = useState(false)
   const [moreFiltersOpen, setMoreFiltersOpen] = useState(false)
@@ -349,6 +365,7 @@ export function RulesPage({
     Boolean(inlineHandle.trim()) ||
     extraChannels.length > 0 ||
     requireImage !== (editing?.require_image ?? false) ||
+    requireVideo !== (editing?.require_video ?? false) ||
     channelId !== (editing?.channel_id ?? initialSelection.channelId) ||
     sourceId !== (editing?.x_source_id ?? initialSelection.sourceId) ||
     includeOriginals !== (editing?.include_originals ?? true) ||
@@ -483,6 +500,7 @@ export function RulesPage({
     setInlineSourceError('')
     setInlineSourceNote('')
     setRequireImage(rule?.require_image ?? false)
+    setRequireVideo(rule?.require_video ?? false)
     const nextChannel = rule?.channel_id ?? prefill?.channelId ?? ''
     const nextSource = rule?.x_source_id ?? prefill?.sourceId ?? ''
     setInitialSelection({ sourceId: nextSource, channelId: nextChannel })
@@ -744,6 +762,7 @@ export function RulesPage({
       include_reposts: includeReposts,
       include_images: includeImages,
       require_image: requireImage,
+      require_video: requireVideo,
     }
     try {
       if (editing) {
@@ -890,46 +909,35 @@ export function RulesPage({
     )
   }
 
-  const activePreset = detectRulePreset({
+  const draftRule = {
+    x_source_id: sourceId,
     include_originals: includeOriginals,
     include_quotes: includeQuotes,
     include_replies: includeReplies,
     include_reposts: includeReposts,
     include_images: includeImages,
     require_image: requireImage,
-  })
+    require_video: requireVideo,
+  }
+  const activePreset = detectRulePreset(draftRule)
 
   function applyPreset(nextPreset: RulePresetKey) {
-    if (nextPreset === 'all') {
-      setIncludeOriginals(true)
-      setIncludeQuotes(true)
-      setIncludeReplies(true)
-      setIncludeReposts(true)
-      setIncludeImages(true)
-      setRequireImage(false)
-    } else if (nextPreset === 'originals') {
-      setIncludeOriginals(true)
-      setIncludeQuotes(true)
-      setIncludeReplies(false)
-      setIncludeReposts(false)
-      setIncludeImages(true)
-      setRequireImage(false)
-    } else {
-      setIncludeOriginals(true)
-      setIncludeQuotes(true)
-      setIncludeReplies(false)
-      setIncludeReposts(false)
-      setIncludeImages(true)
-      setRequireImage(true)
-    }
+    setIncludeOriginals(true)
+    setIncludeQuotes(nextPreset !== 'pure')
+    setIncludeReplies(nextPreset === 'all')
+    setIncludeReposts(nextPreset === 'all')
+    setIncludeImages(true)
+    setRequireImage(nextPreset === 'media')
+    setRequireVideo(false)
   }
 
   const composerControlsDisabled = submitting || addingSource || needsRead
   const rulePresetOptions: ReadonlyArray<SegmentedOption<ActiveRulePreset>> = useMemo(
     () => [
       { value: 'all', label: '全部帖子', disabled: composerControlsDisabled },
-      { value: 'originals', label: '仅原创', disabled: composerControlsDisabled },
-      { value: 'media', label: '仅含图视频', disabled: composerControlsDisabled },
+      { value: 'originals', label: '原帖与引用', disabled: composerControlsDisabled },
+      { value: 'pure', label: '仅原帖', disabled: composerControlsDisabled },
+      { value: 'media', label: '含照片', disabled: composerControlsDisabled },
     ],
     [composerControlsDisabled],
   )
@@ -953,7 +961,7 @@ export function RulesPage({
     if (summarySourceLabel && !summaryChannelLabel) return `已选择 ${summarySourceLabel}，请选择要转发到的目标频道。`
     if (!summarySourceLabel && summaryChannelLabel) return `已选择「${summaryChannelLabel}」，请选择要转发的 X 账号。`
     const typePhrase = joinChinese(selectedTypes)
-    const imageFilterPhrase = requireImage ? '（仅含图片）' : ''
+    const imageFilterPhrase = mediaCondition(draftRule)
     const mediaPhrase = includeImages ? '，连同图片和视频，' : '（仅文字），'
     const destinationPhrase =
       targetChannelCount > 1 ? `分别出现在「${summaryChannelLabel}」等 ${targetChannelCount} 个频道` : `出现在「${summaryChannelLabel}」`
@@ -999,6 +1007,7 @@ export function RulesPage({
         (source) =>
           source.source_status === 'invalid' ||
           source.source_status === 'pending_verification' ||
+          (!!source.collection_issue && source.collection_issue !== 'backfill' && activeRuleSourceIds.has(source.id)) ||
           ((source.source_status === 'disabled' || source.workspace_status !== 'enabled') &&
             activeRuleSourceIds.has(source.id)),
       ),
@@ -1046,8 +1055,13 @@ export function RulesPage({
       return {
         to: '/sources?status=attention',
         tone: 'warning' as const,
-        reason: `@${problemSources[0]!.username} 需检查`,
+        reason: problemSources[0]!.collection_issue === 'history_gap'
+          ? `@${problemSources[0]!.username} 的历史记录不完整`
+          : `@${problemSources[0]!.username} 需检查`,
       }
+    }
+    if (workerStatus === 'stale' || workerStatus === 'unavailable') {
+      return { to: '/deliveries', tone: 'warning' as const, reason: '发送服务需检查' }
     }
     return { to: '/settings#x-credential', tone: 'warning' as const, reason: '采集服务需检查' }
   })()
@@ -1134,7 +1148,7 @@ export function RulesPage({
 
   return (
     <>
-      <div className="rules-page" inert={showComposer || removing !== null || batchAction !== null}>
+      <div className={inSelectionMode ? 'rules-page is-selecting' : 'rules-page'} inert={showComposer || removing !== null || batchAction !== null}>
         <section className="rules-top-region" aria-label={state === 'ready' ? '运行状态' : undefined}>
           {isMobile ? (
             /* ───────── Mobile iOS 26 Liquid Glass Hero & Floating Controls ───────── */
@@ -1609,7 +1623,7 @@ export function RulesPage({
                   icon="channel"
                   iconTone="neutral"
                   title="绑定 Telegram 频道"
-                  subtitle={channels.length > 0 ? '检查并修复频道发布权限' : '在 Bot 中发送 /connect 绑定'}
+                  subtitle={channels.length > 0 ? '检查并修复频道发布权限' : '在 Bot 的「频道管理」点「绑定频道」'}
                   disclosure
                 />
               )}
@@ -2232,6 +2246,7 @@ export function RulesPage({
                               </button>
                             )}
                           </div>
+                          <p className="rule-extra-note">仅添加获授权的公开账号。验证会将用户名发给采集服务。</p>
                           {inlineSourceError && (
                             <p role="alert" className="rule-inline-feedback is-error">
                               {inlineSourceError}
@@ -2400,7 +2415,7 @@ export function RulesPage({
                           <span className="rule-switch-copy">
                             <span className="rule-switch-title">包含图片/视频</span>
                             <span className="rule-switch-desc" id="rule-media-images-desc">
-                              关闭后只转发文字和原帖链接
+                              包括动图，关闭后只发文字和原帖链接
                             </span>
                           </span>
                           <span className={`rule-switch-track${includeImages ? ' is-on' : ''}`}>
@@ -2420,7 +2435,7 @@ export function RulesPage({
                           <span className="rule-switch-copy">
                             <span className="rule-switch-title">仅转发含图片的帖子</span>
                             <span className="rule-switch-desc" id="rule-media-require-desc">
-                              仅含图片时触发，视频和动图不满足条件
+                              至少一张照片，只有视频或动图时不转发
                             </span>
                           </span>
                           <span className={`rule-switch-track${requireImage ? ' is-on' : ''}`}>
@@ -2431,6 +2446,22 @@ export function RulesPage({
                               aria-describedby="rule-media-require-desc"
                               checked={requireImage}
                               onChange={(event) => setRequireImage(event.target.checked)}
+                            />
+                            <span className="rule-switch-thumb" aria-hidden="true" />
+                          </span>
+                        </label>
+                        <label className="rule-switch-row">
+                          <span className="rule-switch-copy">
+                            <span className="rule-switch-title">仅转发含视频的帖子</span>
+                            <span className="rule-switch-desc" id="rule-video-require-desc">
+                              {requireImage ? '两项都开启时，必须同时有照片和视频' : '至少一段视频，动图不算视频'}
+                            </span>
+                          </span>
+                          <span className={`rule-switch-track${requireVideo ? ' is-on' : ''}`}>
+                            <input
+                              type="checkbox" name="requireVideo" aria-label="仅转发含视频的帖子"
+                              aria-describedby="rule-video-require-desc" checked={requireVideo}
+                              onChange={(event) => setRequireVideo(event.target.checked)}
                             />
                             <span className="rule-switch-thumb" aria-hidden="true" />
                           </span>
@@ -2475,6 +2506,16 @@ export function RulesPage({
                     )}
                   </Disclosure>
                 </div>
+
+                {canManage && creationReady && selectedTypes.length > 0 && !composerControlsDisabled && (
+                  <RuleSamplePreview
+                    key={JSON.stringify([workspaceId, sourceId])}
+                    workspaceId={workspaceId}
+                    draft={draftRule}
+                    channels={availableChannels.filter((channel) => [channelId, ...extraChannels].includes(channel.id))}
+                    primaryId={channelId}
+                  />
+                )}
 
                 {creationResults.length > 0 && (
                   <section aria-label="逐频道创建结果" className="rule-creation-results">

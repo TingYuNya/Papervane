@@ -1,5 +1,5 @@
 /*
- * Papervane static SF Symbols 6 icon registry on a native 56x56 (28pt @2x) grid.
+ * Papervane static icon registry on a native 56x56 (28pt @2x) grid.
  *
  * Includes 75 deduplicated vector paths from Framework7 Icons (MIT License):
  * Framework7 Icons — Copyright (c) 2016 Vladimir Kharlampidi, MIT License

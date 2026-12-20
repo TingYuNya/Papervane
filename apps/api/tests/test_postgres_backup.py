@@ -24,6 +24,9 @@ def harness(tmp_path, monkeypatch):
             kwargs["stdout"].write(b"PGDMP synthetic archive")
         else:
             assert kwargs["stdin"].read() == b"PGDMP synthetic archive"
+        if "--list" in command:
+            db = next((arg.split("=", 1)[1] for arg in command if arg.startswith("POSTGRES_DB=")), "test_db")
+            return subprocess.CompletedProcess(command, 0, stdout=f";     dbname: {db}\n".encode())
         return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr(module.subprocess, "run", run)
@@ -41,10 +44,11 @@ def test_atomic_complete_archive_permissions_and_manifest(harness):
     assert target.stat().st_mode & 0o777 == 0o700
     assert target.parent.stat().st_mode & 0o777 == 0o700
     assert all((target / name).stat().st_mode & 0o777 == 0o600 for name in ("database.dump", "manifest.json"))
-    assert len(calls) == 2
+    assert len(calls) == 3
     assert calls[0][0][:8] == ["docker", "compose", "--env-file", "unused.env", "-f", "unused.yml", "exec", "-T"]
     assert '$POSTGRES_USER' in calls[0][0][-1]
     assert calls[1][0][-2:] == ["pg_restore", "--list"]
+    assert calls[2][0][-3:] == ["pg_restore", "--exit-on-error", "--file=/dev/null"]
     assert not list(target.parent.glob(".pending-*"))
 
 
@@ -63,7 +67,7 @@ def test_database_override_rejects_non_identifiers(harness, database):
     assert calls == []
 
 
-@pytest.mark.parametrize("step", ["dump", "list", "timeout", "hash", "metadata", "publish", "empty"])
+@pytest.mark.parametrize("step", ["dump", "list", "decode", "timeout", "hash", "metadata", "publish", "empty"])
 def test_failure_never_publishes_or_prunes(harness, monkeypatch, step):
     args, calls, run = harness
     old = module.backup(**{**args, "now": NOW - timedelta(days=9)})
@@ -72,7 +76,8 @@ def test_failure_never_publishes_or_prunes(harness, monkeypatch, step):
     def failed(command, **kwargs):
         if step == "timeout":
             raise subprocess.TimeoutExpired(command, 1, stderr=b"secret")
-        if (step == "dump" and "sh" in command) or (step == "list" and "sh" not in command):
+        if ((step == "dump" and "sh" in command) or (step == "list" and "--list" in command)
+                or (step == "decode" and "--file=/dev/null" in command)):
             raise subprocess.CalledProcessError(1, command, stderr=b"secret")
         if step == "empty":
             return subprocess.CompletedProcess(command, 0)
@@ -195,7 +200,7 @@ def test_publication_occurs_only_after_complete_manifest_and_validation(harness,
     def observe(source, target):
         assert source.name.startswith(".pending-")
         assert not target.exists()
-        assert len(calls) == 2
+        assert len(calls) == 3
         assert set(p.name for p in source.iterdir()) == {"database.dump", "manifest.json"}
         value = json.loads((source / "manifest.json").read_text())
         assert value["sha256"] == module._hash(source / "database.dump")
@@ -221,3 +226,53 @@ def test_longer_retention_is_honored(harness):
     old = module.backup(**{**args, "now": NOW - timedelta(days=10)})
     module.backup(**args, retention_days=14)
     assert old.exists()
+
+
+def test_retention_never_crosses_database_boundaries_or_removes_legacy_archives(harness):
+    args, _, _ = harness
+    previous = {**args, "now": NOW - timedelta(days=9)}
+    other = module.backup(**previous, database="unrelated_db")
+    legacy = module.backup(**previous)
+    manifest = legacy / "manifest.json"
+    value = json.loads(manifest.read_text())
+    value.pop("database_sha256")
+    value["format_version"] = 1
+    manifest.write_text(json.dumps(value))
+    assert module._verified_time(legacy) == previous["now"]
+    module.backup(**args)
+    assert other.exists() and legacy.exists()
+
+
+def test_restore_requires_confirmation_and_never_overwrites_an_existing_database(harness, monkeypatch):
+    from infra.deploy.restore_postgres import restore
+    args, calls, run = harness
+    archive = module.backup(**args)
+    calls.clear()
+    options = dict(archive_dir=archive, database="preserved_restore",
+                   env_file=args["env_file"], compose_file=args["compose_file"])
+    with pytest.raises(module.BackupError):
+        restore(**options)
+    with pytest.raises(module.BackupError):
+        restore(**{**options, "database": "db;invalid"}, confirm=True)
+    assert calls == []
+
+    def simulate(command, **kwargs):
+        if "sh" not in command:
+            return run(command, **kwargs)
+        calls.append((command, kwargs))
+        assert kwargs["stdin"].read() == b"PGDMP synthetic archive"
+        assert kwargs["stderr"] == subprocess.DEVNULL
+        assert command[-1].startswith("createdb ")
+        assert "&& exec pg_restore --single-transaction --exit-on-error" in command[-1]
+        assert "--clean" not in command[-1] and "dropdb" not in command[-1]
+        raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(module.subprocess, "run", simulate)
+    with pytest.raises(subprocess.CalledProcessError):
+        restore(**options, confirm=True)
+    assert len(calls) == 3
+    calls.clear()
+    (archive / "database.dump").write_bytes(b"truncated")
+    with pytest.raises(module.BackupError, match="invalid_archive"):
+        restore(**options, confirm=True)
+    assert calls == []

@@ -8,6 +8,8 @@ from apps.api.app.db import AuditLog, DeliveryTask, TelegramChannel, TestDeliver
 from apps.api.tests.test_delivery_pagination import seed_history
 from apps.api.tests.test_workspace_resources import login
 from apps.bot.telegram_api import TelegramApiError, TelegramUpload
+from apps.post_content import repost_key
+from apps.runtime_guard import OperationTimeout
 from apps.worker.media import MediaPreparationError
 
 
@@ -53,6 +55,66 @@ def setup_test(client, app, settings):
 
 def prepare(client, path, channel_id, **kwargs):
     return client.post(path, json={"source_delivery_id": '00000000-0000-0000-0000-000000000000', "channel_id": channel_id, **kwargs})
+
+
+def test_uncertain_post_blocks_original_channel_even_via_another_sample(client, app, settings):
+    path, channel_id = setup_test(client, app, settings)
+    record = prepare(client, path, channel_id).json()
+    with app.state.database.session_factory() as db:
+        task = db.scalar(select(DeliveryTask))
+        task.status = 'uncertain'
+        other = TelegramChannel(workspace_id=task.workspace_id, telegram_chat_id=-1009912398,
+                                title='另一频道', bot_can_post=True, status='active')
+        db.add(other)
+        db.flush()
+        other_task = DeliveryTask(workspace_id=task.workspace_id, channel_id=other.id, post_id=task.post_id, status='sent')
+        db.add(other_task)
+        db.commit()
+        other_id, sample_id = other.id, other_task.id
+    for sample in (record['source_delivery_id'], sample_id):
+        blocked = prepare(client, path, channel_id, source_delivery_id=sample)
+        assert blocked.status_code == 409 and '待核对' in blocked.json()['detail']
+    refreshed = client.get(f"{path}/{record['id']}").json()
+    assert not refreshed['can_send'] and '待核对' in refreshed['error_message']
+    assert send(client, path, record['id']).status_code == 409
+    assert not app.state.test_delivery_api.calls
+    independent = prepare(client, path, other_id).json()
+    assert send(client, path, independent['id']).json()['status'] == 'sent'
+
+
+def test_uncertainty_during_media_preparation_stops_trial(client, app, settings):
+    path, channel_id = setup_test(client, app, settings)
+    add_media(app)
+    record = prepare(client, path, channel_id).json()
+    prepare_media = app.state.test_media_cache.prepare
+
+    def change_status(*args, **kwargs):
+        with app.state.database.session_factory() as db:
+            db.scalar(select(DeliveryTask)).status = 'uncertain'
+            db.commit()
+        return prepare_media(*args, **kwargs)
+
+    app.state.test_media_cache.prepare = change_status
+    result = send(client, path, record['id']).json()
+    assert result['status'] == 'failed' and not app.state.test_delivery_api.calls
+    assert '待核对' in result['error_message']
+
+
+def test_uncertainty_after_first_part_stops_remaining_messages(client, app, settings):
+    path, channel_id = setup_test(client, app, settings)
+    add_media(app, text='长' * 5000, count=0)
+    record = prepare(client, path, channel_id).json()
+    assert len(record['messages']) > 1
+
+    def change_status(_):
+        with app.state.database.session_factory() as db:
+            db.scalar(select(DeliveryTask)).status = 'uncertain'
+            db.commit()
+
+    app.state.test_delivery_api.on_call = change_status
+    result = send(client, path, record['id']).json()
+    assert result['status'] == 'uncertain'
+    assert len(app.state.test_delivery_api.calls) == 1
 
 
 def send(client, path, record_id):
@@ -103,6 +165,7 @@ def test_origin_confirmation_and_custom_payload_are_rejected(client, app, settin
     assert client.post(path, headers={'Origin': 'https://evil.invalid'}, json={'source_delivery_id': '00000000-0000-0000-0000-000000000000', 'channel_id': channel_id}).status_code == 403
     record = prepare(client, path, channel_id).json()
     assert client.post(f"{path}/{record['id']}/send", json={'confirmed': False}).status_code == 422
+    assert client.post(f"{path}/{record['id']}/send", json={'confirmed': 1}).status_code == 422
     assert client.post(f"{path}/{record['id']}/send", json={'confirmed': True}, headers={'Origin': 'https://evil.invalid'}).status_code == 403
     assert not app.state.test_delivery_api.calls
 
@@ -111,6 +174,7 @@ def test_origin_confirmation_and_custom_payload_are_rejected(client, app, settin
 @pytest.mark.parametrize('media_count', [1, 2])
 def test_media_preview_freezes_clean_text_and_author_without_changing_original(client, app, settings, include_images, media_count):
     path, channel_id = setup_test(client, app, settings)
+    app.state.settings.telegram_bot_username = 'sky_demo_bot'
     original = '正文😀 https://t.co/article\nhttps://t.co/media'
     add_media(app, text=original, count=media_count)
     with app.state.database.session_factory() as db:
@@ -131,12 +195,14 @@ def test_media_preview_freezes_clean_text_and_author_without_changing_original(c
     if include_images:
         assert record['media'][0]['preview_url'] == record['media'][0]['url']
     assert message['kind'] == ('album' if album else 'photo' if include_images else 'text')
-    assert message['text'] == f'正文😀 https://t.co/article\n\n— 作者😀 · X / {username}' + ('\n\n在 X 查看原帖' if album else '')
+    assert message['text'] == (f'正文😀 https://t.co/article\n\n— 作者😀 · X / {username}\n'
+                               '发布于 2026-10-15 08:00 北京时间\n\n在 X 查看原帖  ·  @sky_demo_bot')
     assert message['original_link']
     assert message['entities'][0]['type'] == 'italic'
-    if album:
-        assert message['entities'][1]['type'] == 'text_link'
-        assert message['entities'][1]['url'] == post_url
+    assert [e['url'] for e in message['entities'] if e['type'] == 'text_link'] == [
+        post_url, 'https://t.me/sky_demo_bot',
+    ]
+    app.state.settings.telegram_bot_username = 'new_name_bot'
     with app.state.database.session_factory() as db:
         task = db.get(DeliveryTask, '00000000-0000-0000-0000-000000000000')
         assert task.post.text == original
@@ -149,6 +215,7 @@ def test_media_preview_freezes_clean_text_and_author_without_changing_original(c
     assert send(client, path, record['id']).json()['status'] == 'sent'
     assert len(app.state.test_delivery_api.calls) == 1
     sent = app.state.test_delivery_api.calls[0][1]
+    assert 'reply_markup' not in sent
     if album:
         assert app.state.test_delivery_api.calls[0][0] == 'sendMediaGroup'
         assert len(sent['media']) == media_count
@@ -173,15 +240,19 @@ def test_legacy_test_snapshot_keeps_original_text_and_layout(client, app, settin
         item = db.get(TestDelivery, record['id'])
         snapshot = dict(item.snapshot)
         snapshot.pop('author_label')
+        snapshot.pop('published_label')
+        snapshot.pop('bot_username')
+        snapshot['reply_markup'] = {'inline_keyboard': [[{'text': '原帖', 'url': snapshot['post_url']}]]}
         item.snapshot = snapshot
         db.commit()
     message = client.get(f"{path}/{record['id']}").json()['messages'][0]
-    assert message['text'] == '旧正文 https://t.co/media'
-    assert 'entities' not in message
+    assert message['text'] == '旧正文 https://t.co/media\n\n在 X 查看原帖'
+    assert message['entities'][0]['url'] == snapshot['post_url']
     assert send(client, path, record['id']).json()['status'] == 'sent'
     sent = app.state.test_delivery_api.calls[0][1]
     assert sent['caption' if include_images else 'text'] == message['text']
     assert 'link_preview_options' not in sent
+    assert 'reply_markup' not in sent
 
 
 @pytest.mark.parametrize('role', [WorkspaceRole.operator, WorkspaceRole.viewer])
@@ -249,14 +320,35 @@ def test_without_bot_preview_is_disabled(client, app, settings):
     assert prepare(client, path, channel_id).status_code == 503
 
 
+def test_trial_rate_limit_applies_to_next_channel_send(client, app, settings):
+    path, channel_id = setup_test(client, app, settings)
+    ids = [prepare(client, path, channel_id).json()['id'] for _ in range(2)]
+    app.state.test_delivery_api.errors.append(TelegramApiError("sendMessage", 429, "synthetic", 180))
+    assert send(client, path, ids[0]).json()["status"] == "failed"
+    response = send(client, path, ids[1])
+    assert response.status_code == 429 and int(response.headers["retry-after"]) > 150
+    assert len(app.state.test_delivery_api.calls) == 1
+
+
 def test_channel_cooldown_and_recent_history_limit(client, app, settings):
+    from apps.api.app.db import ForwardCooldown
     path, channel_id = setup_test(client, app, settings)
     ids = [prepare(client, path, channel_id).json()['id'] for _ in range(12)]
     assert len(client.get(path).json()) == 10
     assert send(client, path, ids[0]).json()['status'] == 'sent'
     assert send(client, path, ids[1]).status_code == 429
     with app.state.database.session_factory() as db:
-        db.get(TestDelivery, ids[0]).started_at = datetime.now(timezone.utc) - timedelta(seconds=61)
+        first = db.get(TestDelivery, ids[0])
+        first.started_at = datetime.now(timezone.utc) - timedelta(seconds=61)
+        first.status = "sending"
+        db.commit()
+    assert send(client, path, ids[1]).status_code == 429
+    with app.state.database.session_factory() as db:
+        db.get(TestDelivery, ids[0]).status = "sent"
+        db.commit()
+    assert send(client, path, ids[1]).status_code == 429
+    with app.state.database.session_factory() as db:
+        db.scalar(select(ForwardCooldown)).next_allowed_at = datetime.now(timezone.utc) - timedelta(seconds=1)
         db.commit()
     assert send(client, path, ids[1]).json()['status'] == 'sent'
 
@@ -289,16 +381,34 @@ def test_primary_receipt_persists_before_second_message_failure(client, app, set
     assert result['telegram_message_url'].endswith('/101')
 
 
-@pytest.mark.parametrize('text, status', [('正文', 'sent'), ('', 'failed')])
-def test_media_preparation_failure_falls_back_only_with_text(client, app, settings, text, status):
+@pytest.mark.parametrize('text', ['正文', ''])
+def test_media_preparation_failure_sends_body_or_screenshot_once(client, app, settings, text, monkeypatch):
+    from apps.worker import post_capture
+    monkeypatch.setattr(post_capture, 'capture_post', lambda url: TelegramUpload(
+        BytesIO(b'capture'), 'capture.jpg', 'image/jpeg', 7))
     path, channel_id = setup_test(client, app, settings)
     add_media(app, text=text)
-    app.state.test_media_cache = FakeCache(MediaPreparationError('media_timeout', retryable=True))
+    app.state.test_media_cache = FakeCache(MediaPreparationError('media_network_error', retryable=True))
     record = prepare(client, path, channel_id).json()
     result = send(client, path, record['id']).json()
-    assert result['status'] == status
-    assert result['error_code'] == ('media_timeout_fallback' if text else 'media_timeout')
-    assert len(app.state.test_delivery_api.calls) == (1 if text else 0)
+    assert result['status'] == 'sent'
+    assert result['error_code'] == ('media_network_error_fallback' if text else 'post_capture_sent')
+    assert send(client, path, record['id']).json()['status'] == 'sent'
+    [(method, params)] = app.state.test_delivery_api.calls
+    assert method == ('sendMessage' if text else 'sendPhoto')
+    assert params['text' if text else 'caption'].startswith(text or 'X 原帖截图')
+    assert params['entities' if text else 'caption_entities'][1]['url'] == record['post_url']
+
+
+def test_test_delivery_timeout_never_sends_or_retries(client, app, settings):
+    path, channel_id = setup_test(client, app, settings)
+    add_media(app)
+    app.state.test_media_cache = FakeCache(MediaPreparationError("media_timeout", retryable=True))
+    record = prepare(client, path, channel_id).json()
+    for _ in range(2):
+        result = send(client, path, record["id"]).json()
+        assert result["status"] == "failed" and result["error_code"] == "test_delivery_preflight_timeout"
+    assert not app.state.test_delivery_api.calls
 
 
 def test_telegram_media_400_fallback(client, app, settings):
@@ -309,6 +419,77 @@ def test_telegram_media_400_fallback(client, app, settings):
     result = send(client, path, record['id']).json()
     assert result['status'] == 'sent' and result['error_code'] == 'telegram_media_fallback'
     assert [call[0] for call in app.state.test_delivery_api.calls] == ['sendPhoto', 'sendMessage']
+
+
+def test_preview_and_send_repost_with_mixed_media_after_first_ten(client, app, settings):
+    path, channel_id = setup_test(client, app, settings)
+    add_media(app, count=13)
+    with app.state.database.session_factory() as db:
+        post = db.scalar(select(XPost))
+        post.x_post_id = repost_key(post.x_source_id, "87654")
+        items = sorted(post.media, key=lambda item: item.position)
+        items[10].media_type = "animated_gif"
+        items[11].media_type = "video"
+        db.commit()
+    record = prepare(client, path, channel_id).json()
+    assert record["post_url"] == "https://x.com/i/web/status/87654"
+    assert len(record["media"]) == 13
+    assert [item["kind"] for item in record["messages"]] == ["text", "album", "animation", "album"]
+    assert [k for item in record["messages"] for k in item["media_types"]] == record["media_types"]
+    assert sum(item["original_link"] for item in record["messages"]) == 1
+    assert send(client, path, record["id"]).json()["status"] == "sent"
+    calls = app.state.test_delivery_api.calls
+    assert [method for method, _ in calls] == ["sendMessage", "sendMediaGroup", "sendAnimation", "sendMediaGroup"]
+    assert calls[0][1]["entities"][1]["url"] == record["post_url"]
+    assert [len(calls[i][1]["media"]) for i in (1, 3)] == [10, 2]
+
+
+@pytest.mark.parametrize("phase", ["before", "during", "after_first"])
+def test_trial_timeout_never_replays_an_unknown_or_partial_result(client, app, settings, phase, caplog):
+    path, channel_id = setup_test(client, app, settings)
+    add_media(app, text="正文" * 3000)
+    if phase == "before":
+        app.state.test_media_cache = FakeCache(OperationTimeout("sensitive-timeout"))
+    else:
+        errors = [None] if phase == "after_first" else []
+        app.state.test_delivery_api = FakeApi([*errors, OperationTimeout("sensitive-timeout")])
+    record = prepare(client, path, channel_id).json()
+    expected = "failed" if phase == "before" else "uncertain"
+    for _ in range(2):
+        result = send(client, path, record["id"]).json()
+        assert result["status"] == expected and not result["can_send"]
+        if phase == "after_first":
+            assert result["telegram_message_url"].endswith("/101")
+    assert len(app.state.test_delivery_api.calls) == {"before": 0, "during": 1, "after_first": 2}[phase]
+    assert "sensitive-timeout" not in caplog.text
+
+
+def test_permission_change_while_preparing_prevents_first_request(client, app, settings):
+    path, channel_id = setup_test(client, app, settings)
+    add_media(app)
+
+    class RevokingCache(FakeCache):
+        def prepare(self, *args, **kwargs):
+            with app.state.database.session_factory() as db:
+                db.get(TelegramChannel, channel_id).bot_can_post = False
+                db.commit()
+            return super().prepare(*args, **kwargs)
+
+    app.state.test_media_cache = RevokingCache()
+    record = prepare(client, path, channel_id).json()
+    result = send(client, path, record["id"]).json()
+    assert result["status"] == "failed" and result["error_code"] == "test_delivery_revoked"
+    assert app.state.test_delivery_api.calls == []
+
+
+def test_trial_first_text_rejection_does_not_retry_as_media_fallback(client, app, settings):
+    path, channel_id = setup_test(client, app, settings)
+    add_media(app, text="长" * 1500)
+    app.state.test_delivery_api = FakeApi([TelegramApiError("sendMessage", 400, "text rejected")])
+    record = prepare(client, path, channel_id).json()
+    result = send(client, path, record["id"]).json()
+    assert result["status"] == "failed"
+    assert [method for method, _ in app.state.test_delivery_api.calls] == ["sendMessage"]
 
 
 def test_stale_sending_is_uncertain_and_late_completion_cannot_overwrite(client, app, settings):
@@ -388,7 +569,7 @@ def test_channel_permission_telegram_error_does_not_fallback_or_notify(client, a
     assert len(app.state.test_delivery_api.calls) == 1
 
 
-def test_empty_preview_rejected_before_persistence(client, app, settings):
+def test_empty_preview_rejected_and_missing_attachment_requires_capture(client, app, settings):
     path, channel_id = setup_test(client, app, settings)
     add_media(app, text='')
     with app.state.database.session_factory() as db:
@@ -401,6 +582,16 @@ def test_empty_preview_rejected_before_persistence(client, app, settings):
         task.include_images = True
         task.post.media[0].url = None
         db.commit()
+    record = prepare(client, path, channel_id).json()
+    assert record['messages'][0]['original_link'] and record['messages'][0]['kind'] == 'photo'
+    result = send(client, path, record['id']).json()
+    assert result['status'] == 'failed' and result['error_code'] == 'capture_unavailable'
+    assert not app.state.test_delivery_api.calls
+
+
+def test_completely_empty_post_is_rejected_without_creating_snapshot(client, app, settings):
+    path, channel_id = setup_test(client, app, settings)
+    add_media(app, text='', count=0)
     assert prepare(client, path, channel_id).status_code == 422
     assert client.get(path).json() == []
 
@@ -446,7 +637,7 @@ def rule_draft(app, **changes):
     with app.state.database.session_factory() as db:
         task=db.get(DeliveryTask,'00000000-0000-0000-0000-000000000000')
         draft=dict(x_source_id=task.post.x_source_id,include_originals=True,include_quotes=False,
-            include_replies=False,include_reposts=False,include_images=True,require_image=False)
+            include_replies=False,include_reposts=False,include_images=True,require_image=False,require_video=False)
     return {**draft,**changes}
 
 
@@ -487,7 +678,7 @@ def test_unmatched_rule_draft_creates_no_test_and_sends_nothing(client,app,setti
     assert app.state.test_delivery_api.calls==[]
 
 
-@pytest.mark.parametrize('field',['include_originals','include_quotes','include_replies','include_reposts','include_images','require_image'])
+@pytest.mark.parametrize('field',['include_originals','include_quotes','include_replies','include_reposts','include_images','require_image','require_video'])
 def test_rule_draft_booleans_are_strict(client,app,settings,field):
     path,channel_id=setup_test(client,app,settings)
     assert prepare(client,path,channel_id,rule_draft=rule_draft(app,**{field:'false'})).status_code==422
@@ -501,13 +692,17 @@ def test_rule_draft_source_binding_and_current_follow_are_required(client,app,se
     assert prepare(client,path,channel_id,rule_draft={**draft,'x_source_id':'00000000-0000-0000-0000-000000000001'}).status_code==404
     record=prepare(client,path,channel_id,rule_draft=draft).json()
     with app.state.database.session_factory() as db:
-        link=db.scalar(select(WorkspaceXSource));link.status=WorkspaceSourceStatus.disabled;db.commit()
+        link = db.scalar(select(WorkspaceXSource))
+        link.status = WorkspaceSourceStatus.disabled
+        db.commit()
     assert prepare(client,path,channel_id,rule_draft=draft).status_code==409
     assert not client.get(f"{path}/{record['id']}").json()['can_send']
     assert send(client,path,record['id']).status_code==409
     with app.state.database.session_factory() as db:
-        link=db.scalar(select(WorkspaceXSource));link.status=WorkspaceSourceStatus.enabled
-        db.get(XSource,draft['x_source_id']).status=XSourceStatus.invalid;db.commit()
+        link = db.scalar(select(WorkspaceXSource))
+        link.status = WorkspaceSourceStatus.enabled
+        db.get(XSource, draft['x_source_id']).status = XSourceStatus.invalid
+        db.commit()
     assert prepare(client,path,channel_id,rule_draft=draft).status_code==409
     assert app.state.test_delivery_api.calls==[]
 
@@ -515,7 +710,10 @@ def test_rule_draft_source_binding_and_current_follow_are_required(client,app,se
 def test_rule_draft_repost_precedence_uses_collector_matcher(client,app,settings):
     path,channel_id=setup_test(client,app,settings)
     with app.state.database.session_factory() as db:
-        post=db.scalar(select(XPost));post.is_reply=True;post.is_repost=True;db.commit()
+        post = db.scalar(select(XPost))
+        post.is_reply = True
+        post.is_repost = True
+        db.commit()
     assert prepare(client,path,channel_id,rule_draft=rule_draft(app,include_replies=True)).status_code==422
     assert prepare(client,path,channel_id,rule_draft=rule_draft(app,include_reposts=True)).status_code==200
     assert app.state.test_delivery_api.calls==[]

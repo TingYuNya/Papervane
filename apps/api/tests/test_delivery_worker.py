@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from typing import Any
 from urllib.parse import urlsplit
@@ -57,7 +58,9 @@ class FakeDeliveryApi:
         self.next_message_id += 1
         result = {"message_id": self.next_message_id, "chat": {"id": params["chat_id"]}}
         if method == "sendMediaGroup":
-            return [result, {"message_id": self.next_message_id + 1, "chat": result["chat"]}]
+            items = [dict(result, message_id=self.next_message_id + i) for i in range(len(params["media"]))]
+            self.next_message_id += len(items) - 1
+            return items
         return result
 
 
@@ -112,13 +115,15 @@ class FakeMediaCache:
         return upload
 
 
-def build_worker(app, api: FakeDeliveryApi, consumer: FakeConsumer | None = None, *, max_attempts: int = 5, media_cache=None):
+def build_worker(app, api: FakeDeliveryApi, consumer: FakeConsumer | None = None, *,
+                 max_attempts: int = 5, media_cache=None, bot_username=None):
     queue = consumer or FakeConsumer()
     return DeliveryWorkerService(
         app.state.database.session_factory,
         queue,
         api,
         media_cache=media_cache or FakeMediaCache(),
+        bot_username=bot_username,
         max_attempts=max_attempts,
         retry_base_seconds=10,
     ), queue
@@ -134,10 +139,10 @@ def test_worker_sends_media_group_and_marks_task_sent(client, app, settings) -> 
     assert [method for method, _ in api.calls] == ["sendMediaGroup"]
     media = api.calls[0][1]["media"]
     assert len(media) == 2
-    assert media[0]["caption"] == "post 900\n\n— OpenAI · X / openai\n\n在 X 查看原帖"
+    assert media[0]["caption"] == "post 900\n\n— OpenAI · X / openai\n发布于 2026-08-26 18:00 北京时间\n\n在 X 查看原帖"
     assert media[0]['caption_entities'] == [
         {'type': 'italic', 'offset': 10, 'length': 21},
-        {'type': 'text_link', 'offset': 33, 'length': 8, 'url': 'https://x.com/openai/status/900'},
+        {'type': 'text_link', 'offset': 59, 'length': 8, 'url': 'https://x.com/openai/status/900'},
     ]
     assert 'caption' not in media[1]
     with app.state.database.session_factory() as db:
@@ -165,11 +170,9 @@ def test_worker_sends_single_photo_with_body_only_caption(client, app, settings)
     assert [method for method, _ in api.calls] == ["sendPhoto"]
     params = api.calls[0][1]
     assert params["photo"].filename == "a.jpg"
-    assert params["caption"] == "post 9001\n\n— OpenAI · X / linear"
-    assert params["reply_markup"]["inline_keyboard"][0][0] == {
-        "text": "在 X 查看原帖",
-        "url": "https://x.com/linear/status/9001",
-    }
+    assert params["caption"] == "post 9001\n\n— OpenAI · X / linear\n发布于 2026-08-26 18:00 北京时间\n\n在 X 查看原帖"
+    assert "reply_markup" not in params
+    assert params["caption_entities"][1]["url"] == "https://x.com/linear/status/9001"
 
 
 def test_worker_sends_video_with_body_only_caption(client, app, settings) -> None:
@@ -191,8 +194,8 @@ def test_worker_sends_video_with_body_only_caption(client, app, settings) -> Non
     assert [method for method, _ in api.calls] == ["sendVideo"]
     params = api.calls[0][1]
     assert params["video"].filename == "example.mp4"
-    assert params["caption"] == "post 9002\n\n— OpenAI · X / youtube"
-    assert params["reply_markup"]["inline_keyboard"][0][0]["url"].endswith("/status/9002")
+    assert params["caption"] == "post 9002\n\n— OpenAI · X / youtube\n发布于 2026-08-26 18:00 北京时间\n\n在 X 查看原帖"
+    assert params["caption_entities"][1]["url"].endswith("/status/9002")
 
 
 def test_worker_sends_media_only_post_without_empty_text_message(client, app, settings) -> None:
@@ -214,8 +217,8 @@ def test_worker_sends_media_only_post_without_empty_text_message(client, app, se
 
     assert [method for method, _ in api.calls] == ["sendVideo"]
     assert api.calls[0][1]["video"].filename == "media-only.mp4"
-    assert api.calls[0][1]["caption"] == "— OpenAI · X / vimeo"
-    assert api.calls[0][1]["reply_markup"]["inline_keyboard"][0][0]["url"].endswith("/status/9003")
+    assert api.calls[0][1]["caption"] == "— OpenAI · X / vimeo\n发布于 2026-08-26 18:00 北京时间\n\n在 X 查看原帖"
+    assert api.calls[0][1]["caption_entities"][1]["url"].endswith("/status/9003")
 
 
 def test_worker_uses_include_images_snapshot(client, app, settings) -> None:
@@ -241,8 +244,8 @@ def test_worker_uses_include_images_snapshot(client, app, settings) -> None:
     assert worker.process_message(message) == DeliveryTaskStatus.sent
 
     assert [method for method, _ in api.calls] == ["sendMessage"]
-    assert api.calls[0][1]["text"] == "post 901\n\n— OpenAI · X / github"
-    assert api.calls[0][1]["reply_markup"]["inline_keyboard"][0][0]["url"].endswith("/status/901")
+    assert api.calls[0][1]["text"] == "post 901\n\n— OpenAI · X / github\n发布于 2026-08-26 18:00 北京时间\n\n在 X 查看原帖"
+    assert api.calls[0][1]["entities"][1]["url"].endswith("/status/901")
 
 
 def test_media_http_400_falls_back_to_text_without_retry(client, app, settings) -> None:
@@ -322,6 +325,7 @@ def test_reclaimed_processing_task_becomes_uncertain_without_resend(client, app,
         task = db.get(DeliveryTask, message.task_id)
         assert task is not None
         task.status = DeliveryTaskStatus.processing
+        task.updated_at = datetime.now(timezone.utc) - timedelta(minutes=11)
         db.commit()
     reclaimed = DeliveryQueueMessage(message_id=message.message_id, task_id=message.task_id, reclaimed=True)
     api = FakeDeliveryApi()
@@ -379,9 +383,26 @@ def test_long_text_is_split_before_sending_media(client, app, settings) -> None:
     assert methods[-1] == "sendMediaGroup"
     message_calls = [params for method, params in api.calls if method == "sendMessage"]
     assert all(len(params["text"]) <= 4000 for params in message_calls)
-    assert all("reply_markup" not in params or params["reply_markup"] is None for params in message_calls[:-1])
-    assert message_calls[-1]["reply_markup"]["inline_keyboard"][0][0]["url"].endswith("/status/908")
+    assert all("reply_markup" not in params for _, params in api.calls)
+    assert message_calls[-1]["entities"][1]["url"].endswith("/status/908")
     assert all("🕒" not in params["text"] and "👤" not in params["text"] for params in message_calls)
+
+
+def test_worker_uses_beijing_time_even_in_new_york_workspace(client, app, settings):
+    message, _, _ = prepare_task(client, app, settings, telegram_id=52081, username="writer",
+                                 post_id="928", include_images=False)
+    with app.state.database.session_factory() as db:
+        db.get(DeliveryTask, message.task_id).workspace.timezone = 'America/New_York'
+        db.commit()
+    api = FakeDeliveryApi()
+    worker, _ = build_worker(app, api, bot_username='sky_demo_bot')
+    assert worker.process_message(message) == DeliveryTaskStatus.sent
+    [(method, params)] = api.calls
+    assert method == 'sendMessage' and 'reply_markup' not in params
+    assert params['text'].endswith('发布于 2026-08-26 18:00 北京时间\n\n在 X 查看原帖  ·  @sky_demo_bot')
+    assert [e['url'] for e in params['entities'] if e['type'] == 'text_link'] == [
+        'https://x.com/writer/status/928', 'https://t.me/sky_demo_bot',
+    ]
 
 
 @pytest.mark.parametrize("layout", ["auto", "text_first"])
@@ -415,7 +436,7 @@ def test_include_media_false_skips_download(client, app, settings):
     assert cache.calls == []
 
 
-@pytest.mark.parametrize("error_code", ["media_timeout", "media_length_invalid", "media_cache_error"])
+@pytest.mark.parametrize("error_code", ["media_network_error", "media_length_invalid", "media_cache_error"])
 def test_transient_download_failure_retries_without_any_telegram_request(client, app, settings, error_code):
     message, channel_id, _ = prepare_task(client, app, settings, telegram_id=61003, username="timeout", post_id="912")
     cache = FakeMediaCache()
@@ -434,17 +455,47 @@ def test_transient_download_failure_retries_without_any_telegram_request(client,
         assert db.get(TelegramChannel, channel_id).bot_can_post
 
 
+def test_timeout_immediately_skips_without_retries_or_telegram(client, app, settings, caplog):
+    message, _, _ = prepare_task(client, app, settings, telegram_id=61103, username="timed", post_id="921")
+    cache = FakeMediaCache()
+    cache.errors.append(MediaPreparationError("media_timeout", retryable=True))
+    api = FakeDeliveryApi()
+    worker, queue = build_worker(app, api, media_cache=cache)
+    assert worker.process_message(message) == DeliveryTaskStatus.skipped
+    assert queue.acked == [message] and not api.calls
+    with app.state.database.session_factory() as db:
+        task = db.get(DeliveryTask, message.task_id)
+        assert task.last_error_code == "delivery_preflight_timeout" and task.next_attempt_at is None
+    assert "reason=timeout" in caplog.text and message.task_id not in caplog.text
+
+
+def test_pausing_while_preparing_media_stops_the_first_send(client, app, settings):
+    message, _, _ = prepare_task(client, app, settings, telegram_id=61104, username="stopped", post_id="922")
+
+    class PausingCache(FakeMediaCache):
+        def prepare(self, *args, **kwargs):
+            with app.state.database.session_factory() as db:
+                db.get(DeliveryTask, message.task_id).subscription.status = SubscriptionStatus.paused
+                db.commit()
+            return super().prepare(*args, **kwargs)
+
+    api = FakeDeliveryApi()
+    worker, _ = build_worker(app, api, media_cache=PausingCache())
+    assert worker.process_message(message) == DeliveryTaskStatus.skipped
+    assert not api.calls
+
+
 @pytest.mark.parametrize("retryable", [True, False])
 def test_failed_media_preserves_body_and_link_after_retry_policy(client, app, settings, retryable):
     message, _, _ = prepare_task(client, app, settings, telegram_id=61004, username="fallback", post_id="913")
     cache = FakeMediaCache()
-    cache.errors.append(MediaPreparationError("media_size_invalid", retryable=retryable))
+    cache.errors.extend(MediaPreparationError("media_size_invalid", retryable=retryable) for _ in range(2))
     api = FakeDeliveryApi()
     worker, _ = build_worker(app, api, media_cache=cache, max_attempts=1)
     assert worker.process_message(message) == DeliveryTaskStatus.sent
     assert [method for method, _ in api.calls] == ["sendMessage"]
-    assert api.calls[0][1]["text"] == "post 913\n\n— OpenAI · X / fallback"
-    assert api.calls[0][1]["reply_markup"]["inline_keyboard"][0][0]["url"].endswith("/status/913")
+    assert api.calls[0][1]["text"] == "post 913\n\n— OpenAI · X / fallback\n发布于 2026-08-26 18:00 北京时间\n\n在 X 查看原帖"
+    assert api.calls[0][1]["entities"][1]["url"].endswith("/status/913")
     with app.state.database.session_factory() as db:
         task = db.get(DeliveryTask, message.task_id)
         assert task.last_error_code == "media_size_invalid_fallback"
@@ -455,21 +506,26 @@ def test_failed_media_preserves_body_and_link_after_retry_policy(client, app, se
     assert response.json()["can_retry"] is False
 
 
-def test_media_only_invalid_download_fails_without_empty_message(client, app, settings):
+def test_media_only_invalid_download_captures_public_page_with_link(client, app, settings, monkeypatch):
+    from apps.worker import post_capture
+    monkeypatch.setattr(post_capture, "capture_post", lambda url: TelegramUpload(
+        BytesIO(b"capture"), "capture.jpg", "image/jpeg", 7))
     message, _, _ = prepare_task(client, app, settings, telegram_id=61005, username="emptybody", post_id="914")
     with app.state.database.session_factory() as db:
         db.get(DeliveryTask, message.task_id).post.text = ""
         db.commit()
     cache = FakeMediaCache()
-    cache.errors.append(MediaPreparationError("media_type_invalid", retryable=False))
+    cache.errors.extend(MediaPreparationError("media_type_invalid", retryable=False) for _ in range(2))
     api = FakeDeliveryApi()
     worker, queue = build_worker(app, api, media_cache=cache)
-    assert worker.process_message(message) == DeliveryTaskStatus.failed
-    assert api.calls == []
+    assert worker.process_message(message) == DeliveryTaskStatus.sent
+    assert [method for method, _ in api.calls] == ["sendPhoto"]
+    assert api.calls[0][1]["photo"].file.closed
+    assert api.calls[0][1]["caption_entities"][1]["url"] == "https://x.com/emptybody/status/914"
     assert queue.acked == [message]
     with app.state.database.session_factory() as db:
         task = db.get(DeliveryTask, message.task_id)
-        assert task.last_error_code == "media_type_invalid"
+        assert task.last_error_code == "post_capture_sent"
         assert task.next_attempt_at is None
 
 
@@ -515,7 +571,7 @@ def test_media_error_after_text_first_stays_uncertain(client, app, settings, cod
 def test_text_fallback_rejection_is_not_attempted_twice(client, app, settings):
     message, _, _ = prepare_task(client, app, settings, telegram_id=61008, username="rejected", post_id="917")
     cache = FakeMediaCache()
-    cache.errors.append(MediaPreparationError("media_url_invalid", retryable=False))
+    cache.errors.extend(MediaPreparationError("media_url_invalid", retryable=False) for _ in range(2))
     api = FakeDeliveryApi()
     api.errors["sendMessage"].append(TelegramApiError("sendMessage", 400, "message_rejected"))
     worker, _ = build_worker(app, api, media_cache=cache)
@@ -566,7 +622,7 @@ def test_worker_removes_only_confirmed_media_link_without_changing_original(clie
     assert worker.process_message(message) == DeliveryTaskStatus.sent
     if include_images:
         rendered = api.calls[0][1]['media'][0]['caption']
-        assert rendered == '图片。普通 https://t.co/normal\n\n— OpenAI · X / cleanlinks\n\n在 X 查看原帖'
+        assert rendered == '图片。普通 https://t.co/normal\n\n— OpenAI · X / cleanlinks\n发布于 2026-08-26 18:00 北京时间\n\n在 X 查看原帖'
     else:
         rendered = api.calls[0][1]['text']
         assert rendered.startswith('图片。普通 https://t.co/normal')
@@ -576,7 +632,7 @@ def test_worker_removes_only_confirmed_media_link_without_changing_original(clie
 
 
 @pytest.mark.parametrize('failure', ['missing_url', 'download', 'telegram'])
-def test_media_unavailable_keeps_only_original_button_and_preserves_other_links(client, app, settings, failure):
+def test_media_unavailable_keeps_only_original_link_and_preserves_other_links(client, app, settings, failure):
     message, _, _ = prepare_task(client, app, settings, telegram_id=61103, username='fallbacklinks', post_id='920')
     original = '正文 https://t.co/media 普通 https://t.co/normal'
     with app.state.database.session_factory() as db:
@@ -590,7 +646,7 @@ def test_media_unavailable_keeps_only_original_button_and_preserves_other_links(
     cache = FakeMediaCache()
     api = FakeDeliveryApi()
     if failure == 'download':
-        cache.errors.append(MediaPreparationError('media_size_invalid', retryable=False))
+        cache.errors.extend(MediaPreparationError('media_size_invalid', retryable=False) for _ in range(2))
     elif failure == 'telegram':
         api.errors['sendMediaGroup'].append(TelegramApiError('sendMediaGroup', 400, 'wrong file identifier'))
     worker, _ = build_worker(app, api, media_cache=cache)
@@ -600,6 +656,6 @@ def test_media_unavailable_keeps_only_original_button_and_preserves_other_links(
     assert 'https://t.co/media' not in messages[0]['text']
     assert 'https://t.co/normal' in messages[0]['text']
     assert messages[0]['link_preview_options'] == {'is_disabled': True}
-    assert messages[0]['reply_markup']['inline_keyboard'][0][0]['url'].endswith('/status/920')
+    assert messages[0]['entities'][1]['url'].endswith('/status/920')
     with app.state.database.session_factory() as db:
         assert db.get(DeliveryTask, message.task_id).post.text == original

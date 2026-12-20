@@ -6,6 +6,7 @@ from sqlalchemy import String, cast, func, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..auth.origin import require_allowed_origin
+from ..auth.service import demo_history, is_formal_user
 from ..auth.session import get_current_session
 from ..db import AuditLog, TelegramUser, Workspace, WorkspaceMember, WorkspaceRole, WorkspaceInvitation, ChannelBindingRequest
 from ..db.models import utc_now
@@ -54,7 +55,7 @@ def list_access(request: Request, response: Response, query: str = Query('', max
     response.headers['Cache-Control'] = 'no-store'
     with request.app.state.database.session_factory() as db:
         actor = require_owner(request, db)
-        statement = select(TelegramUser)
+        statement = select(TelegramUser).where(TelegramUser.telegram_id > 0, ~demo_history(TelegramUser.id))
         escaped = query.strip().removeprefix('@').replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
         if escaped:
             fields = [TelegramUser.id, TelegramUser.first_name, TelegramUser.last_name,
@@ -90,6 +91,8 @@ def create_workspace(user_id: str, payload: WorkspaceCreate, request: Request, r
             target = db.get(TelegramUser, user_id)
             if target is None:
                 raise HTTPException(404, '用户不存在')
+            if not is_formal_user(db, target):
+                raise HTTPException(409, '演示账号不能开通正式工作空间')
             if db.scalar(select(WorkspaceMember.id).where(WorkspaceMember.user_id == target.id,
                     WorkspaceMember.role == WorkspaceRole.owner)) or db.scalar(select(Workspace.id).where(Workspace.personal_owner_user_id == target.id)):
                 raise HTTPException(409, '该用户已有自己的工作空间')
@@ -132,6 +135,8 @@ def mutate_workspace_access(user_id, workspace_id, payload, request, response, *
             target = db.get(TelegramUser, user_id)
             if target is None:
                 raise HTTPException(404, '用户不存在')
+            if not revoke and not is_formal_user(db, target):
+                raise HTTPException(409, '演示账号不能获得正式工作空间权限')
             if target.is_platform_admin:
                 raise HTTPException(409, '平台所有者拥有所有工作空间权限，不能通过成员授权撤回')
             workspace = db.get(Workspace, workspace_id)

@@ -1,4 +1,7 @@
 from pathlib import Path
+import secrets
+
+from cryptography.fernet import Fernet
 
 import pytest
 
@@ -11,7 +14,9 @@ ROOT = Path(__file__).parents[3]
 def test_ip_compose_exposes_only_loopback_web_port() -> None:
     compose = (ROOT / "docker-compose.ip.yml").read_text()
 
-    assert '"${WEB_BIND_HOST:-127.0.0.1}:${WEB_PORT:-8080}:80"' in compose
+    assert '"127.0.0.1:${WEB_PORT:-8080}:80"' in compose
+    assert "WEB_BIND_HOST" not in compose
+    assert 'DEMO_AUTH_ENABLED: "false"' in compose
     assert "--reload" not in compose
     assert compose.count("ports:") == 1
     assert "REDIS_PASSWORD" in compose
@@ -28,11 +33,11 @@ def test_ip_env_rejects_public_demo_login() -> None:
                 "DEMO_AUTH_ENABLED": "true",
                 "VITE_DEMO_AUTH": "true",
                 "SESSION_COOKIE_SECURE": "false",
-                "POSTGRES_PASSWORD": "db_password_1234567890123456",
-                "REDIS_PASSWORD": "redis_password_1234567890123",
-                "TELEGRAM_BOT_TOKEN": "bot-token",
+                "POSTGRES_PASSWORD": secrets.token_urlsafe(24),
+                "REDIS_PASSWORD": secrets.token_urlsafe(24),
+                "TELEGRAM_BOT_TOKEN": "123:" + secrets.token_urlsafe(24),
                 "X_API_BEARER_TOKEN": "x-token",
-                "CREDENTIAL_ENCRYPTION_KEY": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "CREDENTIAL_ENCRYPTION_KEY": Fernet.generate_key().decode(),
             }
         )
 
@@ -46,27 +51,27 @@ def test_ip_env_requires_url_safe_database_passwords() -> None:
                 "VITE_DEMO_AUTH": "true",
                 "SESSION_COOKIE_SECURE": "false",
                 "POSTGRES_PASSWORD": "unsafe@password",
-                "REDIS_PASSWORD": "redis_password_1234567890123",
-                "TELEGRAM_BOT_TOKEN": "bot-token",
+                "REDIS_PASSWORD": secrets.token_urlsafe(24),
+                "TELEGRAM_BOT_TOKEN": "123:" + secrets.token_urlsafe(24),
                 "X_API_BEARER_TOKEN": "x-token",
-                "CREDENTIAL_ENCRYPTION_KEY": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "CREDENTIAL_ENCRYPTION_KEY": Fernet.generate_key().decode(),
             }
         )
 
 
-def test_ip_env_requires_real_demo_telegram_user() -> None:
-    with pytest.raises(ValueError, match="DEMO_TELEGRAM_USER_ID"):
+def test_ip_env_rejects_demo_even_on_loopback() -> None:
+    with pytest.raises(ValueError, match="DEMO_AUTH_ENABLED"):
         validate(
             {
                 "WEB_BIND_HOST": "127.0.0.1",
                 "DEMO_AUTH_ENABLED": "true",
                 "VITE_DEMO_AUTH": "true",
                 "SESSION_COOKIE_SECURE": "false",
-                "POSTGRES_PASSWORD": "db_password_1234567890123456",
-                "REDIS_PASSWORD": "redis_password_1234567890123",
-                "TELEGRAM_BOT_TOKEN": "bot-token",
+                "POSTGRES_PASSWORD": secrets.token_urlsafe(24),
+                "REDIS_PASSWORD": secrets.token_urlsafe(24),
+                "TELEGRAM_BOT_TOKEN": "123:" + secrets.token_urlsafe(24),
                 "X_API_BEARER_TOKEN": "x-token",
-                "CREDENTIAL_ENCRYPTION_KEY": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "CREDENTIAL_ENCRYPTION_KEY": Fernet.generate_key().decode(),
             }
         )
 
@@ -79,11 +84,11 @@ def test_ip_env_rejects_invalid_shared_workspace_owner() -> None:
                 "DEMO_AUTH_ENABLED": "false",
                 "VITE_DEMO_AUTH": "false",
                 "SESSION_COOKIE_SECURE": "false",
-                "POSTGRES_PASSWORD": "db_password_1234567890123456",
-                "REDIS_PASSWORD": "redis_password_1234567890123",
-                "TELEGRAM_BOT_TOKEN": "bot-token",
+                "POSTGRES_PASSWORD": secrets.token_urlsafe(24),
+                "REDIS_PASSWORD": secrets.token_urlsafe(24),
+                "TELEGRAM_BOT_TOKEN": "123:" + secrets.token_urlsafe(24),
                 "X_API_BEARER_TOKEN": "x-token",
-                "CREDENTIAL_ENCRYPTION_KEY": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "CREDENTIAL_ENCRYPTION_KEY": Fernet.generate_key().decode(),
                 "TELEGRAM_SHARED_WORKSPACE_OWNER_ID": "not-a-telegram-id",
             }
         )
@@ -110,13 +115,13 @@ def test_sqlite_backup_creates_private_consistent_copy(tmp_path) -> None:
 
 def test_ip_env_requires_workspace_encryption_even_with_global_x_token():
     with pytest.raises(ValueError, match="CREDENTIAL_ENCRYPTION_KEY"):
-        validate({"POSTGRES_PASSWORD": "db_password_1234567890123456",
-                  "REDIS_PASSWORD": "redis_password_1234567890123",
-                  "TELEGRAM_BOT_TOKEN": "bot-token", "X_API_BEARER_TOKEN": "x-token"})
+        validate({"POSTGRES_PASSWORD": secrets.token_urlsafe(24),
+                  "REDIS_PASSWORD": secrets.token_urlsafe(24),
+                  "TELEGRAM_BOT_TOKEN": "123:" + secrets.token_urlsafe(24), "X_API_BEARER_TOKEN": "x-token"})
 
 
 def test_ip_env_accepts_workspace_credentials_without_global_x_token():
-    validate({"POSTGRES_PASSWORD": "db_password_1234567890123456",
-              "REDIS_PASSWORD": "redis_password_1234567890123",
-              "TELEGRAM_BOT_TOKEN": "bot-token",
-              "CREDENTIAL_ENCRYPTION_KEY": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="})
+    validate({"POSTGRES_PASSWORD": secrets.token_urlsafe(24),
+              "REDIS_PASSWORD": secrets.token_urlsafe(24),
+              "TELEGRAM_BOT_TOKEN": "123:" + secrets.token_urlsafe(24),
+              "CREDENTIAL_ENCRYPTION_KEY": Fernet.generate_key().decode()})

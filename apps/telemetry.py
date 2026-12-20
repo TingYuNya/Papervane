@@ -41,9 +41,10 @@ class Telemetry:
             except Exception:
                 pass
 
-    def start_collector(self, mode='stream'):
+    def start_collector(self, mode='stream', *, workspace_id=None):
         collector_mode = 'polling' if mode == 'polling' else 'stream'
         self._start('collector', {
+            'workspace_id': workspace_id or '',
             'collector_mode': collector_mode,
             'last_poll_completed_at': '',
             'stream_status': 'disconnected',
@@ -88,6 +89,8 @@ class Telemetry:
 
     def observe(self, event, status=None):
         try:
+            if self.stop_event.is_set():
+                return
             now = self.clock()
             if event in {'attempt', 'http_error', 'network_error'}:
                 key = f'{self.prefix}:requests:{now.date().isoformat()}'
@@ -163,6 +166,25 @@ class Telemetry:
                 return list(pipe.execute())
         return [self.client.hgetall(key) for key in keys]
 
+    @staticmethod
+    def _valid_state(state, kind):
+        # A corrupt timestamp in a single Redis hash must not break the whole
+        # snapshot or the alert scanner that later parses optional timestamps.
+        if not isinstance(state, dict) or not all(state.get(key) for key in (
+                'phase', 'last_heartbeat_at', 'started_at')):
+            return False
+        if kind == 'collector' and state.get('stream_status') not in {'connected', 'disconnected'}:
+            return False
+        try:
+            for key, value in state.items():
+                if key.endswith('_at') and value and datetime.fromisoformat(value).tzinfo is None:
+                    return False
+            if state.get('error_status') and not 100 <= int(state['error_status']) <= 599:
+                return False
+            return not state.get('error_code') or bool(state.get('error_at'))
+        except (ValueError, TypeError, OverflowError, AttributeError):
+            return False
+
     def _instances(self, kind, now):
         result = {'availability': 'unavailable', 'instances': [], 'instances_truncated': False}
         try:
@@ -172,13 +194,15 @@ class Telemetry:
             states = self._hgetall_many([f'{self.prefix}:{kind}:{instance_id}' for instance_id in selected_ids])
             fresh = False
             for instance_id, state in zip(selected_ids, states):
-                if not state:
+                if not self._valid_state(state, kind):
                     continue
-                heartbeat_fresh = (now - datetime.fromisoformat(state['last_heartbeat_at'])).total_seconds() <= 45
+                heartbeat_fresh = 0 <= (now - datetime.fromisoformat(state['last_heartbeat_at'])).total_seconds() <= 45
                 heartbeat_status = 'stopped' if state['phase'] == 'stopped' else 'fresh' if heartbeat_fresh else 'stale'
-                fresh = fresh or (heartbeat_fresh if kind == 'collector' else heartbeat_status == 'fresh')
+                fresh = fresh or heartbeat_status == 'fresh'
                 item = {'instance_id': instance_id, 'started_at': state['started_at'], 'last_heartbeat_at': state['last_heartbeat_at'], 'phase': state['phase'], 'last_error': {'code': state['error_code'], 'http_status': int(state['error_status']) if state.get('error_status') else None, 'at': state['error_at']} if state.get('error_code') else None}
                 if kind == 'collector':
+                    if state.get('workspace_id'):
+                        item['workspace_id'] = state['workspace_id']
                     activity = state.get('last_stream_activity_at')
                     stream_status = state['stream_status']
                     if stream_status == 'connected' and (not heartbeat_fresh or not activity or (now - datetime.fromisoformat(activity)).total_seconds() > 45):
@@ -195,7 +219,8 @@ class Telemetry:
                 else:
                     item.update(heartbeat_status=heartbeat_status, last_cycle_completed_at=state.get('last_cycle_completed_at') or None)
                 result['instances'].append(item)
-            result['availability'] = 'fresh' if fresh else 'stale' if result['instances'] else 'never_observed'
+            result['availability'] = ('fresh' if fresh else 'stale' if result['instances']
+                                      else 'unavailable' if selected_ids else 'never_observed')
         except Exception:
             return {'availability': 'unavailable', 'instances': [], 'instances_truncated': False}
         return result

@@ -6,8 +6,7 @@ from sqlalchemy import event, select, text
 from apps.api.app.db import (AuditLog, DataDeletionRequest, DeliveryTask, TelegramChannel, TelegramUser,
     TestDelivery, WebSession, Workspace, WorkspaceMember, WorkspaceRole, WorkspaceXSource, Subscription, XSource, XPost)
 from apps.api.app.db.models import utc_now
-from apps.api.app.privacy import DeletionError, erase, lock_database, prepare
-from apps.api.tests.test_bot_service import FakeTelegramApi, build_service, private_message
+from apps.api.app.privacy import prepare
 
 
 def login(client):
@@ -38,6 +37,8 @@ def seed(db, user_id, workspace_id):
 
 @pytest.mark.parametrize('foreign_keys', [False, True])
 def test_private_erasure_cleans_relations_and_sessions(client, app, foreign_keys):
+    from apps.api.app.db import ForwardCooldown, ForwardKey
+    from uuid import uuid4
     if foreign_keys:
         app.state.database.engine.dispose()
         @event.listens_for(app.state.database.engine, 'connect')
@@ -46,6 +47,10 @@ def test_private_erasure_cleans_relations_and_sessions(client, app, foreign_keys
     user_id, workspace_id = login(client)
     with app.state.database.session_factory() as db:
         seed(db, user_id, workspace_id)
+        db.add(ForwardCooldown(subject="user:" + user_id, reserved_by="trial:sample", next_allowed_at=utc_now()))
+        db.add(ForwardKey(token_hash=uuid4().hex, client_request_id=str(uuid4()), redeemed_at=utc_now(),
+                          redeemed_by_user_id=user_id, expires_at=utc_now() - timedelta(minutes=1)))
+        db.commit()
     preview = client.post('/api/v1/privacy/prepare').json()
     assert preview['summary']['channels'] == 1 and not preview['blockers']
     assert confirm(client, preview['token']).status_code == 204
@@ -56,6 +61,9 @@ def test_private_erasure_cleans_relations_and_sessions(client, app, foreign_keys
             assert list(db.scalars(select(model))) == []
         assert db.scalar(select(XSource)) is not None
         assert db.scalar(select(XPost)) is not None
+        assert db.scalar(select(ForwardCooldown)) is None
+        key = db.scalar(select(ForwardKey))
+        assert key.redeemed_by_user_id is None and key.redeemed_at is not None
         assert list(db.execute(text('PRAGMA foreign_key_check'))) == []
 
 
@@ -132,16 +140,20 @@ def test_failure_rolls_back_all_deletions(client, app):
 
 
 def test_bot_confirmation_does_not_recreate_deleted_identity(app, settings):
-    api = FakeTelegramApi(); service = build_service(app, settings, api)
-    service.process_update(private_message('/start'))
-    service.process_update(private_message('/delete_my_data'))
-    token = api.calls[-1][1]['text'].split('/delete_my_data ')[-1]
-    service.process_update(private_message('/delete_my_data '+token, user_id=502))
-    assert '无需删除' in api.calls[-1][1]['text']
-    service.process_update(private_message('/delete_my_data '+token))
-    assert '资料已删除' in api.calls[-1][1]['text']
-    service.process_update(private_message('/delete_my_data '+token))
-    assert '无需删除' in api.calls[-1][1]['text']
+    from apps.api.tests.test_private_console import Chat
+    chat = Chat(app, settings)
+    chat.say("开始")
+    chat.press("privacy", "privacy.prepare")
+    key, mid = chat.key("privacy.erase"), chat.view.message_id
+    assert "/delete_my_data" not in chat.last["text"]
+    chat.callback(key, mid, sender=502)
+    with app.state.database.session_factory() as db:
+        assert db.scalar(select(TelegramUser)) is not None
+    chat.callback(key, mid)
+    assert '账户已删除' in chat.last["text"]
+    chat.callback(key, mid)
+    chat.say("/delete_my_data")
+    assert '无需删除' in chat.last["text"]
     with app.state.database.session_factory() as db:
         assert list(db.scalars(select(TelegramUser))) == []
 
@@ -171,7 +183,8 @@ def test_audit_targets_without_actor_are_removed(client, app):
         assert [entry.action for entry in db.scalars(select(AuditLog))] == ['unrelated']
 
 
-@pytest.mark.parametrize('code', ['queue_overdue', 'channel_failures', 'source_invalid', 'channel_permission_lost'])
+@pytest.mark.parametrize('code', ['queue_overdue', 'channel_failures', 'source_invalid', 'channel_permission_lost',
+                                  'x_authentication_rejected'])
 @pytest.mark.parametrize('status', ['pending', 'sending', 'uncertain', 'sent'])
 def test_private_channel_alerts_are_erased_only_after_outcome_known(client, app, status, code):
     from apps.api.app.db import AlertNotification, OperationalAlert
@@ -179,7 +192,9 @@ def test_private_channel_alerts_are_erased_only_after_outcome_known(client, app,
     with app.state.database.session_factory() as db:
         channel_id, _, _, _ = seed(db, user_id, workspace_id)
         other = TelegramUser(telegram_id=789, first_name='recipient'); db.add(other); db.flush()
-        alert = OperationalAlert(fingerprint=f'{code}:{channel_id}', code=code, detail={},
+        fingerprint = (f'{code}:workspace:{workspace_id}' if code == 'x_authentication_rejected'
+                       else f'{code}:{channel_id}')
+        alert = OperationalAlert(fingerprint=fingerprint, code=code, detail={},
                                  channel_title='private', first_observed_at=utc_now(), last_observed_at=utc_now())
         db.add(alert); db.flush()
         db.add(AlertNotification(alert_id=alert.id, episode=1, phase='firing', recipient_user_id=other.id, status=status, created_at=utc_now())); db.commit()
@@ -283,25 +298,30 @@ def test_stale_authenticated_write_cannot_recreate_deleted_relations(client, app
 def test_bot_uncertain_needs_literal_acknowledgement(app, settings):
     from apps.api.tests.test_bot_service import seed_workspace_owner
     seed_workspace_owner(app)
-    api = FakeTelegramApi(); service = build_service(app, settings, api)
-    service.process_update(private_message('/start'))
+    from apps.api.tests.test_private_console import Chat
+    chat = Chat(app, settings)
+    chat.say("开始")
     with app.state.database.session_factory() as db:
         user_id = db.scalar(select(TelegramUser.id)); workspace_id = db.scalar(select(Workspace.id))
         _, _, task_id, _ = seed(db, user_id, workspace_id)
         db.get(DeliveryTask, task_id).status = 'uncertain'; db.commit()
-    service.process_update(private_message('/delete_my_data'))
-    command = api.calls[-1][1]['text'].splitlines()[-1]
-    assert command.endswith(' 确认放弃核对')
-    service.process_update(private_message(command.rsplit(' ', 1)[0]))
-    assert '明确确认' in api.calls[-1][1]['text']
-    service.process_update(private_message(command))
-    assert '资料已删除' in api.calls[-1][1]['text']
+    chat.press("privacy", "privacy.prepare")
+    assert "放弃核对并永久删除" in str(chat.last["reply_markup"])
+    chat.say("/delete_my_data old-confirmation")
+    assert "旧确认方式已停用" in chat.last["text"]
+    with app.state.database.session_factory() as db:
+        assert db.get(DeliveryTask, task_id) is not None
+    chat.say("🏠 主菜单")
+    chat.press("privacy", "privacy.prepare", "privacy.erase")
+    assert "账户已删除" in chat.last["text"]
 
 
 def test_invited_member_erasure_keeps_used_invitation_unusable(client, app, settings):
     from apps.api.app.db import WorkspaceInvitation
     from apps.api.tests.helpers import build_init_data
-    owner, workspace = login(client)
+    from apps.api.tests.test_workspace_resources import login as regular_login
+    identity = regular_login(client, settings, 6002)
+    owner, workspace = identity['user']['id'], identity['current_workspace']['id']
     created = client.post(f'/api/v1/workspaces/{workspace}/invitations', json={'role': 'viewer'}).json()
     client.post('/api/v1/auth/logout')
     client.post('/api/v1/auth/telegram/mini-app', json={'init_data': build_init_data(settings.telegram_bot_token, telegram_id=6001)})
@@ -318,9 +338,10 @@ def test_invited_member_erasure_keeps_used_invitation_unusable(client, app, sett
     assert client.post('/api/v1/invitations/accept', json={'code': created['code']}).status_code == 409
 
 
-def test_private_workspace_erasure_removes_its_invitations(client, app):
+def test_private_workspace_erasure_removes_its_invitations(client, app, settings):
     from apps.api.app.db import WorkspaceInvitation
-    _, workspace = login(client)
+    from apps.api.tests.test_workspace_resources import login as regular_login
+    workspace = regular_login(client, settings, 6002)['current_workspace']['id']
     created = client.post(f'/api/v1/workspaces/{workspace}/invitations', json={'role': 'viewer'}).json()
     preview = client.post('/api/v1/privacy/prepare').json()
     assert confirm(client, preview['token']).status_code == 204

@@ -11,7 +11,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from apps.api.app.auth.session import normalized_utc
-from apps.api.app.db.models import ProviderCredentialState
+from apps.api.app.db.models import ProviderCredentialState, WorkspaceXCredential
 
 _OBSERVATION_SLOTS = BoundedSemaphore(2)
 STALE_SECONDS = 900
@@ -46,7 +46,7 @@ def finish_observation(observer, ticket, status=None, *, success=False):
 
 
 class CredentialObserver:
-    def __init__(self, session_factory, provider, token, *, clock=None):
+    def __init__(self, session_factory, provider, token, *, clock=None, credential_fingerprint=None):
         self.session_factory = session_factory
         source = session_factory.kw['bind']
         connect_args = ({'timeout': 0, 'check_same_thread': False} if source.dialect.name == 'sqlite'
@@ -55,7 +55,8 @@ class CredentialObserver:
         memory = source.dialect.name == 'sqlite' and (source.url.database in (None, '', ':memory:') or source.url.query.get('mode') == 'memory')
         self.engine = None if memory else create_engine(source.url, poolclass=NullPool, connect_args=connect_args)
         self.provider = provider
-        self.fingerprint = fingerprint(provider, token)
+        # Workspace credentials use the HMAC already stored with the encrypted token.
+        self.fingerprint = credential_fingerprint or fingerprint(provider, token)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
 
     @contextmanager
@@ -117,17 +118,30 @@ class CredentialObserver:
             pass
 
 
+def _status(row):
+    if row and row.rejected_sequence > row.success_sequence:
+        return 'authentication_rejected'
+    if row and row.last_result == 'success':
+        return 'healthy'
+    return 'unknown'
+
+
+def workspace_x_credential_status(db, workspace_id):
+    """Internal only. The first field must never appear in a response or log."""
+    current = db.scalar(select(WorkspaceXCredential.token_fingerprint).where(
+        WorkspaceXCredential.workspace_id == workspace_id))
+    if not current:
+        return None, 'not_configured'
+    return current, _status(db.get(ProviderCredentialState, ('x', current), populate_existing=True))
+
+
 def credential_snapshot(db, settings, *, now=None):
     now = now or datetime.now(timezone.utc)
     items = []
     for provider, token in [('x', settings.x_api_bearer_token), ('telegram', settings.telegram_bot_token)]:
         row = db.get(ProviderCredentialState, (provider, fingerprint(provider, token))) if token else None
         observed = normalized_utc(row.observed_at) if row and row.observed_at else None
-        status = 'not_configured' if not token else 'unknown'
-        if row and row.rejected_sequence > row.success_sequence:
-            status = 'authentication_rejected'
-        elif row and row.last_result == 'success':
-            status = 'healthy'
+        status = _status(row) if token else 'not_configured'
         items.append(dict(provider=provider, status=status,
             last_result=row.last_result if row else None, http_status=row.http_status if row else None,
             observed_at=observed, last_success_at=normalized_utc(row.last_success_at) if row and row.last_success_at else None,

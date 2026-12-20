@@ -13,7 +13,7 @@ function install(write?: () => Promise<Response>) {
   vi.stubGlobal('fetch', fetch); return fetch
 }
 async function open() { fireEvent.click(await screen.findByRole('button', { name: '为 目标用户 开通工作空间' })) }
-async function submit() { await open(); fireEvent.click(screen.getByRole('button', { name: '开通并设为空间管理员' })) }
+async function submit() { await open(); fireEvent.click(screen.getByRole('button', { name: '开通并设为空间所有者' })) }
 afterEach(() => vi.unstubAllGlobals())
 
 describe('workspace provisioning by platform owner', () => {
@@ -26,7 +26,7 @@ describe('workspace provisioning by platform owner', () => {
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /撤销.*平台/ })).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: '开通并设为空间管理员' }))
+    fireEvent.click(screen.getByRole('button', { name: '开通并设为空间所有者' }))
     await screen.findByText(/已为 目标用户 开通/)
     expect(fetch).toHaveBeenCalledWith('/api/v1/admin/access/target/workspace', expect.objectContaining({ method: 'POST', body: JSON.stringify({ name: workspace.name, confirmed: true }) }))
     expect(refresh).toHaveBeenCalledOnce()

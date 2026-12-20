@@ -14,22 +14,23 @@ const operations = new Map<string, Operation>()
 const storageKey = (workspaceId: string) => `relaydesk.invitation-request.${workspaceId}`
 
 function remember(workspaceId: string, operation: Operation | null) {
-  if (operation) {
-    operations.set(workspaceId, operation)
+  if (operation) operations.set(workspaceId, operation)
+  else operations.delete(workspaceId)
+  try {
     // Persist the request identity and non-secret parameters, never the invitation code.
-    window.sessionStorage.setItem(storageKey(workspaceId), JSON.stringify({ ...operation, inFlight: false }))
-  } else {
-    operations.delete(workspaceId)
-    window.sessionStorage.removeItem(storageKey(workspaceId))
+    if (operation) window.sessionStorage.setItem(storageKey(workspaceId), JSON.stringify({ ...operation, inFlight: false }))
+    else window.sessionStorage.removeItem(storageKey(workspaceId))
+  } catch {
+    // The in-memory request identity is still available in this tab.
   }
 }
 
 function remembered(workspaceId: string): Operation | undefined {
   const active = operations.get(workspaceId)
   if (active) return active
-  const saved = window.sessionStorage.getItem(storageKey(workspaceId))
-  if (!saved) return undefined
   try {
+    const saved = window.sessionStorage.getItem(storageKey(workspaceId))
+    if (!saved) return undefined
     const value = JSON.parse(saved) as Operation
     if (typeof value.requestId !== 'string' || !['create', 'revoke'].includes(value.kind)) return undefined
     if (value.kind === 'create' && (!['viewer', 'operator'].includes(value.role) || !Number.isInteger(value.days) || value.days < 1 || value.days > 7)) return undefined

@@ -658,7 +658,7 @@ function AccessPanel({ actorId, onWorkspaceCreated }: Props) {
                           type="submit"
                           disabled={!name.trim() || disabled}
                         >
-                          {saving ? '正在开通…' : '开通并设为空间管理员'}
+                          {saving ? '正在开通…' : '开通并设为空间所有者'}
                         </button>
                         <button
                           className={`btn btn-secondary ${styles.actionButton}`}

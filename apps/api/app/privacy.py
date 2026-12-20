@@ -7,8 +7,10 @@ from datetime import timedelta
 from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.orm import Session
 
+from apps.channel_alerts import CHANNEL_ALERT_CODES
+
 from .auth.session import hash_session_token, normalized_utc
-from .db import Base
+from .db import Base, ForwardCooldown, ForwardKey
 from .db.models import (AlertNotification, AuditLog, ChannelAuthorization, ChannelBindingRequest,
     DataDeletionRequest, DeliveryTask, OperationalAlert, Subscription, TelegramChannel, TelegramUser,
     TestDelivery, WebSession, Workspace, WorkspaceInvitation, WorkspaceCreationCode, WorkspaceCodeRedemption, WorkspaceMember, WorkspaceRole, WorkspaceXSource, WorkspaceXCredential, utc_now)
@@ -30,6 +32,12 @@ def lock_database(db: Session):
         db.execute(text(f"LOCK TABLE {names} IN ACCESS EXCLUSIVE MODE"))
     else:
         raise DeletionError("当前数据库不支持安全数据删除", 503)
+
+
+def _private_alerts(workspaces, channels):
+    keys = [f"{code}:{channel}" for channel in channels for code in CHANNEL_ALERT_CODES]
+    keys.extend(f"x_authentication_rejected:workspace:{workspace_id}" for workspace_id in workspaces)
+    return select(OperationalAlert.id).where(OperationalAlert.fingerprint.in_(keys))
 
 
 def scope(db, user_id):
@@ -60,11 +68,10 @@ def scope(db, user_id):
         blockers.append(dict(code="delivery_unresolved", message="私有工作空间存在处理中投递，请等待发送结束"))
     if count(TestDelivery, tests & (TestDelivery.status == "sending")):
         blockers.append(dict(code="test_unresolved", message="存在发送中的测试，请等待发送结束"))
-    fingerprints = [f"{code}:{channel}" for channel in channels for code in ("queue_overdue", "channel_failures", "source_invalid", "channel_permission_lost")]
-    private_alerts = select(OperationalAlert.id).where(OperationalAlert.fingerprint.in_(fingerprints))
+    private_alerts = _private_alerts(private, channels)
     notifications = or_(AlertNotification.recipient_user_id == user_id, AlertNotification.alert_id.in_(private_alerts))
     if count(AlertNotification, notifications & (AlertNotification.status == "sending")):
-        blockers.append(dict(code="notification_unresolved", message="存在发送中的个人或私有频道告警，请等待发送结束"))
+        blockers.append(dict(code="notification_unresolved", message="个人或私有空间告警正在发送，请等待发送结束"))
     uncertain = (count(DeliveryTask, DeliveryTask.workspace_id.in_(private) & (DeliveryTask.status == "uncertain"))
                  + count(TestDelivery, tests & (TestDelivery.status == "uncertain"))
                  + count(AlertNotification, notifications & (AlertNotification.status == "uncertain")))
@@ -121,8 +128,13 @@ def erase(db, user, token, confirmation, acknowledge_uncertain=False):
     audit_conditions = [AuditLog.actor_user_id == user_id, AuditLog.workspace_id.in_(private)]
     audit_conditions.extend((AuditLog.target_type == kind) & AuditLog.target_id.in_(ids) for kind, ids in references.items())
     db.execute(delete(AuditLog).where(or_(*audit_conditions)))
-    fingerprints = [f"{code}:{channel}" for channel in channels for code in ("queue_overdue", "channel_failures", "source_invalid", "channel_permission_lost")]
-    alert_ids = list(db.scalars(select(OperationalAlert.id).where(OperationalAlert.fingerprint.in_(fingerprints))))
+    db.execute(delete(ForwardCooldown).where(
+        ForwardCooldown.subject.in_(["user:" + user_id, "routes:" + user_id, *("workspace:" + wid for wid in private)])))
+    # A redeemed key must stay spent after erasure, even on SQLite imports
+    # without foreign-key enforcement. Remove only the deleted actor's links.
+    for field in (ForwardKey.created_by_user_id, ForwardKey.redeemed_by_user_id, ForwardKey.revoked_by_user_id):
+        db.execute(update(ForwardKey).where(field == user_id).values({field: None}))
+    alert_ids = list(db.scalars(_private_alerts(private, channels)))
     db.execute(delete(AlertNotification).where(or_(AlertNotification.recipient_user_id == user_id, AlertNotification.alert_id.in_(alert_ids))))
     db.execute(delete(OperationalAlert).where(OperationalAlert.id.in_(alert_ids)))
     db.execute(delete(TestDelivery).where(tests))

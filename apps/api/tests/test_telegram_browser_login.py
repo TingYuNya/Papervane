@@ -68,8 +68,9 @@ def callback(client, params, suffix=""):
 
 
 def test_browser_success_reuses_identity_and_sets_secure_cookie(browser_client, signing_key, monkeypatch, app):
-    # Existing demo identity and its workspace must be reused, preserving authorization.
-    demo = browser_client.post("/api/v1/auth/demo").json()
+    # Browser login must reuse a verified identity, never a demo identity.
+    from apps.api.tests.test_workspace_resources import login
+    demo = login(browser_client, app.state.settings, 900000001)
     with app.state.database.session_factory() as db:
         db.get(TelegramUser, demo["user"]["id"]).language_code = "zh-hans"
         db.commit()

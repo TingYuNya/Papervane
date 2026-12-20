@@ -7,6 +7,7 @@ import { StatusBadge, type StatusTone } from '../components/StatusBadge'
 import { ConfirmSheet } from '../components/ui/AdaptiveSheet'
 import { Disclosure } from '../components/ui/Disclosure'
 import {
+  ApiError,
   fetchChannels,
   fetchDeliveryPage,
   fetchWorkspaceOverview,
@@ -322,7 +323,10 @@ export function DeliveriesPage({
   const [resultScope, setResultScope] = useState('')
   const viewState = resultScope === scope ? state : 'loading'
   const [error, setError] = useState('')
-  const [reviewOpen, setReviewOpen] = useState(false)
+  const [reviewTarget, setReviewTarget] = useState<{
+    id: string; scope: string; status: DeliveryStatus; version?: string
+  } | null>(null)
+  const reviewPending = useRef(false)
   const [reviewKind, setReviewKind] = useState<'confirm_sent' | 'retry'>('confirm_sent')
   const [confirmNoMessage, setConfirmNoMessage] = useState(false)
   const [submitting, setSubmitting] = useState(false)
@@ -339,7 +343,7 @@ export function DeliveriesPage({
 
   function closeReview() {
     if (submitting) return
-    setReviewOpen(false)
+    setReviewTarget(null)
     setConfirmNoMessage(false)
   }
 
@@ -378,6 +382,11 @@ export function DeliveriesPage({
     })
       .then((page) => {
         if (current !== requestId.current) return
+        setReviewTarget(null)
+        setConfirmNoMessage(false)
+        morePending.current = false
+        setLoadingMore(false)
+        setMoreError('')
         setResultScope(scope)
         setDeliveries(page.items)
         setNextCursor(page.next_cursor)
@@ -447,6 +456,9 @@ export function DeliveriesPage({
   }
 
   const selected = deliveries.find((delivery) => delivery.id === selectedId) ?? deliveries[0] ?? null
+  const reviewOpen = Boolean(selected && viewState === 'ready' && reviewTarget?.scope === scope &&
+    reviewTarget.id === selected.id && reviewTarget.status === selected.status &&
+    reviewTarget.version === selected.review_version)
   const groupedDeliveries = useMemo(() => groupDeliveriesByDay(deliveries, timezone), [deliveries, timezone])
   const alertBanner =
     alertSnapshot.workspaceId === workspaceId
@@ -546,13 +558,16 @@ export function DeliveriesPage({
   }
 
   function openReview(action: 'confirm_sent' | 'retry') {
+    if (!selected || reviewPending.current || viewState !== 'ready') return
     setReviewKind(action)
     setConfirmNoMessage(false)
-    setReviewOpen(true)
+    setReviewTarget({ id: selected.id, scope, status: selected.status, version: selected.review_version })
   }
 
   async function submitReview() {
-    if (!selected || !reviewOpen) return
+    if (!selected || !reviewTarget || !reviewOpen || reviewPending.current ||
+      (reviewKind === 'retry' ? !showRetry || !confirmNoMessage : !showConfirmSent)) return
+    reviewPending.current = true
     const action = reviewKind
     const previousStatus = selected.status
     const current = requestId.current
@@ -560,9 +575,11 @@ export function DeliveriesPage({
     try {
       const updated = await reviewDelivery(workspaceId, selected.id, {
         action,
+        expected_review_version: reviewTarget.version,
         ...(action === 'retry' ? { confirm_original_not_sent: confirmNoMessage } : {}),
       })
       if (current !== requestId.current) return
+      if (updated.id !== selected.id || updated.channel_id !== selected.channel_id) throw new Error()
       setDeliveries((rows) =>
         rows
           .map((delivery) => (delivery.id === updated.id ? updated : delivery))
@@ -586,13 +603,26 @@ export function DeliveriesPage({
           }
         })
       }
-      setReviewOpen(false)
+      setReviewTarget(null)
       setConfirmNoMessage(false)
       notifyRef.current(action === 'confirm_sent' ? '投递已标记为发送成功。' : '投递已重新排队。')
     } catch (reason) {
-      if (current === requestId.current) notifyRef.current(reason instanceof Error ? reason.message : '投递处理失败')
+      if (current !== requestId.current) return
+      const accessChanged = reason instanceof ApiError && [401, 403, 404].includes(reason.status)
+      if (!(reason instanceof ApiError) || reason.status >= 500 || reason.status === 409 || accessChanged) {
+        setReviewTarget(null)
+        setConfirmNoMessage(false)
+        setState('loading')
+        setRevision((value) => value + 1)
+        notifyRef.current(accessChanged
+          ? '登录状态、权限或投递记录已变化，正在重新读取。请重新核对后再操作。'
+          : '投递状态可能已变化，正在重新读取。请先核对频道，避免重复操作。')
+      } else {
+        notifyRef.current(reason.message)
+      }
     } finally {
-      if (current === requestId.current) setSubmitting(false)
+      reviewPending.current = false
+      setSubmitting(false)
     }
   }
 
@@ -606,8 +636,10 @@ export function DeliveriesPage({
       : sourceId
         ? '指定来源'
         : `${sentDay} 发送记录`
-  const showConfirmSent = Boolean(selected?.can_confirm_sent && canReviewUncertain)
-  const showRetry = Boolean(selected?.can_retry && canOperate)
+  const showConfirmSent = Boolean(selected?.status === 'uncertain' && selected.can_confirm_sent && canReviewUncertain)
+  const showRetry = Boolean(selected?.can_retry && selected.telegram_message_id == null && (
+    (selected.status === 'failed' && canOperate) || (selected.status === 'uncertain' && canReviewUncertain)
+  ))
 
   function handleAlertStripClick(event: MouseEvent<HTMLAnchorElement>) {
     if (
@@ -1118,6 +1150,7 @@ export function DeliveriesPage({
           confirmDisabled={reviewKind === 'retry' && !confirmNoMessage}
           onConfirm={submitReview}
         >
+          <p className="form-note">{selected.channel_title} · @{selected.x_source_username} · 帖子 {selected.x_post_id}</p>
           {reviewKind === 'retry' && (
             <label className="delivery-review-check">
               <input

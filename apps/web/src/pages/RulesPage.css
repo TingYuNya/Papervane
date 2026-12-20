@@ -2269,6 +2269,66 @@
     color: var(--ink);
   }
 
+  .rule-sample-preview {
+    display: grid;
+    gap: 10px;
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr);
+    overflow-wrap: anywhere;
+  }
+
+  .rule-sample-preview label {
+    min-width: 0;
+    font-size: 14px;
+    font-weight: 550;
+  }
+
+  .rule-sample-preview select {
+    display: block;
+    margin-top: 6px;
+    padding: 0 12px;
+    background: var(--sheet-card);
+    border: 1px solid var(--hair);
+    border-radius: 12px;
+    color: var(--ink);
+    font-family: inherit;
+    font-weight: 400;
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    font-size: 16px;
+    text-overflow: ellipsis;
+  }
+
+  .rule-preview-result {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    scroll-margin: 14px;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+
+  .rule-preview-result ol {
+    margin: 0;
+    max-height: 32vh;
+    overflow: auto;
+    padding: 12px 12px 12px 32px;
+    background: var(--fill-2);
+    border-radius: 12px;
+    white-space: pre-wrap;
+  }
+
+  .rule-preview-result li + li {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--hair);
+  }
+
+  .rule-preview-result li p {
+    margin: 4px 0 0;
+  }
+
   .rule-extra-note {
     margin: 6px 0 0;
     font-size: 12px;
@@ -2541,6 +2601,10 @@
     .rules-page {
       gap: 14px;
       padding-bottom: 12px;
+    }
+
+    .rules-page.is-selecting {
+      padding-bottom: 112px;
     }
 
     .rules-top-region {

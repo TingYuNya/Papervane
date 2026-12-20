@@ -236,7 +236,7 @@ motion:
 
 - **字体栈**：系统优先 `-apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", ...`，无系统 CJK 时回退本地 `/fonts/papervane-cjk-ui.woff2`（`Papervane CJK`）；等宽字体仅限令牌、ID 与排查串；全部数字与时间戳启用 `font-variant-numeric: tabular-nums`。
 - **字号阶梯**：移动端 Large Title `34px / 1.15 Bold`（`-0.025em`），桌面标题 `28–32px Bold`，区块标题 `20px Semibold`，正文 `15–16px`，说明 `13–14px`，Tab 标签 `10.5–12px Semibold`；移动端 `<= 760px` 与 `pointer: coarse` 强制 `input, select, textarea { font-size: max(16px, 1rem) !important; }` 防 iOS 聚焦缩放。
-- **True Apple SF Symbols 6 静态图标注册表（SF56）**：
+- **Framework7 Icons 与自绘图标**：
   - 采用 MIT 许可 Framework7 Icons（`viewBox="0 0 56 56"`）静态内联路径 + 定制补齐，零外部运行时图标包依赖，覆盖全部 45 个 `IconName` 并在导航/选中态自动切换 `.fill` 实心轮廓。
   - `.icon { paint-order: stroke fill; }` 配合尺寸感知光学描边补强（`<=14px` Semibold、`16–18px` Medium、`>=20px` Regular+Medium、`active/fill` `strokeWidth=0`），在不输出内联 `style` 的前提下呈现地道 SF Symbols 笔划张力。
 

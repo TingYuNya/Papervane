@@ -1,71 +1,106 @@
+x-control-environment: &control-environment
+  APP_ENV: ${APP_ENV:-development}
+  CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+  DEMO_AUTH_ENABLED: "false"
+  SESSION_COOKIE_NAME: ${SESSION_COOKIE_NAME:-relaydesk_session}
+  SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-2592000}
+  SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
+  SESSION_COOKIE_SAMESITE: ${SESSION_COOKIE_SAMESITE:-lax}
+  DELIVERY_QUEUE_STREAM: ${DELIVERY_QUEUE_STREAM:-relaydesk:delivery-tasks}
+  DELIVERY_WORKER_GROUP: ${DELIVERY_WORKER_GROUP:-relaydesk:delivery-workers}
+  TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+  TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
+  X_API_BEARER_TOKEN: ${X_API_BEARER_TOKEN:-}
+  CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
+  COLLECTOR_SOURCE_TIMEOUT_SECONDS: ${COLLECTOR_SOURCE_TIMEOUT_SECONDS:-75}
+  X_API_TIMEOUT_SECONDS: ${X_API_TIMEOUT_SECONDS:-20}
+  X_COLLECTOR_PROVIDER: ${X_COLLECTOR_PROVIDER:-fxtwitter}
+  FXTWITTER_API_BASE_URL: ${FXTWITTER_API_BASE_URL:-https://api.fxtwitter.com}
+  X_RSS_URL_TEMPLATE: ${X_RSS_URL_TEMPLATE:-}
+  X_POLL_INTERVAL_SECONDS: ${X_POLL_INTERVAL_SECONDS:-60}
+  X_POLL_SOURCE_DELAY_SECONDS: ${X_POLL_SOURCE_DELAY_SECONDS:-0.5}
+  X_USAGE_ENABLED: ${X_USAGE_ENABLED:-false}
+  X_USAGE_TWEET_WARNING_PERCENT: ${X_USAGE_TWEET_WARNING_PERCENT:-}
+  X_USAGE_CREDIT_WARNING_USD: ${X_USAGE_CREDIT_WARNING_USD:-}
+  DELIVERY_TASK_TIMEOUT_SECONDS: ${DELIVERY_TASK_TIMEOUT_SECONDS:-180}
+  DELIVERY_WORKER_TELEGRAM_TIMEOUT_SECONDS: ${DELIVERY_WORKER_TELEGRAM_TIMEOUT_SECONDS:-35}
+  MEDIA_CACHE_DIR: /var/cache/relaydesk-media/content
+  MEDIA_CACHE_TTL_SECONDS: ${MEDIA_CACHE_TTL_SECONDS:-86400}
+  MEDIA_CACHE_MAX_BYTES: ${MEDIA_CACHE_MAX_BYTES:-536870912}
+  MEDIA_DOWNLOAD_TIMEOUT_SECONDS: ${MEDIA_DOWNLOAD_TIMEOUT_SECONDS:-60}
+  OPERATIONAL_ALERTS_ENABLED: ${OPERATIONAL_ALERTS_ENABLED:-false}
+  CHANNEL_ALERTS_ENABLED: ${CHANNEL_ALERTS_ENABLED:-false}
+  OPERATIONAL_ALERTS_RECIPIENT_IDS: ${OPERATIONAL_ALERTS_RECIPIENT_IDS:-}
+  OPERATIONAL_ALERTS_INTERVAL_SECONDS: ${OPERATIONAL_ALERTS_INTERVAL_SECONDS:-30}
+  OPERATIONAL_ALERTS_BATCH_SIZE: ${OPERATIONAL_ALERTS_BATCH_SIZE:-20}
+  DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env before starting Compose}@postgres:5432/${POSTGRES_DB:-twi_with_tg}
+  REDIS_URL: redis://redis:6379/0
+
+# The Telegram bot serves test deliveries in-process as well.
+x-delivery: &delivery
+  build:
+    context: .
+    dockerfile: infra/docker/python.Dockerfile
+    target: capture
+  init: true
+  shm_size: 256m
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+
 services:
   web:
+    profiles: [web]
     build:
       context: ./apps/web
     environment:
       VITE_API_PROXY_TARGET: http://api:8000
-      VITE_DEMO_AUTH: ${VITE_DEMO_AUTH:-false}
+      VITE_DEMO_AUTH: "false"
+      VITE_LOCAL_PREVIEW: "false"
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
     volumes:
-      - ./apps/web:/app
+      - ./apps/web/src:/app/src:ro
+      - ./apps/web/public:/app/public:ro
       - web_node_modules:/app/node_modules
     depends_on:
       api:
         condition: service_healthy
 
-  api:
+  bootstrap:
+    profiles: [maintenance]
     build:
       context: .
       dockerfile: infra/docker/python.Dockerfile
-    command: uvicorn apps.api.app.main:app --host 0.0.0.0 --port 8000 --reload
+    command: python -m scripts.bootstrap_owner
     environment:
-      APP_ENV: ${APP_ENV:-development}
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-twi_with_tg}
+      PAPERVANE_OWNER_TELEGRAM_ID: ${PAPERVANE_OWNER_TELEGRAM_ID:-}
       DEMO_AUTH_ENABLED: ${DEMO_AUTH_ENABLED:-false}
       DEMO_TELEGRAM_USER_ID: ${DEMO_TELEGRAM_USER_ID:-900000001}
-      DEMO_USER_FIRST_NAME: ${DEMO_USER_FIRST_NAME:-本地演示用户}
-      DEMO_USER_USERNAME: ${DEMO_USER_USERNAME:-relaydesk_demo}
-      SESSION_COOKIE_NAME: ${SESSION_COOKIE_NAME:-relaydesk_session}
-      SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-2592000}
-      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
-      SESSION_COOKIE_SAMESITE: ${SESSION_COOKIE_SAMESITE:-lax}
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    profiles: [web]
+    <<: *delivery
+    command: uvicorn apps.api.app.main:app --host 0.0.0.0 --port 8000 --no-access-log --no-proxy-headers --reload
+    environment:
+      <<: *control-environment
       TELEGRAM_INIT_DATA_MAX_AGE_SECONDS: ${TELEGRAM_INIT_DATA_MAX_AGE_SECONDS:-3600}
       TELEGRAM_LOGIN_CLIENT_ID: ${TELEGRAM_LOGIN_CLIENT_ID:-}
       TELEGRAM_LOGIN_CLIENT_SECRET: ${TELEGRAM_LOGIN_CLIENT_SECRET:-}
       TELEGRAM_LOGIN_REDIRECT_URI: ${TELEGRAM_LOGIN_REDIRECT_URI:-}
-      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
-      TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
-      X_API_BEARER_TOKEN: ${X_API_BEARER_TOKEN:-}
-      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
-      X_API_TIMEOUT_SECONDS: ${X_API_TIMEOUT_SECONDS:-20}
-      X_COLLECTOR_PROVIDER: ${X_COLLECTOR_PROVIDER:-fxtwitter}
-      FXTWITTER_API_BASE_URL: ${FXTWITTER_API_BASE_URL:-https://api.fxtwitter.com}
-      X_RSS_URL_TEMPLATE: ${X_RSS_URL_TEMPLATE:-}
-      X_POLL_INTERVAL_SECONDS: ${X_POLL_INTERVAL_SECONDS:-60}
-      X_POLL_SOURCE_DELAY_SECONDS: ${X_POLL_SOURCE_DELAY_SECONDS:-0.5}
-      X_USAGE_ENABLED: ${X_USAGE_ENABLED:-false}
-      X_USAGE_TWEET_WARNING_PERCENT: ${X_USAGE_TWEET_WARNING_PERCENT:-}
-      X_USAGE_CREDIT_WARNING_USD: ${X_USAGE_CREDIT_WARNING_USD:-}
-      DELIVERY_WORKER_TELEGRAM_TIMEOUT_SECONDS: ${DELIVERY_WORKER_TELEGRAM_TIMEOUT_SECONDS:-35}
-      MEDIA_CACHE_DIR: /var/cache/relaydesk-media
-      MEDIA_CACHE_TTL_SECONDS: ${MEDIA_CACHE_TTL_SECONDS:-86400}
-      MEDIA_CACHE_MAX_BYTES: ${MEDIA_CACHE_MAX_BYTES:-536870912}
-      MEDIA_DOWNLOAD_TIMEOUT_SECONDS: ${MEDIA_DOWNLOAD_TIMEOUT_SECONDS:-60}
-      OPERATIONAL_ALERTS_ENABLED: ${OPERATIONAL_ALERTS_ENABLED:-false}
-      CHANNEL_ALERTS_ENABLED: ${CHANNEL_ALERTS_ENABLED:-false}
-      OPERATIONAL_ALERTS_RECIPIENT_IDS: ${OPERATIONAL_ALERTS_RECIPIENT_IDS:-}
-      OPERATIONAL_ALERTS_INTERVAL_SECONDS: ${OPERATIONAL_ALERTS_INTERVAL_SECONDS:-30}
-      OPERATIONAL_ALERTS_BATCH_SIZE: ${OPERATIONAL_ALERTS_BATCH_SIZE:-20}
       TELEGRAM_WEB_APP_URL: ${TELEGRAM_WEB_APP_URL:-}
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env before starting Compose}@postgres:5432/${POSTGRES_DB:-twi_with_tg}
-      REDIS_URL: redis://redis:6379/0
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
-      - ./apps:/app/apps
-      - media_cache:/var/cache/relaydesk-media
-      - ./alembic:/app/alembic
+      - ./apps:/app/apps:ro
+      - delivery_media_cache:/var/cache/relaydesk-media
+      - ./alembic:/app/alembic:ro
       - ./alembic.ini:/app/alembic.ini:ro
     depends_on:
       postgres:
@@ -77,26 +112,27 @@ services:
       retries: 10
 
   bot:
-    build:
-      context: .
-      dockerfile: infra/docker/python.Dockerfile
+    <<: *delivery
     command: python -m apps.bot.main
     environment:
-      OPERATIONAL_ALERTS_ENABLED: ${OPERATIONAL_ALERTS_ENABLED:-false}
-      CHANNEL_ALERTS_ENABLED: ${CHANNEL_ALERTS_ENABLED:-false}
-      APP_ENV: ${APP_ENV:-development}
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
-      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
-      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      <<: *control-environment
+      PAPERVANE_WORKSPACE_TOKENS: ${PAPERVANE_WORKSPACE_TOKENS:-}
+      TELEGRAM_REQUIRED_CHANNEL_ID: ${TELEGRAM_REQUIRED_CHANNEL_ID:-}
+      TELEGRAM_REQUIRED_GROUP_ID: ${TELEGRAM_REQUIRED_GROUP_ID:-}
+      TELEGRAM_REQUIRED_CHANNEL_URL: ${TELEGRAM_REQUIRED_CHANNEL_URL:-}
+      TELEGRAM_REQUIRED_GROUP_URL: ${TELEGRAM_REQUIRED_GROUP_URL:-}
       TELEGRAM_POLL_TIMEOUT_SECONDS: ${TELEGRAM_POLL_TIMEOUT_SECONDS:-25}
       TELEGRAM_BINDING_REQUEST_TTL_SECONDS: ${TELEGRAM_BINDING_REQUEST_TTL_SECONDS:-600}
       TELEGRAM_PERMISSION_CHECK_INTERVAL_SECONDS: ${TELEGRAM_PERMISSION_CHECK_INTERVAL_SECONDS:-300}
-      TELEGRAM_WEB_APP_URL: ${TELEGRAM_WEB_APP_URL:-}
       TELEGRAM_SHARED_WORKSPACE_OWNER_ID: ${TELEGRAM_SHARED_WORKSPACE_OWNER_ID:-}
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env before starting Compose}@postgres:5432/${POSTGRES_DB:-twi_with_tg}
+    volumes:
+      - ./apps:/app/apps:ro
+      - delivery_media_cache:/var/cache/relaydesk-media
     restart: unless-stopped
     depends_on:
       postgres:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
   collector:
@@ -108,8 +144,8 @@ services:
       APP_ENV: ${APP_ENV:-development}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
-      X_API_BEARER_TOKEN: ${X_API_BEARER_TOKEN:-}
       CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
+      COLLECTOR_SOURCE_TIMEOUT_SECONDS: ${COLLECTOR_SOURCE_TIMEOUT_SECONDS:-75}
       X_API_TIMEOUT_SECONDS: ${X_API_TIMEOUT_SECONDS:-20}
       X_COLLECTOR_PROVIDER: ${X_COLLECTOR_PROVIDER:-fxtwitter}
       FXTWITTER_API_BASE_URL: ${FXTWITTER_API_BASE_URL:-https://api.fxtwitter.com}
@@ -121,6 +157,7 @@ services:
       X_COMPENSATION_MAX_PAGES: ${X_COMPENSATION_MAX_PAGES:-3}
       DELIVERY_ENQUEUE_BATCH_SIZE: ${DELIVERY_ENQUEUE_BATCH_SIZE:-200}
       DELIVERY_QUEUE_STREAM: ${DELIVERY_QUEUE_STREAM:-relaydesk:delivery-tasks}
+      DELIVERY_WORKER_GROUP: ${DELIVERY_WORKER_GROUP:-relaydesk:delivery-workers}
       REDIS_URL: redis://redis:6379/0
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env before starting Compose}@postgres:5432/${POSTGRES_DB:-twi_with_tg}
     restart: unless-stopped
@@ -131,15 +168,14 @@ services:
         condition: service_healthy
 
   worker:
-    build:
-      context: .
-      dockerfile: infra/docker/python.Dockerfile
+    <<: *delivery
     command: python -m apps.worker.main
     environment:
       OPERATIONAL_ALERTS_ENABLED: ${OPERATIONAL_ALERTS_ENABLED:-false}
       CHANNEL_ALERTS_ENABLED: ${CHANNEL_ALERTS_ENABLED:-false}
       TELEGRAM_WEB_APP_URL: ${TELEGRAM_WEB_APP_URL:-}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
       TELEGRAM_PERMISSION_CHECK_INTERVAL_SECONDS: ${TELEGRAM_PERMISSION_CHECK_INTERVAL_SECONDS:-300}
       DELIVERY_QUEUE_STREAM: ${DELIVERY_QUEUE_STREAM:-relaydesk:delivery-tasks}
       DELIVERY_WORKER_GROUP: ${DELIVERY_WORKER_GROUP:-relaydesk:delivery-workers}
@@ -149,15 +185,16 @@ services:
       DELIVERY_WORKER_RECLAIM_IDLE_MS: ${DELIVERY_WORKER_RECLAIM_IDLE_MS:-600000}
       DELIVERY_WORKER_MAX_ATTEMPTS: ${DELIVERY_WORKER_MAX_ATTEMPTS:-5}
       DELIVERY_WORKER_RETRY_BASE_SECONDS: ${DELIVERY_WORKER_RETRY_BASE_SECONDS:-30}
+      DELIVERY_TASK_TIMEOUT_SECONDS: ${DELIVERY_TASK_TIMEOUT_SECONDS:-180}
       DELIVERY_WORKER_TELEGRAM_TIMEOUT_SECONDS: ${DELIVERY_WORKER_TELEGRAM_TIMEOUT_SECONDS:-35}
-      MEDIA_CACHE_DIR: /var/cache/relaydesk-media
+      MEDIA_CACHE_DIR: /var/cache/relaydesk-media/content
       MEDIA_CACHE_TTL_SECONDS: ${MEDIA_CACHE_TTL_SECONDS:-86400}
       MEDIA_CACHE_MAX_BYTES: ${MEDIA_CACHE_MAX_BYTES:-536870912}
       MEDIA_DOWNLOAD_TIMEOUT_SECONDS: ${MEDIA_DOWNLOAD_TIMEOUT_SECONDS:-60}
       REDIS_URL: redis://redis:6379/0
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env before starting Compose}@postgres:5432/${POSTGRES_DB:-twi_with_tg}
     volumes:
-      - media_cache:/var/cache/relaydesk-media
+      - delivery_media_cache:/var/cache/relaydesk-media
     restart: unless-stopped
     depends_on:
       postgres:
@@ -172,6 +209,7 @@ services:
       dockerfile: infra/docker/python.Dockerfile
     command: python -m apps.notifications.main
     environment:
+      X_API_BEARER_TOKEN: ${X_API_BEARER_TOKEN:-}
       APP_ENV: ${APP_ENV:-development}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
@@ -189,7 +227,7 @@ services:
       X_COLLECTOR_PROVIDER: ${X_COLLECTOR_PROVIDER:-fxtwitter}
       X_POLL_INTERVAL_SECONDS: ${X_POLL_INTERVAL_SECONDS:-60}
       TELEGRAM_WEB_APP_URL: ${TELEGRAM_WEB_APP_URL:-}
-    restart: on-failure
+    restart: unless-stopped
     security_opt:
       - no-new-privileges:true
     depends_on:
@@ -207,7 +245,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-twi_with_tg}"]
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -223,7 +261,9 @@ services:
       retries: 10
 
 volumes:
-  media_cache:
+  # A fresh volume receives the private non-root content directory from the image.
+  # Previous root-owned media_cache volumes are left untouched on upgrade.
+  delivery_media_cache:
   postgres_data:
   redis_data:
   web_node_modules:

@@ -6,8 +6,8 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from ..auth.session import WorkspaceAccess, get_current_session, require_workspace_member
-from ..db import DeliveryTask, DeliveryTaskStatus, Workspace, get_db
-from .deliveries import delivery_query, delivery_response
+from ..db import DeliveryTask, DeliveryTaskStatus, Workspace, WorkspaceXCredential, get_db
+from .deliveries import delivery_query, delivery_response, delivery_scope
 
 router = APIRouter(prefix='/api/v1/workspaces/{workspace_id}/overview', tags=['workspace overview'])
 
@@ -26,7 +26,7 @@ def workspace_overview(request: Request, response: Response,
     day = utc_now().astimezone(zone).date()
     start = datetime.combine(day, time.min, zone).astimezone(timezone.utc)
     end = datetime.combine(day + timedelta(days=1), time.min, zone).astimezone(timezone.utc)
-    scope = DeliveryTask.workspace_id == workspace_id
+    scope = delivery_scope(workspace_id)
     summary = db.execute(
         select(
             *[
@@ -88,8 +88,24 @@ def workspace_overview(request: Request, response: Response,
     for kind in ('collector', 'worker'):
         observed = snapshot[kind]
         state = observed['availability']
-        if state == 'fresh' and kind == 'collector':
+        if kind == 'collector' and state in ('fresh', 'stale'):
             instances = observed['instances']
+            if any(item.get('workspace_id') for item in instances):
+                provider = request.app.state.settings.x_collector_provider
+                private_stream = provider == 'x_api' or (
+                    provider == 'auto'
+                    and db.scalar(select(WorkspaceXCredential.workspace_id).where(
+                        WorkspaceXCredential.workspace_id == workspace_id)) is not None
+                )
+                instances = [item for item in instances
+                             if (item.get('workspace_id') == workspace_id if private_stream
+                                 else not item.get('workspace_id'))]
+            if instances and all(item.get('phase') == 'stopped' for item in instances):
+                services[kind] = 'disconnected'
+                continue
+            if state != 'fresh':
+                services[kind] = state
+                continue
             if any(item.get('stream_status') == 'connected' and item.get('phase') != 'stopped' for item in instances):
                 state = 'connected'
             elif any(

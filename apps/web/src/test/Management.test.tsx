@@ -122,7 +122,7 @@ describe('管理页真实请求契约与权限', () => {
 
   it('owner 明确保存已有成员角色，移除单次确认且不能编辑 owner', async () => {
     const mock = installFetch((path, init) => {
-      if (path.endsWith('/members/m2') && init?.method === 'DELETE') return response(null, 204)
+      if (path.endsWith('/members/m2?expected_role=admin') && init?.method === 'DELETE') return response(null, 204)
       if (path.endsWith('/members/m2') && init?.method === 'PATCH') return response({ ...collaborator, role: 'admin' })
       if (path.endsWith('/members')) return response([owner, collaborator])
     })
@@ -145,8 +145,58 @@ describe('管理页真实请求契约与权限', () => {
     expect(screen.getByRole('combobox', { name: '小林的角色' })).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '移除 小林' }))
     await user.click(screen.getByRole('button', { name: '确认移除成员' }))
-    await waitFor(() => expect(screen.queryByRole('combobox', { name: '小林的角色' })).not.toBeInTheDocument())
-    expect(mock).toHaveBeenCalledWith('/api/v1/workspaces/one/members/m2', expect.objectContaining({ method: 'DELETE' }))
+    await waitFor(() => expect(screen.queryByText('小林')).not.toBeInTheDocument())
+    expect(mock).toHaveBeenCalledWith('/api/v1/workspaces/one/members/m2?expected_role=admin', expect.objectContaining({ method: 'DELETE' }))
+  })
+
+  it('移除时按已保存的角色核对，角色冲突后须刷新并重新确认', async () => {
+    let changed = false
+    const mock = installFetch((path, init) => {
+      if (path.endsWith('/members')) return response([owner, { ...collaborator, role: changed ? 'operator' : 'viewer' }])
+      if (path.endsWith('/members/m2?expected_role=viewer') && init?.method === 'DELETE') {
+        changed = true
+        return response({ detail: '成员角色已变化，请刷新核对后重试' }, 409)
+      }
+      if (path.endsWith('/members/m2?expected_role=operator') && init?.method === 'DELETE') return response(null, 204)
+    })
+    const user = userEvent.setup()
+    renderApp('/members')
+    await user.click(await screen.findByRole('button', { name: '管理 小林' }))
+    await user.selectOptions(screen.getByRole('combobox', { name: '小林的角色' }), 'admin')
+    await user.click(screen.getByRole('button', { name: '移除 小林' }))
+    expect(screen.getByRole('dialog', { name: '移除 小林？' })).toHaveAccessibleDescription(/当前为只读成员/)
+    await user.click(screen.getByRole('button', { name: '确认移除成员' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('刷新成员')
+    expect(screen.getByRole('button', { name: '确认移除成员' })).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: '刷新成员与权限' }))
+    expect(await screen.findByRole('combobox', { name: '小林的角色' })).toHaveValue('operator')
+    expect(mock.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(1)
+    await user.click(screen.getByRole('button', { name: '移除 小林' }))
+    await user.click(screen.getByRole('button', { name: '确认移除成员' }))
+    await waitFor(() => expect(screen.queryByText('小林')).not.toBeInTheDocument())
+    expect(mock).toHaveBeenCalledWith('/api/v1/workspaces/one/members/m2?expected_role=operator', expect.objectContaining({ method: 'DELETE' }))
+  })
+
+  it('空间所有者可以使用邀请码，但不能管理有旧空间角色的平台所有者', async () => {
+    installFetch((path) => path.endsWith('/members') ? response([owner, { ...collaborator, is_platform_admin: true }]) : undefined)
+    renderApp('/members')
+    const row = (await screen.findByText('小林')).closest('li')
+    expect(row).toHaveTextContent('平台所有者')
+    expect(screen.queryByRole('button', { name: '管理 小林' })).not.toBeInTheDocument()
+    expect(screen.getByText('通过邀请码加入其他空间')).toBeInTheDocument()
+  })
+
+  it('平台所有者不能用邀请码加入空间，仍可邀请并管理普通成员', async () => {
+    const auth = { ...session, user: { ...session.user, is_platform_owner: true, is_platform_admin: true } }
+    installFetch((path) => path.endsWith('/members') ? response([{ ...owner, role: 'admin' }, collaborator]) : undefined, auth)
+    renderApp('/members')
+    expect(await screen.findByRole('button', { name: '管理 小林' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: '管理 所有者' })).not.toBeInTheDocument()
+    expect(screen.queryByText('通过邀请码加入其他空间')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '邀请成员' })).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: '管理 小林' }))
+    fireEvent.click(screen.getByRole('button', { name: '转移所有权给 小林' }))
+    expect(screen.getByRole('dialog', { name: '交接所有权给 小林？' })).toHaveAccessibleDescription(/你仍保留平台管理权限/)
   })
 
   it('admin 成员页只读且不能修改空间设置', async () => {
@@ -201,7 +251,7 @@ describe('管理页真实请求契约与权限', () => {
     const auth = { ...session, current_workspace: { ...workspace }, workspaces: [{ ...workspace }] }
     let moved = false
     const mock = installFetch((path, init) => {
-      if (path.endsWith('/ownership') && init?.method === 'POST') {
+      if (path.endsWith('/ownership?expected_role=viewer') && init?.method === 'POST') {
         moved = true; auth.current_workspace.role = 'admin'; auth.workspaces = [{ ...workspace, role: 'admin' }]
         return response({ detail: '响应丢失' }, 503)
       }

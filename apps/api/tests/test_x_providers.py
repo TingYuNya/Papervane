@@ -23,7 +23,6 @@ from apps.api.app.db import (
     XPost,
     XPostMedia,
     XSource,
-    XSourceStatus,
 )
 from apps.api.tests.test_workspace_resources import create_channel, create_rule, create_source, login
 from apps.collector.posts import PostIngestor
@@ -470,7 +469,7 @@ def test_fxtwitter_fetch_user_posts_converts_all_media_and_reference_types(monke
     provider = FxTwitterProvider()
     envelopes = provider.fetch_user_posts("44196397", username="openai", since_id="1000", max_pages=3)
 
-    assert captured_urls == ["https://api.fxtwitter.com/2/profile/openai/statuses"]
+    assert captured_urls == ["https://api.fxtwitter.com/2/profile/openai/statuses?with_replies=1"]
     assert [env.data["id"] for env in envelopes] == ["1005", "1004", "1003", "1002", "1001"]
 
     # 1005: long text + 2 photos (mosaic dropped, webp -> jpg) + t.co entity
@@ -540,12 +539,12 @@ def test_fxtwitter_fetch_user_posts_falls_back_to_id_handle_and_preserves_rss_au
 
     # Without username -> id:{x_user_id}
     posts_by_id = provider.fetch_user_posts("44196397", since_id="2000")
-    assert captured_urls[0] == "https://api.fxtwitter.com/2/profile/id:44196397/statuses"
+    assert captured_urls[0] == "https://api.fxtwitter.com/2/profile/id:44196397/statuses?with_replies=1"
     assert posts_by_id[0].data["author_id"] == "44196397"
 
     # With rss: x_user_id (after RSS fallback lookup_user) -> keeps author_id == "rss:openai"
     posts_rss_id = provider.fetch_user_posts("rss:openai", username="openai", since_id="2000")
-    assert captured_urls[1] == "https://api.fxtwitter.com/2/profile/openai/statuses"
+    assert captured_urls[1] == "https://api.fxtwitter.com/2/profile/openai/statuses?with_replies=1"
     assert posts_rss_id[0].data["author_id"] == "rss:openai"
 
 
@@ -1148,8 +1147,11 @@ def test_fxtwitter_envelopes_persist_cleanly_via_post_ingestor(client: TestClien
             assert row.url is not None
             validate_worker_media_url(row.url)
 
-        repost = db.scalar(select(XPost).where(XPost.x_post_id == "9002"))
-        assert repost is not None and repost.is_repost is True and repost.author_x_user_id == "44196397"
+        from apps.post_content import public_post_id
+        repost = db.scalars(select(XPost).where(XPost.is_repost.is_(True), XPost.author_x_user_id == "44196397")).one()
+        assert repost.x_source_id == source["id"]
+        assert public_post_id(repost.x_post_id) == "9002"
+        assert repost.x_post_id != "9002"  # the original's public ID remains available to its owner
 
         reply_quote = db.scalar(select(XPost).where(XPost.x_post_id == "9003"))
         assert reply_quote is not None and reply_quote.is_reply is True and reply_quote.is_quote is True
@@ -1707,6 +1709,24 @@ def test_dns_rebinding_blocked_for_fxtwitter_and_metadata_blocked_for_rss(bad_ip
         setattr(rss_req, "_relaydesk_allow_private_ip", True)
         with pytest.raises(URLError):
             pool.open(rss_req, timeout=5)
+
+
+def test_blocked_public_resolution_is_actionable_and_redacted(monkeypatch, caplog):
+    from apps.api.app.api.resources import x_lookup_error
+    from apps.x_providers import _SafeHttpConnectionPool
+
+    address = "198.18.1.42"
+    pool = _SafeHttpConnectionPool(resolver=lambda *args, **kwargs: [(2, 1, 0, "", (address, 443))])
+    monkeypatch.setattr("apps.x_providers._HTTP_POOL", pool)
+    with pytest.raises(XApiError) as caught:
+        FxTwitterProvider().lookup_user("hidden_handle")
+    failure = caught.value
+    assert failure.title == "address_blocked"
+    reason = x_lookup_error(failure, official_api=False)
+    assert reason.status_code == 503 and "DNS" in reason.detail
+    assert "reason=address_blocked" in caplog.text
+    for value in (address, "hidden_handle"):
+        assert value not in str(failure) + failure.detail + reason.detail + caplog.text
 
 
 def test_pinned_https_connection_dials_validated_ip_and_preserves_sni(monkeypatch) -> None:

@@ -37,6 +37,7 @@ class FakeTelegramApi:
         self.chat = {"id": -10050001, "type": "channel", "title": "测试频道", "username": "relay_test"}
         self.actor_member = {"status": "creator"}
         self.bot_member = {"status": "administrator", "can_post_messages": True}
+        self.administrators = [{"status": "creator", "user": {"id": 501}}]
 
     def call(self, method: str, **params: Any) -> Any:
         self.calls.append((method, params))
@@ -50,7 +51,12 @@ class FakeTelegramApi:
         if method == "getChat":
             return dict(self.chat)
         if method == "getChatMember":
-            return dict(self.bot_member if int(params["user_id"]) == 999001 else self.actor_member)
+            member = self.bot_member if int(params["user_id"]) == 999001 else self.actor_member
+            return {"user": {"id": params["user_id"]}, **member}
+        if method == "getChatAdministrators":
+            return self.administrators
+        if method == "answerCallbackQuery":
+            return True
         if method == "sendMessage":
             return {"message_id": len(self.calls), "chat": {"id": params["chat_id"]}}
         raise AssertionError(f"Unexpected Telegram method: {method}")
@@ -100,8 +106,8 @@ def test_start_returns_existing_workspace_summary(app, settings) -> None:
         assert user.memberships[0].role.value == "owner"
     method, payload = api.calls[-1]
     assert method == "sendMessage"
-    assert "频道：0 个" in payload["text"]
-    assert payload["reply_markup"]["is_persistent"] is True
+    assert "先绑定" in payload["text"]
+    assert payload["reply_markup"]["inline_keyboard"][0][0]["text"] == "绑定频道"
 
 
 @pytest.mark.parametrize("workspace_rule", [False, True])
@@ -325,6 +331,7 @@ def test_legacy_shared_owner_setting_does_not_admit_uninvited_user(app, settings
 def test_permission_loss_pauses_active_rules_and_restore_does_not_resume(app, settings, managed) -> None:
     seed_workspace_owner(app, 505)
     api = FakeTelegramApi()
+    api.administrators = [{"status": "creator", "user": {"id": 505}}]
     service = build_service(app, settings, api)
     if managed:
         service.settings = settings.model_copy(update={"channel_alerts_enabled": True, "operational_alerts_enabled": True, "telegram_web_app_url": "https://panel.example"})
@@ -408,7 +415,7 @@ def test_poll_offset_is_persisted_and_prevents_reprocessing(app, settings) -> No
     with app.state.database.session_factory() as db:
         state = db.get(BotPollState, "telegram-bot")
         assert state is not None and state.next_update_id == 901
-    help_messages = [params for method, params in api.calls if method == "sendMessage" and "拾讯 · 使用帮助" in params["text"]]
+    help_messages = [params for method, params in api.calls if method == "sendMessage" and "Papervane · 使用帮助" in params["text"]]
     assert len(help_messages) == 1
 
 
@@ -419,6 +426,7 @@ def test_minimal_channel_admin_rights_only_require_posting() -> None:
     assert rights["can_change_info"] is False
     assert rights["can_invite_users"] is False
     assert rights["can_manage_direct_messages"] is False
+    assert rights["can_send_welcome_messages"] is False
 
 
 @pytest.mark.parametrize("text, expected", [
@@ -426,8 +434,8 @@ def test_minimal_channel_admin_rights_only_require_posting() -> None:
     ("查看状态", "当前工作空间："),
     ("待处理问题", "当前没有需要处理的频道权限问题"),
     ("使用帮助", "三步上手"),
-    ("返回首页", "你好，这里是拾讯"),
-    ("/start@relay_test_bot welcome", "你好，这里是拾讯"),
+    ("返回首页", "Papervane · 自动转发"),
+    ("/start@relay_test_bot welcome", "Papervane · 自动转发"),
 ])
 def test_chinese_shortcuts_and_existing_commands(app, settings, text, expected) -> None:
     seed_workspace_owner(app, 501)
@@ -448,17 +456,21 @@ def test_shortcuts_do_not_handle_unrelated_text(app, settings, text) -> None:
 
 
 @pytest.mark.parametrize("command", ["/start", "/help", "/status", "/problems"])
-def test_navigation_exposes_miniapp_and_readable_actions(app, settings, command) -> None:
+def test_navigation_stays_inside_the_bot(app, settings, command) -> None:
     seed_workspace_owner(app, 501)
     settings.telegram_web_app_url = "https://relay.example.test"
     api = FakeTelegramApi()
     service = build_service(app, settings, api)
     service.process_update(private_message(command))
     markup = api.calls[-1][1]["reply_markup"]
+    if command == "/start":
+        assert all("callback_data" in button for row in markup["inline_keyboard"] for button in row)
+        return
     assert markup["is_persistent"] is True
-    assert markup["keyboard"][0] == [{"text": "打开面板"}]
+    assert markup["keyboard"][0] == [{"text": "🏠 主菜单"}, {"text": "X 账号"}, {"text": "频道管理"}]
     assert all("web_app" not in button for row in markup["keyboard"] for button in row)
-    assert [button["text"] for row in markup["keyboard"][1:] for button in row] == ["连接频道", "查看状态", "待处理问题", "使用帮助"]
+    assert [button["text"] for row in markup["keyboard"][1:] for button in row] == [
+        "工作空间", "运行检查", "更多功能"]
 
 
 def test_navigation_without_miniapp_url_and_failed_connect_restore_menu(app, settings) -> None:
@@ -477,23 +489,22 @@ def test_navigation_without_miniapp_url_and_failed_connect_restore_menu(app, set
 
 
 @pytest.mark.parametrize("command", ["/panel", "打开面板", "/panel@relay_test_bot"])
-def test_panel_uses_inline_webapp_for_authenticated_launch(app, settings, command) -> None:
+def test_legacy_panel_shortcut_opens_private_bot(app, settings, command) -> None:
     settings.telegram_web_app_url = "https://relay.example.test"
     api = FakeTelegramApi()
     service = build_service(app, settings, api)
     service.process_update(private_message(command))
-    assert api.calls[-1][1]["reply_markup"] == {
-        "inline_keyboard": [[{"text": "打开拾讯", "web_app": {"url": "https://relay.example.test"}}]],
-    }
+    keyboard = api.calls[-1][1]["reply_markup"]["inline_keyboard"]
+    assert all("callback_data" in btn and "web_app" not in btn for row in keyboard for btn in row)
 
 
-def test_panel_without_url_explains_unavailability(app, settings) -> None:
+def test_panel_works_without_url(app, settings) -> None:
     settings.telegram_web_app_url = None
     api = FakeTelegramApi()
     service = build_service(app, settings, api)
     service.process_update(private_message("/panel"))
-    assert "暂未配置" in api.calls[-1][1]["text"]
-    assert "inline_keyboard" not in api.calls[-1][1]["reply_markup"]
+    assert "开通码" in api.calls[-1][1]["text"]
+    assert "inline_keyboard" in api.calls[-1][1]["reply_markup"]
 
 
 @pytest.mark.parametrize("command", ["/start", "/connect"])
@@ -511,7 +522,7 @@ def test_uninvited_user_cannot_create_workspace_or_binding(app, settings, comman
     assert all(method == "sendMessage" for method, _ in api.calls)
 
 
-def test_admins_default_to_their_own_workspace_despite_legacy_shared_setting(app, settings):
+def test_admins_own_workspace_is_first_choice_despite_legacy_shared_setting(app, settings):
     _, first_workspace = seed_workspace_owner(app, 681)
     second_user, second_workspace = seed_workspace_owner(app, 682)
     with app.state.database.session_factory() as db:
@@ -522,6 +533,14 @@ def test_admins_default_to_their_own_workspace_despite_legacy_shared_setting(app
     second = build_service(app, shared_settings, FakeTelegramApi(), request_id=8102)
     first.process_update(private_message("/connect", user_id=681))
     second.process_update(private_message("/connect", user_id=682))
+    choices = second.api.calls[-1][1]["reply_markup"]["inline_keyboard"]
+    actions = second.console.views[682].choices
+    assert actions[choices[0][0]["callback_data"]].data["target"] == second_workspace
+    assert actions[choices[1][0]["callback_data"]].data["target"] == first_workspace
+    assert first_workspace not in str(choices) and second_workspace not in str(choices)
+    with app.state.database.session_factory() as db:
+        assert db.scalar(select(ChannelBindingRequest).where(ChannelBindingRequest.request_id == 8102)) is None
+    second.process_update(private_message(f"/connect {second_workspace}", user_id=682))
     with app.state.database.session_factory() as db:
         rows = dict(db.execute(select(ChannelBindingRequest.request_id, ChannelBindingRequest.workspace_id)).all())
         assert rows == {8101: first_workspace, 8102: second_workspace}

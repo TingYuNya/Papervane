@@ -29,6 +29,7 @@ type Props = {
   workspaceId: string
   role: WorkspaceRole
   unsavedTemplate: boolean
+  initialChannelId?: string
   fixedChannelId?: string
   fixedSampleDeliveryId?: string
   draftRule?: RuleDraft
@@ -71,7 +72,7 @@ function getStatusTone(status: TestDeliveryResponse['status'], unknown: boolean)
 export function TestSendPanel(props: Props) {
   return (
     <TestSendWorkspace
-      key={`${props.workspaceId}:${props.role}:${props.draftRule ? 'draft' : (props.fixedChannelId ?? 'all')}`}
+      key={`${props.workspaceId}:${props.role}:${props.draftRule ? 'draft' : (props.fixedChannelId ?? props.initialChannelId ?? 'all')}`}
       {...props}
     />
   )
@@ -81,6 +82,7 @@ function TestSendWorkspace({
   workspaceId,
   role,
   unsavedTemplate,
+  initialChannelId,
   fixedChannelId,
   fixedSampleDeliveryId,
   draftRule,
@@ -89,6 +91,7 @@ function TestSendWorkspace({
   timezone = 'Asia/Shanghai',
 }: Props) {
   const canManage = role === 'owner' || role === 'admin'
+  const localPreview = import.meta.env.VITE_LOCAL_PREVIEW === 'true'
   const reducedMotion = usePrefersReducedMotion()
   const panelId = useId()
   const titleId = `${panelId}-title`
@@ -101,7 +104,7 @@ function TestSendWorkspace({
   const [searching, setSearching] = useState(false)
   const [selectedSourceId, setSourceId] = useState('')
   const sourceId = fixedSampleDeliveryId ?? selectedSourceId
-  const [selectedChannelId, setChannelId] = useState(fixedChannelId ?? '')
+  const [selectedChannelId, setChannelId] = useState(fixedChannelId ?? initialChannelId ?? '')
   const channelId = fixedChannelId ?? selectedChannelId
   const inputScope = JSON.stringify([sourceId, channelId, draftRule])
   const [preparedFor, setPreparedFor] = useState<{ id: string; scope: string } | null>(null)
@@ -119,17 +122,28 @@ function TestSendWorkspace({
   const [confirming, setConfirming] = useState(false)
   const [checked, setChecked] = useState(false)
 
-  const currentDraftMatches =
-    !draftRule ||
-    Boolean(
-      current?.rule_draft &&
-        Object.entries(draftRule).every(
-          ([key, value]) => current.rule_draft?.[key as keyof RuleDraft] === value,
-        ) &&
-        preparedFor?.id === current?.id &&
-        preparedFor?.scope === inputScope &&
-        !staleDraft,
-    )
+  const [expiredId, setExpiredId] = useState('')
+  const selectedChannel = channels.find((channel) => channel.id === channelId)
+  const selectedPost = posts.find((post) => post.id === sourceId)
+  const pendingResult = unknown || current?.status === 'sending' || current?.status === 'uncertain'
+  const previewMatches = Boolean(
+    current && preparedFor?.id === current.id && preparedFor.scope === inputScope &&
+    selectedPost && current.source_delivery_id === sourceId && selectedChannel &&
+    current.channel_id === channelId && !staleDraft &&
+    (draftRule ? Object.entries(draftRule).every(
+      ([key, value]) => current.rule_draft?.[key as keyof RuleDraft] === value,
+    ) : !current.rule_draft),
+  )
+  const canConfirm = previewMatches && current?.status === 'prepared' && current.can_send &&
+    current.id !== expiredId && !unsavedTemplate && !unknown && !loading && !searching && !busy
+
+  useEffect(() => {
+    if (current?.status !== 'prepared') return
+    const remaining = Date.parse(current.expires_at) - Date.now()
+    if (remaining > 2_147_483_647) return
+    const timer = window.setTimeout(() => setExpiredId(current.id), Math.max(0, remaining))
+    return () => window.clearTimeout(timer)
+  }, [current])
 
   useEffect(() => {
     onBlockedChange?.(confirming || busy || unknown || current?.status === 'sending')
@@ -168,6 +182,9 @@ function TestSendWorkspace({
   }, [])
 
   const load = useCallback(async () => {
+    if (lock.current) return
+    lock.current = true
+    setPreparedFor(null)
     setLoading(true)
     setError('')
     try {
@@ -189,12 +206,14 @@ function TestSendWorkspace({
         ),
       )
       setPosts(page.items)
+      setSearch('')
       setHistory(
         fixedChannelId ? recent.filter((item) => item.channel_id === fixedChannelId) : recent,
       )
     } catch (reason) {
       if (alive.current) setError(message(reason))
     } finally {
+      lock.current = false
       if (alive.current) setLoading(false)
     }
   }, [workspaceId, fixedChannelId, fixedSampleDeliveryId])
@@ -215,13 +234,20 @@ function TestSendWorkspace({
     if (!draftRule && fixedChannelId && result.channel_id !== fixedChannelId) {
       throw new Error('测试响应目标频道不匹配，请重新查询')
     }
+    if (current?.id === result.id && (
+      result.channel_id !== current.channel_id || result.source_delivery_id !== current.source_delivery_id
+    )) {
+      throw new Error('测试记录的帖子或频道已变化，请核查频道')
+    }
     setCurrent(result)
     setHistory((items) => [result, ...items.filter((item) => item.id !== result.id)].slice(0, 10))
   }
 
   async function searchPosts(event: FormEvent) {
     event.preventDefault()
+    if (lock.current || pendingResult) return
     const version = ++searchVersion.current
+    setPreparedFor(null)
     setSearching(true)
     setError('')
     try {
@@ -242,16 +268,15 @@ function TestSendWorkspace({
       unsavedTemplate ||
       staleDraft ||
       !canManage ||
-      !sourceId ||
-      !channelId ||
-      !channels.some((channel) => channel.id === channelId) ||
-      unknown ||
-      current?.status === 'sending' ||
-      current?.status === 'uncertain'
+      !selectedPost ||
+      !selectedChannel ||
+      searching ||
+      pendingResult
     ) {
       return
     }
     lock.current = true
+    setPreparedFor(null)
     setActiveAction('prepare')
     setError('')
     try {
@@ -270,7 +295,7 @@ function TestSendWorkspace({
   }
 
   async function query(id: string) {
-    if (lock.current) return
+    if (lock.current || (pendingResult && current?.id !== id)) return
     lock.current = true
     setActiveAction('query')
     setError('')
@@ -295,11 +320,8 @@ function TestSendWorkspace({
       !checked ||
       !confirming ||
       !canManage ||
-      unknown ||
-      !current.can_send ||
-      unsavedTemplate ||
-      !currentDraftMatches ||
-      staleDraft
+      !canConfirm ||
+      Date.parse(current.expires_at) <= Date.now()
     ) {
       return
     }
@@ -308,7 +330,10 @@ function TestSendWorkspace({
     setError('')
     try {
       const result = await sendTestDelivery(workspaceId, current.id)
-      if (alive.current) remember(result)
+      if (alive.current) {
+        if (result.status === 'prepared') throw new Error('服务尚未确认本次操作')
+        remember(result)
+      }
     } catch (reason) {
       if (alive.current) {
         setUnknown(true)
@@ -328,35 +353,34 @@ function TestSendWorkspace({
   const safeTelegramUrl = current
     ? safeExternalLinkUrl(current.telegram_message_url, ['t.me'])
     : null
-  const currentStatusKey = current ? (unknown ? 'unknown' : current.status) : ''
+  const expired = current?.status === 'prepared' && current.id === expiredId
+  const currentStatusKey = current ? (unknown ? 'unknown' : expired ? 'expired' : current.status) : ''
   const currentStatusLabel = current
     ? unknown
       ? '发送结果尚未确认'
-      : labels[current.status]
+      : labels[expired ? 'expired' : current.status]
     : ''
   const currentIsSending = Boolean(current && !unknown && current.status === 'sending')
   const currentIsSent = Boolean(current && !unknown && current.status === 'sent')
   const prepareDisabled =
     busy ||
-    !sourceId ||
-    !channelId ||
-    !channels.some((channel) => channel.id === channelId) ||
+    searching ||
+    !selectedPost ||
+    !selectedChannel ||
     unsavedTemplate ||
     staleDraft ||
-    unknown ||
-    current?.status === 'sending' ||
-    current?.status === 'uncertain'
+    pendingResult
 
   return (
     <section className="test-send-panel" aria-labelledby={titleId}>
       <header className="test-send-header">
         <div className="test-send-heading">
-          <h2 id={titleId}>向频道发送真实测试</h2>
+          <h2 id={titleId}>{localPreview ? '模拟频道测试' : '向频道发送真实测试'}</h2>
           <span className="test-send-subtitle">
             {draftRule ? '使用当前规则草稿' : '使用已保存模板'}
           </span>
         </div>
-        {canManage && (
+        {canManage && !localPreview && (
           <InfoPopover label="测试发送说明" title="测试发送说明">
             <p>先准备真实预览，再单独确认发送。确认后会向目标频道发出真实消息。</p>
             <p>
@@ -412,7 +436,7 @@ function TestSendWorkspace({
                     </div>
                     <button
                       className="btn secondary button test-send-icon-btn"
-                      disabled={busy}
+                      disabled={busy || searching || pendingResult}
                       type="submit"
                     >
                       <Icon
@@ -431,8 +455,11 @@ function TestSendWorkspace({
                   <span>历史帖子</span>
                   <select
                     value={sourceId}
-                    disabled={busy || Boolean(fixedSampleDeliveryId)}
-                    onChange={(event) => setSourceId(event.target.value)}
+                    disabled={busy || searching || pendingResult || Boolean(fixedSampleDeliveryId)}
+                    onChange={(event) => {
+                      setPreparedFor(null)
+                      setSourceId(event.target.value)
+                    }}
                   >
                     <option value="">选择历史帖子</option>
                     {posts.map((post) => (
@@ -446,21 +473,27 @@ function TestSendWorkspace({
                   <span>目标频道</span>
                   <select
                     value={channelId}
-                    disabled={busy || Boolean(fixedChannelId)}
-                    onChange={(event) => setChannelId(event.target.value)}
+                    disabled={busy || pendingResult || Boolean(fixedChannelId)}
+                    onChange={(event) => {
+                      setPreparedFor(null)
+                      setChannelId(event.target.value)
+                    }}
                   >
                     <option value="">选择可发送频道</option>
                     {channels.map((channel) => (
                       <option key={channel.id} value={channel.id}>
-                        {channel.title}
+                        {channel.title}{channel.username ? ` · @${channel.username}` : channels.some((other) => other.id !== channel.id && other.title === channel.title) ? ` · ${channel.id.slice(0, 8)}` : ''}
                       </option>
                     ))}
                   </select>
                 </label>
               </div>
 
-              {!posts.length && <p className="form-note">没有匹配的历史帖子，可更换搜索词。</p>}
-              {!channels.length && <p className="form-note">没有已启用且允许机器人发帖的频道。</p>}
+              {!error && !posts.length && <p className="form-note">没有匹配的历史帖子，请更换搜索词或等首次投递后再试。</p>}
+              {!error && !channels.length && <p className="form-note">请先在本空间连接频道，并授予 Bot 发布消息权限。</p>}
+              {initialChannelId && channelId !== initialChannelId && selectedChannel && (
+                <p className="test-send-notice" role="status">已改为「{selectedChannel.title}」，将使用该频道的模板。</p>
+              )}
               {staleDraft && (
                 <p className="test-send-notice">
                   <Icon name="warning" size={16} color="warning" />
@@ -486,12 +519,12 @@ function TestSendWorkspace({
                     size={16}
                     motion={activeAction === 'prepare' ? 'spin' : 'none'}
                   />
-                  <span>准备真实预览</span>
+                  <span>{localPreview ? '准备模拟预览' : '准备真实预览'}</span>
                 </button>
                 <button
                   className="btn secondary button test-send-icon-btn"
                   type="button"
-                  disabled={busy}
+                  disabled={busy || searching}
                   onClick={() => void load()}
                 >
                   <Icon name="refresh" size={16} motion={loading ? 'spin' : 'none'} />
@@ -506,7 +539,7 @@ function TestSendWorkspace({
               <m.div
                 key="test-send-result"
                 className="test-send-result"
-                aria-label="真实测试预览"
+                aria-label={localPreview ? '模拟测试预览' : '真实测试预览'}
                 role="group"
                 data-status={currentStatusKey}
                 initial={skipMotion ? false : reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8 }}
@@ -542,6 +575,7 @@ function TestSendWorkspace({
                     ? `含 ${current.media_types.length} 项媒体`
                     : '不含媒体'}{' '}
                   · 预计 {expectedMessages} 条消息
+                  {current.messages.length < expectedMessages && `，分 ${current.messages.length} 批发送`}
                 </p>
 
                 <div className="test-send-source-bar">
@@ -563,7 +597,7 @@ function TestSendWorkspace({
                   <MediaPreviewGrid items={current.media ?? []} variant="compact" />
                 )}
 
-                <ol className="message-sequence test-send-sequence" aria-label="真实消息发送顺序">
+                <ol className="message-sequence test-send-sequence" aria-label={localPreview ? '模拟消息发送顺序' : '真实消息发送顺序'}>
                   {current.messages.map((item, index) => (
                     <m.li
                       key={`${current.id}-${index}`}
@@ -603,7 +637,7 @@ function TestSendWorkspace({
                   >
                     <span className="test-send-sent-copy">
                       <Icon name="check" size={16} color="success" motion="confirm" />
-                      <span>测试消息已发送至 {current.channel_title}</span>
+                      <span>{localPreview ? '已模拟发送至' : '测试消息已发送至'} {current.channel_title}</span>
                     </span>
                     {safeTelegramUrl && (
                       <a
@@ -631,10 +665,17 @@ function TestSendWorkspace({
                   </a>
                 )}
 
-                {current.status === 'prepared' && !unknown && (
+                {current.status === 'prepared' && !unknown && !expired && (
                   <p className="test-send-expiry">
                     预览有效至 {formatWorkspaceDate(current.expires_at, timezone)}
                   </p>
+                )}
+                {current.status === 'prepared' && !unknown && (expired || !previewMatches) && (
+                  <p className="test-send-notice" role="status">此预览仅供查看，请核对帖子和目标频道后重新准备。</p>
+                )}
+
+                {currentIsSent && current.error_code && !current.error_message && (
+                  <p className="test-send-notice" role="status">部分媒体可能未发出，请核对频道消息。</p>
                 )}
 
                 {current.error_message && (
@@ -657,7 +698,7 @@ function TestSendWorkspace({
                       ref={confirmTrigger}
                       className="btn primary button test-send-icon-btn"
                       type="button"
-                      disabled={busy || unsavedTemplate || !currentDraftMatches || staleDraft}
+                      disabled={!canConfirm}
                       onClick={() => {
                         setChecked(false)
                         setConfirming(true)
@@ -702,7 +743,7 @@ function TestSendWorkspace({
                         aria-label={`查看测试 ${item.id.slice(0, 8)}`}
                         aria-describedby={rowMetaId}
                         data-active={isActive ? 'true' : undefined}
-                        disabled={busy || (unknown && !isActive)}
+                        disabled={busy || loading || (pendingResult && !isActive)}
                         onClick={() => void query(item.id)}
                       >
                         <span id={rowMetaId} className="test-send-history-meta">
@@ -734,16 +775,20 @@ function TestSendWorkspace({
         onOpenChange={(nextOpen) => {
           if (!nextOpen) closeConfirm()
         }}
-        title={current ? `向 ${current.channel_title} 发送真实消息？` : '确认发送真实消息？'}
-        description={`预计发送 ${expectedMessages} 条消息。频道成员可能收到通知，消息将保留，不会自动删除。媒体无法发送时可能降为正文，实际消息数可能变化。`}
+        title={localPreview ? '确认模拟发送？' : current ? `向 ${current.channel_title} 发送真实消息？` : '确认发送真实消息？'}
+        description={localPreview ? '本机体验不会联系 Telegram，也不会发出消息。' : `预计发送 ${expectedMessages} 条消息。频道成员可能收到通知，消息将保留，不会自动删除。媒体无法发送时可能降为正文，实际消息数可能变化。`}
         tone="danger"
         busy={busy}
-        confirmLabel={busy ? '正在发送…' : '发送到此频道'}
+        confirmLabel={busy ? '正在发送…' : localPreview ? '模拟发送' : '发送到此频道'}
         cancelLabel="取消"
-        confirmDisabled={!checked || unsavedTemplate || !currentDraftMatches || staleDraft}
+        confirmDisabled={!checked || !canConfirm}
         onConfirm={send}
         className="test-send-confirm-sheet"
       >
+        {selectedChannel && <p className="form-note">
+          {selectedChannel.username ? `@${selectedChannel.username}` : `频道标识 ${selectedChannel.id.slice(0, 8)}`} · 每分钟限一次
+        </p>}
+        {expired && <p role="alert">预览已过期，请取消并重新准备。</p>}
         <label className="test-send-consent">
           <input
             type="checkbox"
@@ -751,7 +796,7 @@ function TestSendWorkspace({
             disabled={busy}
             onChange={(event) => setChecked(event.target.checked)}
           />
-          <span>我已核对帖子和目标频道，确认真实发送。</span>
+          <span>{localPreview ? '我已核对帖子和模拟频道。' : '我已核对帖子和目标频道，确认真实发送。'}</span>
         </label>
       </ConfirmSheet>
     </section>

@@ -4,9 +4,10 @@ import react from '@vitejs/plugin-react'
 const apiTarget = process.env.VITE_API_PROXY_TARGET ?? 'http://localhost:8000'
 
 export default defineConfig({
-  envDir: '../..',
+  envDir: process.env.VITE_LOCAL_PREVIEW === 'true' ? false : '../..',
   plugins: [react()],
   build: {
+    license: { fileName: 'licenses/THIRD_PARTY_LICENSES.md' },
     rolldownOptions: {
       output: {
         codeSplitting: {

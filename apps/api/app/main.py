@@ -43,9 +43,9 @@ from .credentials import workspace_x_credentials_configured
 from .db import Database, get_db
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, database: Database | None = None) -> FastAPI:
     resolved_settings = settings or get_settings()
-    database = Database(resolved_settings.database_url)
+    database = database or Database(resolved_settings.database_url)
     metrics = MetricRecorder(database.session_factory)
     avatar_fetcher = AvatarFetcher(resolved_settings.telegram_bot_token, credential_observer=CredentialObserver(database.session_factory, "telegram", resolved_settings.telegram_bot_token) if resolved_settings.telegram_bot_token else None)
     delivery_queue = RedisDeliveryQueue(
@@ -54,16 +54,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     telemetry = Telemetry(resolved_settings.redis_url, stream_name=resolved_settings.delivery_queue_stream, group_name=resolved_settings.delivery_worker_group)
 
-    @asynccontextmanager
-    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        yield
+    def close_resources() -> None:
         avatar_fetcher.close()
         metrics.close()
         telemetry.close()
         delivery_queue.close()
         database.dispose()
 
-    app = FastAPI(title=resolved_settings.app_name, version="0.4.0", lifespan=lifespan)
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            close_resources()
+
+    app = FastAPI(title=resolved_settings.app_name, version="0.6.0", lifespan=lifespan)
+    app.state.close_resources = close_resources
     app.state.avatar_fetcher = avatar_fetcher
     app.state.metrics = metrics
     app.state.frontend_report_limiter = FrontendReportLimiter()

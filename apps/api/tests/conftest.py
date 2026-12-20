@@ -19,6 +19,19 @@ from apps.api.app.db import Base
 from apps.api.app.main import create_app
 
 
+@pytest.fixture(autouse=True)
+def offline_capture(monkeypatch, request):
+    # The browser-specific tests provide their own isolated transport.
+    if request.path.name == "test_post_capture.py":
+        return
+    from apps.worker import post_capture
+
+    def unavailable(_url):
+        raise post_capture.CaptureUnavailable("capture_unavailable")
+
+    monkeypatch.setattr(post_capture, "capture_post", unavailable)
+
+
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     return Settings(

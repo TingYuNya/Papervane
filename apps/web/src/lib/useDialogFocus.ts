@@ -8,6 +8,7 @@ export interface UseDialogFocusOptions {
 }
 
 const focusableSelector = [
+  'details > summary:first-of-type',
   'button:not([disabled])',
   'a[href]',
   'input:not([disabled])',
@@ -78,13 +79,15 @@ function isHiddenOrInert(element: HTMLElement): boolean {
   let current: HTMLElement | null = element
   while (current) {
     if (current.inert) return true
+    if (current instanceof HTMLDetailsElement && !current.open &&
+      !current.querySelector(':scope > summary')?.contains(element)) return true
     current = current.parentElement
   }
   return false
 }
 
 function isElementFocusable(element: HTMLElement): boolean {
-  return !element.matches(':disabled') && !isHiddenOrInert(element)
+  return !element.matches(':disabled, [tabindex="-1"], [type="hidden"]') && !isHiddenOrInert(element)
 }
 
 export function useDialogFocus(

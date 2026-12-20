@@ -1,10 +1,11 @@
 from dataclasses import replace
+from datetime import datetime
 from io import BytesIO
 
 import pytest
 
 from apps.bot.telegram_api import TelegramApiError, TelegramUpload
-from apps.worker.sender import DeliveryMedia, DeliveryPayload, MessageSender, preview_messages, split_text
+from apps.worker.sender import DeliveryMedia, DeliveryPayload, MessageSender, preview_messages, publication_time, split_text
 from apps.api.tests.test_delivery_worker import FakeDeliveryApi
 
 
@@ -173,7 +174,7 @@ def test_album_caption_capacity_includes_author_link_and_utf16(suffix, expected,
     assert [item['kind'] for item in messages] == expected
     assert sum(item['original_link'] for item in messages) == 1
     if suffix:
-        assert messages[0]['text'] == f'{body}\n\n— {author}'
+        assert messages[0]['text'] == body + tail
         assert messages[1]['text'] == ''
         assert messages[1]['entities'] == []
     else:
@@ -183,7 +184,7 @@ def test_album_caption_capacity_includes_author_link_and_utf16(suffix, expected,
         item.upload.file.close()
 
 
-@pytest.mark.parametrize('size, kinds', [(995, ['photo']), (996, ['text', 'photo'])])
+@pytest.mark.parametrize('size, kinds', [(985, ['photo']), (986, ['text', 'photo'])])
 def test_caption_capacity_includes_author(size, kinds):
     content = replace(payload('文' * size, ('photo',)), author_label='a')
     assert [item['kind'] for item in preview_messages(content)] == kinds
@@ -196,9 +197,12 @@ def test_attributed_text_only_fallback_keeps_author_and_link_once():
     api = FakeDeliveryApi()
     MessageSender(api).send_text_only(content, lambda _: None)
     assert [method for method, _ in api.calls] == ['sendMessage']
-    assert api.calls[0][1]['text'] == '正文\n\n— 作者'
-    assert api.calls[0][1]['entities'] == [{'type': 'italic', 'offset': 4, 'length': 4}]
-    assert api.calls[0][1]['reply_markup'] == content.reply_markup
+    assert api.calls[0][1]['text'] == '正文\n\n— 作者\n\n在 X 查看原帖'
+    assert api.calls[0][1]['entities'] == [
+        {'type': 'italic', 'offset': 4, 'length': 4},
+        {'type': 'text_link', 'offset': 10, 'length': 8, 'url': content.post_url},
+    ]
+    assert 'reply_markup' not in api.calls[0][1]
     assert api.calls[0][1]['link_preview_options'] == {'is_disabled': True}
     for item in content.media:
         item.upload.file.close()
@@ -208,8 +212,8 @@ def test_legacy_payload_keeps_confirmed_album_layout():
     content = payload('正文')
     messages = preview_messages(content)
     assert len(messages) == 1
-    assert messages[0]['text'] == '正文\n\n原帖：https://x.com/test/status/123'
-    assert 'entities' not in messages[0]
+    assert messages[0]['text'] == '正文\n\n在 X 查看原帖'
+    assert messages[0]['entities'][0]['url'] == content.post_url
     for item in content.media:
         item.upload.file.close()
 
@@ -231,5 +235,44 @@ def test_legacy_text_payload_keeps_preview_behavior():
     content = payload('正文 https://t.co/ordinary', kinds=())
     api = FakeDeliveryApi()
     MessageSender(api).send(content, lambda _: None)
-    assert api.calls[0][1]['text'] == '正文 https://t.co/ordinary'
+    assert api.calls[0][1]['text'] == '正文 https://t.co/ordinary\n\n在 X 查看原帖'
     assert 'link_preview_options' not in api.calls[0][1]
+
+
+@pytest.mark.parametrize('kinds,layout,size', [
+    ((), 'auto', 2000), (('photo',), 'auto', 15), (('video',), 'auto', 490),
+    (('animation',), 'auto', 0), (('photo', 'video'), 'auto', 6),
+    (('photo',) * 12, 'text_first', 4001), (('animation', 'photo'), 'auto', 12),
+])
+def test_link_pair_is_atomic_and_matches_utf16_entities(kinds, layout, size):
+    stamp = publication_time(datetime.fromisoformat('2026-12-19T11:30:00-05:00'))
+    assert stamp == '发布于 2026-12-20 00:30 北京时间'
+    body = '😀' * size
+    content = replace(payload(body, kinds, layout), author_label='⭐作者😀', published_label=stamp,
+                      bot_username='@sky_demo_bot')
+    api = FakeDeliveryApi()
+    messages = preview_messages(content)
+    MessageSender(api).send(content, lambda _: None)
+    [linked] = [item for item in messages if item['original_link']]
+    assert linked['text'].endswith(f'— ⭐作者😀\n{stamp}\n\n在 X 查看原帖  ·  @sky_demo_bot')
+    assert sum(m['text'].count(stamp) for m in messages) == 1
+    assert sum(m['text'].count('😀') for m in messages) == size + 1
+    for msg, (method, params) in zip(messages, api.calls, strict=True):
+        assert 'reply_markup' not in params
+        fields = params['media'][0] if method == 'sendMediaGroup' else params
+        assert msg['entities'] == fields.get('entities', fields.get('caption_entities', []))
+        assert len(msg['text'].encode('utf-16-le')) // 2 <= (4000 if method == 'sendMessage' else 1000)
+    raw = linked['text'].encode('utf-16-le')
+    assert [(raw[2*e['offset']:2*(e['offset'] + e['length'])].decode('utf-16-le'), e['url'])
+            for e in linked['entities'] if e['type'] == 'text_link'] == [
+        ('在 X 查看原帖', content.post_url), ('@sky_demo_bot', 'https://t.me/sky_demo_bot'),
+    ]
+    for item in content.media:
+        item.upload.file.close()
+
+
+@pytest.mark.parametrize('name', [None, '', '@', 'name/other', 'a' * 33, 'bot\n@other'])
+def test_missing_or_invalid_username_keeps_only_the_original_link(name):
+    [msg] = preview_messages(replace(payload(kinds=()), bot_username=name))
+    assert msg['text'] == '正文\n\n在 X 查看原帖'
+    assert len(msg['entities']) == 1

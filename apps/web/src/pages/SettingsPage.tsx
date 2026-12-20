@@ -156,7 +156,7 @@ function formatTimezonePreview(timeZone: string, now: Date): { title: string; de
 function formatModeBadgeText(status: WorkspaceXCredentialStatus | null): string | undefined {
   if (!status) return undefined
   if (status.mode === 'no_api_public' || status.mode === 'no_api_rss') return '免 API 采集'
-  if (status.mode === 'hybrid') return status.configured ? '混合采集' : '免 API 采集'
+  if (status.mode === 'hybrid') return status.configured ? '混合采集 · 官方优先' : '混合采集 · 公开来源'
   if (status.mode === 'official_api') return status.configured ? '官方 API' : '待配置'
   if (status.required === false) return status.configured ? '混合采集' : '免 API 采集'
   return status.configured ? '已配置凭证' : '待配置'
@@ -164,6 +164,7 @@ function formatModeBadgeText(status: WorkspaceXCredentialStatus | null): string 
 
 export type SettingsPageProps = {
   workspaceId: string
+  demo?: boolean
   role: WorkspaceRole
   notify: (message: string) => void
   onSaved: (workspaceId: string, settings: WorkspaceSettings) => void
@@ -180,6 +181,7 @@ export function SettingsPage(props: SettingsPageProps) {
 
 function SettingsPageContent({
   workspaceId,
+  demo = false,
   role,
   notify,
   onSaved,
@@ -756,14 +758,16 @@ function SettingsPageContent({
                 title="成员管理"
                 disclosure
               />
-              <GroupedRow
-                ref={codeTriggerRef}
-                as="button"
-                icon="key"
-                title="使用空间开通码"
-                disclosure
-                onClick={() => setCodeSheetOpen(true)}
-              />
+              {!demo && (
+                <GroupedRow
+                  ref={codeTriggerRef}
+                  as="button"
+                  icon="key"
+                  title="使用空间开通码"
+                  disclosure
+                  onClick={() => setCodeSheetOpen(true)}
+                />
+              )}
             </GroupedList>
           </GroupedSection>
 
@@ -973,11 +977,15 @@ function SettingsPageContent({
         bodyClassName="settings-diagnostics-body"
       >
         <div className="settings-diagnostics-stack">
-          <WorkspaceXCredentialPanel
-            workspaceId={workspaceId}
-            role={role}
-            notify={handleCredentialNotify}
-          />
+          {demo ? (
+            <p className="form-note">本机体验使用虚构帖子，不连接真实账号，也无需填写凭据。</p>
+          ) : (
+            <WorkspaceXCredentialPanel
+              workspaceId={workspaceId}
+              role={role}
+              notify={handleCredentialNotify}
+            />
+          )}
           {isPlatformOwner && (
             <>
               <CredentialHealthPanel timezone={activeTimezone} />

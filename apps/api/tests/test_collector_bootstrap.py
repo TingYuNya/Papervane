@@ -77,7 +77,7 @@ def test_initial_fanout_respects_each_rule_activation(bootstrap,client,app):
 
 
 @pytest.mark.parametrize('mode',['failure','empty','paused','channel_lost'])
-def test_bootstrap_does_not_invent_cursor_or_fetch_unusable_rule(bootstrap,app,mode):
+def test_bootstrap_does_not_invent_cursor_or_fetch_unusable_rule(bootstrap,app,mode,caplog):
     workspace,channel,_,rule=bootstrap
     if mode in ('paused','channel_lost'):
         with app.state.database.session_factory() as db:
@@ -86,9 +86,10 @@ def test_bootstrap_does_not_invent_cursor_or_fetch_unusable_rule(bootstrap,app,m
             db.commit()
     api=Timeline(failure=XApiError(429,'limited','') if mode=='failure' else None)
     service=CollectorService(app.state.database.session_factory,api,workspace_id=workspace)
+    assert service.compensate()==0
     if mode=='failure':
-        with pytest.raises(XApiError):service.compensate()
-    else:assert service.compensate()==0
+        assert 'reason=rate_limited' in caplog.text
+        assert service.compensate()==0 and len(api.calls)==1
     assert bool(api.calls)==(mode in ('empty','failure'))
     with app.state.database.session_factory() as db:
         assert db.scalar(select(WorkspaceXSource)).last_seen_post_id is None
@@ -199,7 +200,7 @@ def test_multiple_new_sources_bootstrap_independently_and_do_not_duplicate(boots
     with app.state.database.session_factory() as db:assert db.scalar(select(func.count()).select_from(DeliveryTask))==2
 
 
-def test_interrupted_bootstrap_keeps_activation_filter_on_since_id_retry(bootstrap,client,app):
+def test_interrupted_bootstrap_keeps_activation_filter_on_since_id_retry(bootstrap,client,app,caplog):
     workspace,_,source,_=bootstrap
     channel=create_channel(client,workspace,-100992102)
     rule=create_rule(client,workspace,channel['id'],source['id'])
@@ -214,14 +215,20 @@ def test_interrupted_bootstrap_keeps_activation_filter_on_since_id_retry(bootstr
         if item.data['id']=='101':raise RuntimeError('synthetic process interruption')
         return original(db,item,**kwargs)
     service._posts.persist=interrupted
-    with pytest.raises(RuntimeError):service.compensate()
+    assert service.compensate()==2
+    assert 'reason=persist_failed' in caplog.text
+    assert 'synthetic process interruption' not in caplog.text
     with app.state.database.session_factory() as db:
         assert db.scalar(select(WorkspaceXSource)).last_seen_post_id=='100'
+        assert set(db.scalars(select(XPost.x_post_id)))=={'100','102'}
     retry_api=Timeline(api.posts[1:])
     retry=CollectorService(app.state.database.session_factory,retry_api,workspace_id=workspace)
-    assert retry.compensate()==2
+    assert retry.compensate()==1
     assert retry_api.calls[0][1]['since_id']=='100'
     with app.state.database.session_factory() as db:
+        assert set(db.scalars(select(XPost.x_post_id)))=={'100','101','102'}
+        assert db.scalar(select(WorkspaceXSource)).last_seen_post_id=='102'
+        assert db.scalar(select(func.count()).select_from(DeliveryTask))==4
         tasks=list(db.scalars(select(DeliveryTask).where(DeliveryTask.channel_id==channel['id'])))
         assert len(tasks)==1 and tasks[0].post.x_post_id=='102'
 

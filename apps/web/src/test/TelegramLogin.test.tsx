@@ -29,6 +29,16 @@ afterEach(() => {
 })
 
 describe('Telegram browser login', () => {
+  it('本机体验跳过 Telegram 登录、登录方式查询和外部脚本', async () => {
+    const fetch = installFetch()
+    vi.stubEnv('VITE_LOCAL_PREVIEW', 'true')
+    window.history.replaceState(null, '', '/#tgWebAppData=synthetic')
+    mount()
+    expect(await screen.findByRole('button', { name: '进入本机体验' })).toBeEnabled()
+    expect(screen.getAllByRole('button')).toHaveLength(1)
+    expect(document.querySelector('script[src*="telegram.org"]')).toBeNull()
+    expect(fetch.mock.calls.every(([path]) => String(path).endsWith('/auth/me'))).toBe(true)
+  })
   it('shows ordinary browser login without loading external SDK', async () => {
     installFetch()
     mount()

@@ -47,7 +47,7 @@ def test_once_per_episode_recovery_and_recurrence(scenario):
     s.service.run_once()
     assert len(s.calls) == 2
     assert {call['chat_id'] for call in s.calls} == {11, 22}
-    assert s.calls[0]['reply_markup']['inline_keyboard'][0][0]['url'] == 'https://example.test/base/admin'
+    assert s.calls[0]['reply_markup']['inline_keyboard'][0][0]['callback_data'].startswith('notice:')
     assert 'SafeTitle' in s.calls[0]['text']
     original = s.evaluation['items']
     s.evaluation['items'], s.evaluation['checks']['queue'] = [], 'ok'
@@ -160,9 +160,9 @@ def test_disabled_and_invalid_configuration_no_scan_or_send(scenario):
     s = scenario
     s.service.enabled = False
     assert s.service.run_once()['status'] == 'disabled'
-    s.service.enabled, s.service.panel_url = True, None
-    assert s.service.run_once()['status'] == 'disabled'
     assert not records(s)
+    s.service.enabled = True
+    assert s.service.run_once()['processed'] == 2
     assert panel_url('http://example.test') is None
     assert panel_url('https://user:secret@example.test') is None
 
@@ -232,7 +232,7 @@ def test_configuration_status():
     settings = SimpleNamespace(channel_alerts_enabled=False, operational_alerts_enabled=True, telegram_bot_token=None, telegram_web_app_url=None, alert_recipient_ids=())
     assert configuration_status(settings) == 'missing_bot'
     settings.telegram_bot_token = 'synthetic'
-    assert configuration_status(settings) == 'missing_url'
+    assert configuration_status(settings) == 'missing_recipients'
     settings.telegram_web_app_url = 'https://example.test'
     assert configuration_status(settings) == 'missing_recipients'
     settings.alert_recipient_ids = (11,)
@@ -248,9 +248,10 @@ def test_invalid_response_uncertain(scenario):
 def test_full_evaluator_includes_channels_beyond_api_limit(client, app, settings):
     from apps.alerts import operational_alerts
     from apps.api.app.db import DeliveryTask, DeliveryTaskStatus, TelegramChannel, ChannelStatus
+    from apps.api.app.db import Subscription, SubscriptionStatus
     from apps.api.tests.test_delivery_pagination import seed_history
     from apps.api.tests.test_telemetry import monitor
-    workspace, channel, _, rule = seed_history(client, app, settings, 25)
+    workspace, channel, source, rule = seed_history(client, app, settings, 25)
     telemetry, clock = monitor()
     with app.state.database.session_factory() as db:
         for index, task in enumerate(db.scalars(select(DeliveryTask)).all()):
@@ -258,6 +259,12 @@ def test_full_evaluator_includes_channels_beyond_api_limit(client, app, settings
             db.add(target)
             db.flush()
             task.channel_id, task.status = target.id, DeliveryTaskStatus.queued
+            # Each alert must refer to a real, active rule in that channel.
+            subscription = Subscription(workspace_id=workspace, channel_id=target.id,
+                                        x_source_id=source["id"], status=SubscriptionStatus.active)
+            db.add(subscription)
+            db.flush()
+            task.subscription_id = subscription.id
             task.created_at = clock[0] - timedelta(minutes=6)
         db.commit()
         public = operational_alerts(db, telemetry.snapshot())

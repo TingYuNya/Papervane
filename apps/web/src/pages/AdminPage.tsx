@@ -59,6 +59,7 @@ const auditLabels: Record<string, string> = {
   'platform.admin.granted': '授予平台管理员权限',
   'platform.admin.revoked': '撤销平台管理员权限',
   'auth.demo.login': '演示登录',
+  'auth.telegram.joined': '首次使用 · 频道和群聊验证通过',
   'auth.telegram_mini_app.login': 'Telegram 登录',
   'auth.logout': '退出登录',
   'channel.create_pending_verification': '登记待验证频道',

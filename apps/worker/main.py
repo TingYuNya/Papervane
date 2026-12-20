@@ -14,6 +14,7 @@ from apps.api.app.db import Database
 from apps.bot.telegram_api import TelegramApi
 from apps.collector.enqueue import DeliveryTaskEnqueuer
 from apps.delivery_queue import DeliveryQueueError, RedisDeliveryQueue, RedisDeliveryQueueConsumer
+from apps.runtime_guard import log_skip
 from apps.telemetry import Telemetry
 
 from .service import DeliveryWorkerService
@@ -43,6 +44,7 @@ def main() -> None:
         queue,
         TelegramApi(settings.telegram_bot_token, credential_observer=CredentialObserver(database.session_factory, "telegram", settings.telegram_bot_token), timeout_seconds=settings.delivery_worker_telegram_timeout_seconds),
         managed_channel_alerts=settings.channel_alerts_enabled and configuration_status(settings) == "ready",
+        bot_username=settings.telegram_bot_username,
         metrics=metrics,
         media_cache=MediaCache(
             settings.media_cache_dir,
@@ -53,6 +55,7 @@ def main() -> None:
         enqueuer=DeliveryTaskEnqueuer(database.session_factory, producer, logger=logger),
         max_attempts=settings.delivery_worker_max_attempts,
         retry_base_seconds=settings.delivery_worker_retry_base_seconds,
+        delivery_task_timeout_seconds=settings.delivery_task_timeout_seconds,
         logger=logger,
     )
     running = True
@@ -66,17 +69,23 @@ def main() -> None:
     telemetry = Telemetry(settings.redis_url, stream_name=settings.delivery_queue_stream, group_name=settings.delivery_worker_group)
     telemetry.start_worker()
     try:
-        service.initialize()
-        logger.info("delivery-worker started consumer=%s", settings.delivery_worker_consumer_name or socket.gethostname())
+        initialized = False
         while running:
             try:
+                if not initialized:
+                    service.initialize()
+                    initialized = True
+                    logger.info("delivery-worker ready")
                 telemetry.phase('polling')
                 result = service.run_once(
                     count=settings.delivery_worker_batch_size,
                     block_ms=settings.delivery_worker_block_ms,
                     reclaim_idle_ms=settings.delivery_worker_reclaim_idle_ms,
                 )
-                telemetry.worker_cycle_completed()
+                if getattr(result, "ack_deferred", False):
+                    telemetry.worker_queue_error()
+                else:
+                    telemetry.worker_cycle_completed()
                 if result.processed:
                     logger.info(
                         "delivery-worker cycle processed=%s sent=%s retried=%s uncertain=%s failed=%s skipped=%s",
@@ -88,8 +97,12 @@ def main() -> None:
                         result.skipped,
                     )
             except DeliveryQueueError:
+                initialized = False
                 telemetry.worker_queue_error()
-                logger.exception("delivery-worker queue cycle failed")
+                log_skip(logger, "worker.cycle", "queue_error")
+                time.sleep(3)
+            except Exception:
+                log_skip(logger, "worker.cycle", "cycle_failed")
                 time.sleep(3)
     finally:
         telemetry.close()

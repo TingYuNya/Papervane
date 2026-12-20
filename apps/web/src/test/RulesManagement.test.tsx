@@ -40,7 +40,7 @@ it('编辑保留固定来源目标，失败保留输入并成功发送仅过滤�
   await user.click(within(dialog).getByRole('button', { name: '保存转发内容' }))
   await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
   const patch = mock.mock.calls.filter(([, init]) => init?.method === 'PATCH').at(-1)?.[1]
-  expect(JSON.parse(String(patch?.body))).toEqual({ include_originals: true, include_quotes: true, include_replies: true, include_reposts: false, include_images: true, require_image: false })
+  expect(JSON.parse(String(patch?.body))).toEqual({ include_originals: true, include_quotes: true, include_replies: true, include_reposts: false, include_images: true, require_image: false, require_video: false })
 })
 
 it('禁止关闭全部帖子类型，不发请求；取消恢复编辑按钮焦点', async () => {

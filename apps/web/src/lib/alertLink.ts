@@ -10,12 +10,17 @@ export function parseAlertLink(path: string) {
 }
 export function rememberAlertLogin(path: string) {
   const target = parseAlertLink(path)
-  if (target) window.sessionStorage.setItem(key, JSON.stringify({ path: target.path, expires: Date.now() + 15 * 60_000 }))
+  try {
+    if (target) window.sessionStorage.setItem(key, JSON.stringify({ path: target.path, expires: Date.now() + 15 * 60_000 }))
+    else window.sessionStorage.removeItem(key)
+  } catch {
+    // A restricted browser can log in without a saved return address.
+  }
 }
 export function consumeAlertLogin(): string | null {
-  const raw = window.sessionStorage.getItem(key)
-  window.sessionStorage.removeItem(key)
   try {
+    const raw = window.sessionStorage.getItem(key)
+    window.sessionStorage.removeItem(key)
     const value = JSON.parse(raw ?? 'null')
     return value && typeof value.path === 'string' && typeof value.expires === 'number' && value.expires > Date.now() ? parseAlertLink(value.path)?.path ?? null : null
   } catch { return null }

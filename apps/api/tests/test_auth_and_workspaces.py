@@ -140,14 +140,14 @@ def test_session_cookie_security_and_ttl_follow_configuration(tmp_path) -> None:
         app_env="development",
         demo_auth_enabled=True,
         database_url=f"sqlite:///{tmp_path / 'secure-cookie.db'}",
-        cors_origins="https://app.example",
+        cors_origins="https://localhost",
         session_cookie_secure=True,
         session_cookie_samesite="strict",
         session_ttl_seconds=1234,
     )
     app = create_app(settings)
     Base.metadata.create_all(app.state.database.engine)
-    with TestClient(app, base_url="https://app.example", headers={"Origin": "https://app.example"}) as local_client:
+    with TestClient(app, base_url="https://localhost", headers={"Origin": "https://localhost"}) as local_client:
         response = local_client.post("/api/v1/auth/demo")
         cookie = response.headers["set-cookie"]
         assert response.status_code == 200

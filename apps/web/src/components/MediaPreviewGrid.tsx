@@ -34,6 +34,7 @@ function isMotionMedia(type: string): boolean {
 }
 
 function resolvePreviewSource(item: MediaPreviewItem): string | null {
+  if (import.meta.env.VITE_LOCAL_PREVIEW === 'true') return null
   return (
     safeTwimgMediaUrl(item.preview_url) ||
     (item.type === 'photo' || item.type === 'animation' || item.type === 'animated_gif'
@@ -242,6 +243,9 @@ export function MediaPreviewGrid({
 
   return (
     <>
+      {slides.length > 0 && (
+        <p className="form-note">缩略图由 X 提供，加载时对方可见你的网络地址。</p>
+      )}
       <div
         className="media-preview-grid"
         data-variant={variant}

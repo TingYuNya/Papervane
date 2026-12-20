@@ -14,11 +14,12 @@ from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 
-from sqlalchemy import DateTime, String, create_engine, inspect, select, text
+from sqlalchemy import DateTime, String, create_engine, func, inspect, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.sql.schema import Table
 
 from apps.api.app.db.models import Base
+from infra.deploy.backup_sqlite import copy_snapshot
 
 
 class DatabaseCopyError(RuntimeError):
@@ -67,7 +68,35 @@ def _normalize_rows(
         "web_session": "web_sessions", "telegram_channel": "telegram_channels",
         "x_source": "x_sources", "subscription": "subscriptions",
         "workspace": "workspaces", "workspace_member": "workspace_members",
+        "telegram_user": "telegram_users", "user": "telegram_users",
+        "workspace_invitation": "workspace_invitations",
+        "workspace_creation_code": "workspace_creation_codes",
+        "forward_key": "forward_keys",
+        "workspace_code_redemption": "workspace_code_redemptions",
+        "workspace_x_source": "workspace_x_sources", "workspace_x_credential": "workspaces",
+        "channel_binding_request": "channel_binding_requests", "delivery": "delivery_tasks",
     }
+    # Delegation records retain the parent ID without a database foreign key.
+    key_remap = id_remaps.get(("forward_keys", "id"), {})
+    for row in rows_by_table.get("forward_keys", []):
+        row["parent_key_id"] = key_remap.get(row["parent_key_id"], row["parent_key_id"])
+    for row in rows_by_table.get("forward_cooldowns", []):
+        # These references encode a namespace and, for a post, its attempt.
+        kind, _, owner = row["subject"].partition(":")
+        owner_table = {"user": "telegram_users", "routes": "telegram_users", "workspace": "workspaces"}.get(kind)
+        replacement = id_remaps.get((owner_table, "id"), {}).get(owner)
+        if replacement:
+            row["subject"] = f"{kind}:{replacement}"
+        kind, _, token = row["reserved_by"].partition(":")
+        if kind == "post":
+            task_id, _, attempt = token.rpartition(":")
+            replacement = id_remaps.get(("delivery_tasks", "id"), {}).get(task_id)
+            if replacement:
+                row["reserved_by"] = f"post:{replacement}:{attempt}"
+        elif kind == "trial":
+            replacement = id_remaps.get(("test_deliveries", "id"), {}).get(token)
+            if replacement:
+                row["reserved_by"] = f"trial:{replacement}"
     for row in rows_by_table.get("audit_logs", []):
         remap = id_remaps.get((audit_tables.get(row["target_type"]), "id"), {})
         row["target_id"] = remap.get(row["target_id"], row["target_id"])
@@ -80,13 +109,13 @@ def _normalize_rows(
         values = row.get("alert_recipient_user_ids")
         if isinstance(values, list):
             remap = id_remaps.get(("telegram_users", "id"), {})
-            row["alert_recipient_user_ids"] = [remap.get(value, value) for value in values if isinstance(value, str)]
+            row["alert_recipient_user_ids"] = [remap.get(value, value) if isinstance(value, str) else value for value in values]
     for row in rows_by_table.get("operational_alerts", []):
         if row["code"] == "source_invalid" and isinstance(row["detail"], dict):
             values = row["detail"].get("source_ids")
             if isinstance(values, list):
                 remap = id_remaps.get(("x_sources", "id"), {})
-                row["detail"]["source_ids"] = [remap.get(value, value) for value in values if isinstance(value, str)]
+                row["detail"]["source_ids"] = [remap.get(value, value) if isinstance(value, str) else value for value in values]
         if row["code"] in {"queue_overdue", "channel_failures", "source_invalid", "channel_permission_lost"}:
             prefix = row["code"] + ":"
             fingerprint = row["fingerprint"]
@@ -162,6 +191,15 @@ def _default_signature(value, column_type) -> str | None:
 
 def _schema(connection) -> dict:
     inspector = inspect(connection)
+    if inspector.get_view_names():
+        raise DatabaseCopyError("数据库存在非项目视图，拒绝导入")
+    if connection.dialect.name == "sqlite":
+        if connection.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE type='trigger' LIMIT 1").first():
+            raise DatabaseCopyError("数据库存在非项目触发器，拒绝导入")
+    elif connection.exec_driver_sql(
+        "SELECT 1 FROM information_schema.triggers WHERE trigger_schema = current_schema() LIMIT 1"
+    ).first():
+        raise DatabaseCopyError("数据库存在非项目触发器，拒绝导入")
     result = {}
     for name in inspector.get_table_names():
         if name == "alembic_version":
@@ -206,7 +244,11 @@ def _schema(connection) -> dict:
             }
             predicate = predicates.get(predicate, predicate)
             indexes.append((tuple(item["column_names"]), bool(item["unique"]), predicate))
-        result[name] = (columns, foreign_keys, unique, sorted(indexes))
+        checks = sorted(
+            (item["name"] or "", re.sub(r"[\s()]", "", item["sqltext"]))
+            for item in inspector.get_check_constraints(name)
+        )
+        result[name] = (columns, foreign_keys, unique, sorted(indexes), checks)
     return result
 
 
@@ -235,16 +277,11 @@ def _copy_database(source_engine: Engine, target_engine: Engine) -> tuple[dict[s
         reference_path.touch(mode=0o600)
         database = source_engine.url.database
         if database and database != ":memory:":
-            source_db = sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True)
-            try:
-                with closing(sqlite3.connect(snapshot_path)) as snapshot_db:
-                    source_db.backup(snapshot_db)
-            finally:
-                source_db.close()
+            with closing(sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True)) as source_db:
+                copy_snapshot(source_db, snapshot_path)
         else:
             with source_engine.connect() as source:
-                with closing(sqlite3.connect(snapshot_path)) as snapshot_db:
-                    source.connection.driver_connection.backup(snapshot_db)
+                copy_snapshot(source.connection.driver_connection, snapshot_path)
         snapshot = create_engine(f"sqlite:///{snapshot_path}")
         reference = create_engine(f"sqlite:///{reference_path}")
         try:
@@ -262,6 +299,8 @@ def _copy_database(source_engine: Engine, target_engine: Engine) -> tuple[dict[s
             with reference.connect() as connection:
                 expected_schema = _schema(connection)
             with snapshot.connect() as source:
+                if _schema(source) != expected_schema:
+                    raise DatabaseCopyError("源数据库快照升级后结构与目标不一致，拒绝导入")
                 if source.exec_driver_sql("PRAGMA foreign_key_check").first() is not None:
                     raise DatabaseCopyError("源数据库存在失效外键引用，拒绝导入")
                 rows_by_table = {
@@ -278,6 +317,8 @@ def _copy_database(source_engine: Engine, target_engine: Engine) -> tuple[dict[s
                 if target_engine.dialect.name == "sqlite":
                     target.exec_driver_sql("BEGIN IMMEDIATE")
                 else:
+                    target.exec_driver_sql("SET LOCAL lock_timeout = '10s'")
+                    target.exec_driver_sql("SET LOCAL statement_timeout = '300s'")
                     names = ["alembic_version", *(table.name for table in tables)]
                     quoted = ", ".join(target.dialect.identifier_preparer.quote(name) for name in names)
                     target.exec_driver_sql(f"LOCK TABLE {quoted} IN ACCESS EXCLUSIVE MODE")
@@ -285,7 +326,7 @@ def _copy_database(source_engine: Engine, target_engine: Engine) -> tuple[dict[s
                     if _revision(target) != head or _schema(target) != expected_schema:
                         raise DatabaseCopyError("目标数据库结构不是当前 head；请先执行 Alembic upgrade head")
                     for table in tables:
-                        existing = target.execute(select(table)).mappings().all()
+                        existing = target.execute(select(table).limit(2)).mappings().all()
                         if table.name == "alert_scan_states":
                             if [dict(row) for row in existing] != [
                                 {"id": 1, "last_scan_at": None, "last_scan_status": "never"}
@@ -300,8 +341,10 @@ def _copy_database(source_engine: Engine, target_engine: Engine) -> tuple[dict[s
                     target.execute(Base.metadata.tables["platform_policies"].delete())
                     for table in tables:
                         rows: list[Mapping[str, object]] = rows_by_table[table.name]
-                        if rows:
-                            target.execute(table.insert(), rows)
+                        for offset in range(0, len(rows), 1000):
+                            target.execute(table.insert(), rows[offset:offset + 1000])
+                        if target.scalar(select(func.count()).select_from(table)) != len(rows):
+                            raise DatabaseCopyError("导入行数核对失败")
                         counts[table.name] = len(rows)
                     target.commit()
                 except Exception:
@@ -319,7 +362,7 @@ def copy_database(source_engine: Engine, target_engine: Engine) -> dict[str, int
     except DatabaseCopyError:
         raise
     except Exception:
-        raise DatabaseCopyError("数据库导入失败；目标事务已回滚，请检查结构和数据约束") from None
+        raise DatabaseCopyError("数据库导入失败，请核对目标状态、数据库锁、结构和数据约束") from None
     if normalized:
         print(f"迁移时规范化了 {normalized} 个超长内部 ID")
     return counts
@@ -335,9 +378,11 @@ def main() -> None:
 
     source_engine = target_engine = None
     try:
-        source_engine = create_engine(source_url)
-        target_engine = create_engine(target_url)
+        source_engine = create_engine(source_url, hide_parameters=True)
+        target_engine = create_engine(target_url, hide_parameters=True)
         counts = copy_database(source_engine, target_engine)
+    except DatabaseCopyError as exc:
+        raise SystemExit(str(exc)) from None
     except Exception:
         raise SystemExit("数据库导入失败；请检查数据库版本、结构、空库状态和数据约束") from None
     finally:

@@ -1,6 +1,7 @@
 .env*
 !.env.example
 !.env.ip.example
+.archive-data/
 .venv/
 __pycache__/
 *.py[cod]
@@ -28,3 +29,29 @@ docker-compose.override.yml
 
 /backups/
 *.dump
+/import/
+*.db.*
+*.sqlite*
+*.session*
+*.pem
+*.key
+*.p12
+*.rdb
+*.aof
+.cache/
+.venv*/
+.ruff_cache/
+.mypy_cache/
+logs/
+*.log.*
+*.bak
+*.sql
+*.tar*
+*.zip
+.local/
+.run/
+*.env
+*.env.*
+!/.env.example
+!/.env.ip.example
+!/.env.archive.example
