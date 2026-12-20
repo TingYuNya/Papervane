@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 
 from alembic import command
@@ -5,7 +6,7 @@ from alembic.config import Config
 from sqlalchemy import create_engine, inspect, text
 
 
-def test_initial_migration_upgrades_temporary_sqlite_database(tmp_path: Path, monkeypatch) -> None:
+def test_initial_migration_upgrades_temporary_sqlite_database(tmp_path: Path, monkeypatch, caplog) -> None:
     database_path = tmp_path / "migration.db"
     database_url = f"sqlite:///{database_path}"
     monkeypatch.setenv("DATABASE_URL", database_url)
@@ -14,8 +15,11 @@ def test_initial_migration_upgrades_temporary_sqlite_database(tmp_path: Path, mo
 
     get_settings.cache_clear()
     config = Config("alembic.ini")
+    activity = logging.getLogger("papervane.migration_probe")
     command.upgrade(config, "head")
 
+    activity.warning("after_upgrade")
+    assert "after_upgrade" in caplog.text
     inspector = inspect(create_engine(database_url))
     tables = set(inspector.get_table_names())
     assert {
@@ -42,6 +46,8 @@ def test_initial_migration_upgrades_temporary_sqlite_database(tmp_path: Path, mo
         "data_deletion_requests",
         "platform_policies",
         "x_request_days",
+        "forward_keys",
+        "forward_cooldowns",
     } <= tables
     delivery_columns = {column["name"] for column in inspector.get_columns("delivery_tasks")}
     assert {
@@ -152,6 +158,8 @@ def test_media_url_migration_preserves_all_legacy_post_values_and_unknown_metada
         assert connection.execute(text('SELECT media_short_urls FROM x_posts')).scalar_one() is None
     command.upgrade(config, 'head')
     command.downgrade(config, '20261016_0018')
+    assert {"forward_keys", "forward_cooldowns"}.isdisjoint(inspect(engine).get_table_names())
+    assert "capture_required" not in {col["name"] for col in inspect(engine).get_columns("x_posts")}
     with engine.connect() as connection:
         assert connection.execute(text('SELECT '+','.join(columns)+' FROM x_posts')).all() == before
     engine.dispose()

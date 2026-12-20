@@ -369,7 +369,7 @@ describe('前端安全纵深防线 (#26 M4/L2 与第 2 波安全红线)', () => 
       </MemoryRouter>,
     )
 
-    expect(await screen.findByText('当前采集模式：免推特 API 采集')).toBeInTheDocument()
+    expect(await screen.findByText('采集模式未确认，请联系管理员核对配置。')).toBeInTheDocument()
     fireEvent.click(screen.getByText('官方 X API 凭证'))
     const tokenInput = screen.getByLabelText('Bearer Token（可选）')
     expect(tokenInput).toHaveAttribute('type', 'password')
@@ -398,7 +398,7 @@ describe('前端安全纵深防线 (#26 M4/L2 与第 2 波安全红线)', () => 
     )
 
     expect(await screen.findByText(`空间「${xssName}」`)).toBeInTheDocument()
-    expect(await screen.findByText('当前采集模式：免推特 API 采集')).toBeInTheDocument()
+    expect(await screen.findByText('采集模式未确认，请联系管理员核对配置。')).toBeInTheDocument()
     expect(container.querySelector('script')).toBeNull()
   })
 

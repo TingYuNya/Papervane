@@ -295,7 +295,7 @@ describe('免推特 API 模式与官方 API 兼容体验', () => {
       </MemoryRouter>,
     )
 
-    expect(await screen.findByText(/未配置凭证也可正常添加账号和自动转发；仅当你想使用自己的官方 X API 凭证时才需填写/)).toBeInTheDocument()
+    expect(await screen.findByText(/无需填写凭证。当前固定使用公开来源，保存凭证不会切换到官方 X API/)).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: '采集方式' })).toBeInTheDocument()
     expect(screen.getByText('免推特 API 采集')).toBeInTheDocument()
     expect(screen.getByText('已启用')).toBeInTheDocument()
@@ -329,6 +329,7 @@ describe('免推特 API 模式与官方 API 兼容体验', () => {
       </MemoryRouter>,
     )
 
+    expect(await screen.findByText(/保存有效凭证后会优先使用官方 X API，可能产生费用/)).toBeVisible()
     fireEvent.click(await screen.findByRole('button', { name: '移除凭证…' }))
     const dialog = screen.getByRole('dialog')
     expect(dialog).toHaveTextContent(/回退.*免推特 API 采集模式/)

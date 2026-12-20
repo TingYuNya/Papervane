@@ -6,10 +6,12 @@ from email.parser import BytesParser
 from email.policy import default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
+from urllib.error import HTTPError
 
 import pytest
 
-from apps.bot.telegram_api import TelegramApi, TelegramApiError, TelegramUpload
+from apps.bot.telegram_api import TelegramApi, TelegramApiError, TelegramPreflightError, TelegramPreflightTimeout, TelegramUpload
+from apps.runtime_guard import OperationTimeout
 
 
 def upload(data=b"image", filename="photo.jpg", content_type="image/jpeg"):
@@ -85,6 +87,7 @@ def test_invalid_sizes_are_safe_and_do_not_send(monkeypatch, size):
     with pytest.raises(TelegramApiError) as caught:
         TelegramApi("private-token").call("sendPhoto", photo=TelegramUpload(io.BytesIO(b"image"), "photo.jpg", "image/jpeg", size))
     assert caught.value.error_code is None
+    assert isinstance(caught.value, TelegramPreflightError)
     assert not requests
     assert "private-token" not in str(caught.value)
 
@@ -199,3 +202,89 @@ def test_partial_reads_complete_and_reused_file_is_rewound(monkeypatch):
     fields = parts(request, body)
     assert fields["upload_0"].get_payload(decode=True) == b"image"
     assert fields["upload_1"].get_payload(decode=True) == b"image"
+
+
+@pytest.mark.parametrize("http,body,expected", [
+    (502, {"ok": False, "error_code": 429}, 502),
+    (503, {"ok": False, "error_code": 400}, 503),
+    (400, {"ok": False, "error_code": 429}, None),
+    (400, {"ok": True, "result": {"message_id": 1}}, None),
+    (200, {"ok": False, "error_code": "429"}, None),
+    (200, {"error_code": 400}, None),
+    (200, {"ok": False, "error_code": 400, "result": {"message_id": 1}}, None),
+    (200, {"ok": 1, "result": 1}, None),
+])
+def test_untrusted_error_body_never_authorizes_fallback_or_retry(monkeypatch, http, body, expected):
+    def respond(*args, **kwargs):
+        response = io.BytesIO(json.dumps(body).encode())
+        if http != 200:
+            raise HTTPError("https://example.invalid", http, "gateway", {}, response)
+        return response
+
+    monkeypatch.setattr("apps.bot.telegram_api.urlopen", respond)
+    with pytest.raises(TelegramApiError) as caught:
+        TelegramApi("test").call("sendPhoto", photo=upload())
+    assert caught.value.error_code == expected
+
+
+@pytest.mark.parametrize("value,expected", [(0, None), (-1, None), (True, None), ("60", None),
+                                            (10**40, None), (60, 60)])
+def test_rate_limit_and_body_sanitization(monkeypatch, value, expected):
+    def fail(*args, **kwargs):
+        body = {"ok": False, "error_code": 429, "description": "sensitive-response",
+                "parameters": {"retry_after": value}}
+        raise HTTPError("https://example.invalid", 429, "sensitive-transport", {}, io.BytesIO(json.dumps(body).encode()))
+
+    monkeypatch.setattr("apps.bot.telegram_api.urlopen", fail)
+    with pytest.raises(TelegramApiError) as caught:
+        TelegramApi("test").call("sendMessage", text="hello")
+    assert caught.value.error_code == 429 and caught.value.retry_after == expected
+    assert "sensitive-" not in "".join(traceback.format_exception(caught.value))
+
+
+def test_short_budget_excludes_long_poll_and_file_upload(monkeypatch):
+    budgets = []
+
+    def respond(request, timeout):
+        budgets.append(timeout)
+        return io.BytesIO(b'{"ok":true,"result":42}')
+
+    monkeypatch.setattr("apps.bot.telegram_api.urlopen", respond)
+    api = TelegramApi("test", timeout_seconds=35, short_timeout_seconds=8)
+    api.call("getMe")
+    api.call("getUpdates")
+    api.call("sendPhoto", photo=upload())
+    assert budgets == [8, 35, 35]
+
+
+def test_short_request_timeout_preserves_the_telegram_api_contract(monkeypatch):
+    def stall(*args, **kwargs):
+        from apps.runtime_guard import remaining_timeout
+        assert 0 < remaining_timeout(30) <= 8
+        raise OperationTimeout("sensitive")
+
+    monkeypatch.setattr("apps.bot.telegram_api.urlopen", stall)
+    with pytest.raises(TelegramApiError) as caught:
+        TelegramApi("test", short_timeout_seconds=8).call("getMe")
+    assert caught.value.error_code is None and caught.value.description == "network_unavailable"
+
+
+def test_upload_timeout_before_and_after_first_request_are_distinct(monkeypatch):
+    requests = []
+
+    def expire():
+        raise OperationTimeout()
+
+    def respond(request, timeout):
+        requests.append(request)
+        monkeypatch.setattr("apps.bot.telegram_api.check_deadline", expire)
+        bytes().join(request.data)
+
+    monkeypatch.setattr("apps.bot.telegram_api.urlopen", respond)
+    api = TelegramApi("test")
+    with pytest.raises(OperationTimeout) as during:
+        api.call("sendPhoto", photo=upload())
+    assert type(during.value) is OperationTimeout
+    with pytest.raises(TelegramPreflightTimeout):
+        api.call("sendPhoto", photo=upload())
+    assert len(requests) == 1

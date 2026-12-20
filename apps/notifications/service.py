@@ -1,15 +1,15 @@
 """One-shot private notifications; ambiguous network outcomes are never retried."""
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlsplit, urlunsplit, urlencode
-import re
+from urllib.parse import urlsplit, urlunsplit
 
 from sqlalchemy import select, update
 
 from apps.alerts import _collector_poll_window, _collector_polling_healthy, operational_alerts
-from apps.credential_health import AUTH_CODES, credential_snapshot, fingerprint
-from apps.channel_alerts import CHANNEL_ALERT_CODES, alert_channel_id, channel_recipients
+from apps.credential_health import AUTH_CODES, credential_snapshot, fingerprint, workspace_x_credential_status
+from apps.channel_alerts import CHANNEL_ALERT_CODES, alert_channel_id, channel_notice_scope, channel_recipients
 from apps.api.app.db import AlertNotification, AlertScanState, OperationalAlert, TelegramUser, TelegramChannel, ChannelStatus, Subscription, WorkspaceXSource, WorkspaceSourceStatus, XSource, XSourceStatus
 from apps.bot.telegram_api import TelegramApiError
+from apps.bot.console_ui import clean
 
 
 LABELS = {
@@ -39,8 +39,6 @@ def configuration_status(settings):
         return 'disabled'
     if not settings.telegram_bot_token:
         return 'missing_bot'
-    if not panel_url(settings.telegram_web_app_url):
-        return 'missing_url'
     if not settings.alert_recipient_ids and not settings.channel_alerts_enabled:
         return 'missing_recipients'
     return 'ready'
@@ -55,7 +53,6 @@ class AlertNotificationService:
         self.enabled = enabled
         self.channel_alerts_enabled = channel_alerts_enabled
         self.recipient_ids = tuple(value for value in set(recipient_ids) if type(value) is int and value > 0)
-        self.panel_url = panel_url(web_app_url)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.batch_size = batch_size
         self.should_stop = should_stop or (lambda: False)
@@ -79,17 +76,7 @@ class AlertNotificationService:
             chosen = channel.alert_recipient_user_ids if channel else []
             users.update({user.id: user for user in channel_recipients(db, channel_id)
                           if chosen is None or user.id in chosen})
-        return list(users.values())
-
-    def _destination(self, db, alert, user):
-        channel_id = alert_channel_id(alert)
-        if self.channel_alerts_enabled and channel_id and user.id in {item.id for item in channel_recipients(db, channel_id)}:
-            channel = db.get(TelegramChannel, channel_id)
-            ids = (channel.workspace_id, channel.id, alert.id)
-            if not all(re.fullmatch(r'[A-Za-z0-9_-]{1,36}', value) for value in ids):
-                return self.panel_url.rsplit('/admin', 1)[0] + '/channels'
-            return self.panel_url.rsplit('/admin', 1)[0] + '/alerts?' + urlencode(dict(zip(('workspace', 'channel', 'event'), ids)))
-        return self.panel_url
+        return [user for user in users.values() if user.telegram_id > 0]
 
     def _enqueue(self, db, alert, phase, recipients, now):
         for user in recipients:
@@ -97,7 +84,9 @@ class AlertNotificationService:
             if exists is None:
                 db.add(AlertNotification(alert_id=alert.id, episode=alert.episode, phase=phase, recipient_user_id=user.id, status='pending', resolution=alert.resolution, created_at=now))
 
-    def _credential_fingerprint(self, code):
+    def _credential_fingerprint(self, db, code, workspace_id=None):
+        if workspace_id and code == 'x_authentication_rejected':
+            return workspace_x_credential_status(db, workspace_id)[0]
         provider = AUTH_CODES[code]
         token = (self.credential_settings.x_api_bearer_token if provider == 'x'
                  else self.credential_settings.telegram_bot_token)
@@ -107,7 +96,14 @@ class AlertNotificationService:
         if alert.code in AUTH_CODES:
             if self.credential_settings is None:
                 return None
-            if alert.detail.get('credential_fingerprint') != self._credential_fingerprint(alert.code):
+            workspace_id = alert.detail.get('workspace_id')
+            if workspace_id and alert.code == 'x_authentication_rejected':
+                current, state = workspace_x_credential_status(db, workspace_id)
+                if (self.credential_settings.x_collector_provider not in {'auto', 'x_api'}
+                        or not current or alert.detail.get('credential_fingerprint') != current):
+                    return 'not_required'
+                return 'condition_cleared' if state == 'healthy' else None
+            if alert.detail.get('credential_fingerprint') != self._credential_fingerprint(db, alert.code):
                 return 'not_required'
             item = next(item for item in credential_snapshot(db, self.credential_settings)['items']
                         if item['provider'] == AUTH_CODES[alert.code])
@@ -156,7 +152,7 @@ class AlertNotificationService:
         return None
 
     def run_once(self):
-        if not (self.enabled and self.api and self.panel_url and (self.recipient_ids or self.channel_alerts_enabled)):
+        if not (self.enabled and self.api and (self.recipient_ids or self.channel_alerts_enabled)):
             return {'status': 'disabled', 'processed': 0}
         with self.session_factory() as db:
             self._lock(db)
@@ -179,6 +175,8 @@ class AlertNotificationService:
                 if item['code'] in ('source_invalid', 'channel_permission_lost') and not self.channel_alerts_enabled:
                     continue
                 key = item['code'] + ':' + item.get('channel_id', 'global')
+                if item['code'] == 'x_authentication_rejected' and item.get('workspace_id'):
+                    key = item['code'] + ':workspace:' + item['workspace_id']
                 current.setdefault(key, item)
             alerts = {item.fingerprint: item for item in db.scalars(select(OperationalAlert)).all()}
             for key, item in current.items():
@@ -187,7 +185,9 @@ class AlertNotificationService:
                     alert = OperationalAlert(fingerprint=key, code=item['code'], episode=1, active=True, detail={}, first_observed_at=now, last_observed_at=now)
                     db.add(alert)
                     db.flush()
-                elif alert.code in AUTH_CODES and self.credential_settings is not None and alert.detail.get('credential_fingerprint') != self._credential_fingerprint(alert.code):
+                elif (alert.code in AUTH_CODES and self.credential_settings is not None
+                      and alert.detail.get('credential_fingerprint') !=
+                      self._credential_fingerprint(db, alert.code, item.get('workspace_id'))):
                     alert.episode += 1
                     alert.first_observed_at = now
                 elif not alert.active:
@@ -196,9 +196,10 @@ class AlertNotificationService:
                 alert.active, alert.resolution, alert.resolved_at = True, None, None
                 alert.last_observed_at = now
                 alert.channel_title = ''.join(c for c in item.get('channel_title', '') if c.isprintable())[:120] or None
-                alert.detail = {key: item[key] for key in ('since', 'count', 'source_ids') if key in item}
+                alert.detail = {key: item[key] for key in ('since', 'count', 'source_ids', 'workspace_id') if key in item}
                 if alert.code in AUTH_CODES and self.credential_settings is not None:
-                    alert.detail = {**alert.detail, 'credential_fingerprint': self._credential_fingerprint(alert.code)}
+                    alert.detail = {**alert.detail, 'credential_fingerprint':
+                                    self._credential_fingerprint(db, alert.code, item.get('workspace_id'))}
                 self._enqueue(db, alert, 'firing', self._recipients(db, alert), now)
             for key, alert in alerts.items():
                 if alert.code in ("source_invalid", "channel_permission_lost") and not self.channel_alerts_enabled:
@@ -235,9 +236,11 @@ class AlertNotificationService:
             alert = db.get(OperationalAlert, item.alert_id)
             user = db.get(TelegramUser, item.recipient_user_id)
             now = self.clock()
-            valid = (self.enabled and self.api and self.panel_url and user and alert and user.id in {recipient.id for recipient in self._recipients(db, alert)} and alert.episode == item.episode and alert.active == (item.phase == 'firing'))
+            valid = (self.enabled and self.api and user and alert and user.id in {recipient.id for recipient in self._recipients(db, alert)} and alert.episode == item.episode and alert.active == (item.phase == 'firing'))
             if valid and alert.code in AUTH_CODES:
-                valid = self.credential_settings is not None and alert.detail.get('credential_fingerprint') == self._credential_fingerprint(alert.code)
+                valid = (self.credential_settings is not None
+                         and alert.detail.get('credential_fingerprint') == self._credential_fingerprint(
+                             db, alert.code, alert.detail.get('workspace_id')))
             if valid and item.phase == 'resolved':
                 firing = db.scalar(select(AlertNotification).where(
                     AlertNotification.alert_id == item.alert_id,
@@ -252,13 +255,21 @@ class AlertNotificationService:
                 db.commit()
                 return
             item.status, item.started_at = 'sending', now
-            text = self._text(alert, item)
+            # Only channel managers get channel-specific instructions. The same
+            # button opens platform monitoring for platform-only recipients.
+            scope = None
+            channel_id = alert_channel_id(alert)
+            if channel_id and channel_recipients(db, channel_id, only_user_id=user.id):
+                channel = db.get(TelegramChannel, channel_id)
+                if channel:
+                    scope = channel_notice_scope(channel)
+            text = self._text(alert, item, scope=scope)
             chat_id = user.telegram_id
-            destination = self._destination(db, alert, user)
+            destination = "notice:" + item.id
             db.commit()
         outcome, error, message_id = 'sent', None, None
         try:
-            result = self.api.call('sendMessage', chat_id=chat_id, text=text, reply_markup={'inline_keyboard': [[{'text': '在面板中处理', 'url': destination}]]}, link_preview_options={'is_disabled': True})
+            result = self.api.call('sendMessage', chat_id=chat_id, text=text, protect_content=True, reply_markup={'inline_keyboard': [[{'text': '查看当前状态', 'callback_data': destination}]]}, link_preview_options={'is_disabled': True})
             message_id = result.get('message_id') if isinstance(result, dict) else None
             if type(message_id) is not int or message_id <= 0:
                 outcome, error, message_id = 'uncertain', 'invalid_send_response', None
@@ -279,14 +290,24 @@ class AlertNotificationService:
             db.commit()
 
     @staticmethod
-    def _text(alert, item):
+    def _text(alert, item, *, scope=None):
         heading = '运营告警' if item.phase == 'firing' else '告警条件解除'
-        detail = '请在面板中核查当前状态。'
+        label = LABELS.get(alert.code, '运营状态异常')
+        detail = '请点下方按钮核查当前状态。'
         if item.phase == 'resolved':
             detail = '监控条件不再适用。' if item.resolution == 'not_required' else '当前已不再满足触发条件。'
+            if alert.code == 'channel_permission_lost':
+                label = '频道发布权限'
+                if item.resolution == 'condition_cleared':
+                    label = '机器人的频道发布权限已恢复'
+                    detail = '规则不会自动恢复。'
+                    if scope:
+                        detail += '请点「查看当前状态」→「检查规则」，核对后再启用。'
             if alert.code in ('queue_overdue', 'channel_failures'):
                 detail += '不代表历史任务成功。'
             if alert.code.startswith('worker_'):
                 detail += '仅描述当前观测的 Worker 整体状态。'
-        channel = f'\n频道：{alert.channel_title}' if alert.channel_title else ''
-        return f'{heading}\n{LABELS.get(alert.code, '运营状态异常')}\n{detail}{channel}\n事件：{alert.id} / {item.episode}'
+        if not scope and alert.channel_title:
+            scope = f'频道：{clean(alert.channel_title, 120)}'
+        lines = [heading, label, scope, detail, f'事件：{clean(alert.id, 36)} / {item.episode}']
+        return '\n'.join(line for line in lines if line)

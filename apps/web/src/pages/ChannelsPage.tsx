@@ -59,12 +59,16 @@ function getChannelStatusDisplay(channel: TelegramChannel): {
 
 export function ChannelsPage({
   workspaceId,
+  workspaceName,
   role,
+  demo = false,
   notify,
   timezone = 'Asia/Shanghai',
 }: {
   workspaceId: string
+  workspaceName?: string
   role: WorkspaceRole
+  demo?: boolean
   timezone?: string
   notify: (message: string) => void
 }) {
@@ -79,7 +83,7 @@ export function ChannelsPage({
   const [refreshing, setRefreshing] = useState(false)
   const connectParamOpen = params.get('connect') === '1' && canManage
   const [guideOpen, setGuideOpen] = useState(false)
-  const showGuide = (guideOpen || connectParamOpen) && canManage
+  const showGuide = (guideOpen || connectParamOpen) && canManage && !demo
   const [connection, setConnection] = useState<{ bot_url: string | null } | null>(null)
   const [connectionError, setConnectionError] = useState('')
   const connectButtonRef = useRef<HTMLButtonElement>(null)
@@ -226,7 +230,9 @@ export function ChannelsPage({
     )
   }
 
-  const safeBotUrl = safeExternalLinkUrl(connection?.bot_url, ['t.me'])
+  const botUrl = safeExternalLinkUrl(connection?.bot_url, ['t.me'])
+  const safeBotUrl = botUrl && /^[a-zA-Z0-9_-]{1,36}$/.test(workspaceId)
+    ? `${botUrl}?start=connect_${workspaceId}` : null
   const trimmedQuery = query.trim()
   const headerDescription =
     state === 'ready' ? (
@@ -249,8 +255,8 @@ export function ChannelsPage({
         <PageHeader
           className="channels-page-header"
           title="Telegram 频道"
-          description={headerDescription}
-          actions={
+          description={demo ? '点击模拟频道，选择「发送测试消息」体验排版。' : headerDescription}
+          actions={!demo && (
             <button
               ref={connectButtonRef}
               className="btn btn-primary channels-connect-btn"
@@ -262,7 +268,7 @@ export function ChannelsPage({
               <Icon name="add" size={16} />
               <span>连接频道</span>
             </button>
-          }
+          )}
         />
 
         <section className="channels-toolbar" aria-label="筛选频道">
@@ -308,9 +314,9 @@ export function ChannelsPage({
           <ResourceEmpty
             icon="channel"
             title="还没有连接频道"
-            description="在 Telegram 私聊 Bot 发送 /connect，选择你管理的频道即可完成绑定。"
+            description={demo ? '重启本机体验即可恢复模拟频道。' : canManage ? '在 Bot 私聊点「频道管理」→「绑定频道」，选择你管理的频道。' : '请联系本空间的管理员或所有者连接频道。'}
             action={
-              canManage ? (
+              canManage && !demo ? (
                 <button className="btn btn-primary" type="button" onClick={() => setGuideOpen(true)}>
                   连接频道
                 </button>
@@ -437,7 +443,7 @@ export function ChannelsPage({
           if (!nextOpen) closeGuide()
         }}
         title="在 Telegram Bot 中完成绑定"
-        description="在 Telegram 私聊 Bot 选择频道并确认发布权限，完成后刷新即可生效。"
+        description={`绑定到「${workspaceName || workspaceId}」。请核对工作空间和频道，绑定后刷新状态。`}
         size="md"
         closeLabel="关闭"
         finalFocus={connectButtonRef}
@@ -474,7 +480,7 @@ export function ChannelsPage({
           ) : (
             <p className="channel-sheet-note">
               {connection
-                ? '暂未配置公开 Bot 链接，请在已有 Bot 对话中发送 /connect。'
+                ? '暂未配置公开 Bot 链接，请在 Telegram 中打开机器人的私聊。'
                 : '正在读取 Bot 入口…'}
             </p>
           )}
@@ -484,8 +490,9 @@ export function ChannelsPage({
                 1
               </span>
               <div className="guide-step-body">
-                <strong>私聊 Bot 发送 /connect</strong>
-                <p>选择你拥有管理员权限的频道。</p>
+                <strong>私聊 Bot，选择你管理的频道</strong>
+                <p>从上方入口打开后点「开始」。也可在私聊点「频道管理」，核对空间编号后点「绑定频道」。</p>
+                <code style={{ overflowWrap: 'anywhere', userSelect: 'all' }}>空间编号 {workspaceId.slice(0, 8)}</code>
               </div>
             </li>
             <li>
@@ -494,7 +501,7 @@ export function ChannelsPage({
               </span>
               <div className="guide-step-body">
                 <strong>确认 Bot 可以发布消息</strong>
-                <p>确保 Bot 为频道管理员，并开启“发布消息”权限。</p>
+                <p>授予 Bot 管理员和发布消息权限。一个频道只能绑定到一个工作空间。</p>
               </div>
             </li>
           </ol>

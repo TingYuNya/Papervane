@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from ..auth.origin import require_allowed_origin
 from ..auth.service import add_audit_log
-from ..auth.session import WorkspaceAccess, require_workspace_member
+from ..auth.session import WorkspaceAccess, normalized_utc, require_workspace_member
 from ..config import Settings
 from ..credentials import CredentialUnavailable, encrypt_workspace_x_token
 from ..db import WorkspaceRole, WorkspaceXCredential, get_db
@@ -58,6 +58,8 @@ def credential_status(credential: WorkspaceXCredential | None, settings: Setting
 
 
 def require_manager(access: WorkspaceAccess) -> None:
+    if access.user.telegram_id <= 0:
+        raise HTTPException(403, "演示账号不能设置或更改正式采集凭据")
     if access.membership.role not in {WorkspaceRole.owner, WorkspaceRole.admin}:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="只有工作空间管理员可以管理 X API 凭证")
 
@@ -80,6 +82,8 @@ def put_x_credential(
     response: Response,
     access: WorkspaceAccess = Depends(locked_management_access),
     db: Session = Depends(get_db),
+    expected_updated_at: datetime | None = None,
+    expect_empty: bool = False,
 ) -> XCredentialStatus:
     require_manager(access)
     response.headers["Cache-Control"] = "no-store"
@@ -95,6 +99,10 @@ def put_x_credential(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="此 X API 凭证已用于其他工作空间")
 
     credential = db.get(WorkspaceXCredential, access.membership.workspace_id)
+    if (expect_empty and credential is not None) or (expected_updated_at is not None and (
+        credential is None or normalized_utc(credential.updated_at) != normalized_utc(expected_updated_at)
+    )):
+        raise HTTPException(409, "凭据已变更，请重新核对后再决定是否载入")
     action = "workspace_x_credential.rotate" if credential else "workspace_x_credential.set"
     if credential is None:
         credential = WorkspaceXCredential(workspace_id=access.membership.workspace_id, encrypted_token=ciphertext, token_fingerprint=fingerprint)
@@ -118,10 +126,15 @@ def delete_x_credential(
     response: Response,
     access: WorkspaceAccess = Depends(locked_management_access),
     db: Session = Depends(get_db),
+    expected_updated_at: datetime | None = None,
 ) -> XCredentialStatus:
     require_manager(access)
     response.headers["Cache-Control"] = "no-store"
     credential = db.get(WorkspaceXCredential, access.membership.workspace_id)
+    if expected_updated_at is not None and (
+        credential is None or normalized_utc(credential.updated_at) != normalized_utc(expected_updated_at)
+    ):
+        raise HTTPException(409, "凭据已变更，请重新查看后再决定是否移除")
     if credential is not None:
         db.delete(credential)
         add_audit_log(db, action="workspace_x_credential.delete", actor_user_id=access.user.id, workspace_id=access.membership.workspace_id, target_type="workspace_x_credential", target_id=access.membership.workspace_id)

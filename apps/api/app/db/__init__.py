@@ -1,5 +1,7 @@
 from .base import Base
 from .models import (
+    ForwardCooldown,
+    ForwardKey,
     PlatformMetricDay,
     WorkspaceMetricDay,
     ProviderCredentialState,
@@ -41,6 +43,8 @@ from .models import (
 from .session import Database, get_db
 
 __all__ = [
+    "ForwardCooldown",
+    "ForwardKey",
     "PlatformMetricDay",
     "WorkspaceMetricDay",
     "ProviderCredentialState",

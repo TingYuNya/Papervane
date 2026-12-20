@@ -1,7 +1,7 @@
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from apps.api.app.db import AuditLog, DeliveryTask, DeliveryTaskStatus, TelegramUser, Workspace, WorkspaceMember, WorkspaceRole
+from apps.api.app.db import AuditLog, DeliveryTask, DeliveryTaskStatus, TelegramUser, WorkspaceMember, WorkspaceRole
 from apps.api.tests.test_workspace_resources import login
 from apps.api.tests.test_post_pipeline import activate_pipeline, envelope, FakeQueue, FakePostApi
 from apps.api.tests.test_delivery_worker import FakeDeliveryApi, build_worker
@@ -82,8 +82,9 @@ def test_template_snapshot_drives_worker_without_changing_queued_tasks(client, a
     worker, _ = build_worker(app, api)
     assert worker.process_message(message) == DeliveryTaskStatus.sent
     assert [method for method, _ in api.calls] == ['sendMessage', 'sendMediaGroup']
-    assert api.calls[0][1]['text'] == 'post 81005\n\n— OpenAI · X / openai'
-    assert api.calls[0][1]['reply_markup']['inline_keyboard'][0][0]['text'] == '在 X 查看原帖'
+    assert api.calls[0][1]['text'] == 'post 81005\n\n— OpenAI · X / openai\n发布于 2026-08-26 18:00 北京时间\n\n在 X 查看原帖'
+    assert 'reply_markup' not in api.calls[0][1]
+    assert api.calls[0][1]['entities'][1]['url'] == 'https://x.com/openai/status/81005'
     assert all('caption' not in media for media in api.calls[1][1]['media'])
 
 

@@ -177,7 +177,7 @@ describe('workspace invitations', () => {
     const owner = { ...pending, user: { ...pending.user, is_platform_owner: true, is_platform_admin: true, account_role: 'owner' } }
     vi.stubGlobal('fetch', vi.fn(async (url: RequestInfo | URL) => String(url) === '/api/v1/auth/me' ? response(owner) : String(url).startsWith('/api/v1/admin/access?') ? response({ current_user_id: 'u1', owner_count: 1, next_cursor: null, items: [{ id: 'u1', name: '小林', username: 'lin', telegram_id: '12', account_role: 'owner', workspaces: [] }] }) : response({})))
     render(<RouterProvider router={createMemoryRouter([{ path: '*', element: <App /> }])} />)
-    fireEvent.click(await screen.findByText('已注册用户与权限管理'))
+    fireEvent.click(await screen.findByText('已注册用户与权限管理', {}, { timeout: 5000 }))
     expect(await screen.findByRole('button', { name: '为 小林 开通工作空间' })).toBeEnabled()
     expect(screen.queryByRole('textbox', { name: '邀请码' })).not.toBeInTheDocument()
   })

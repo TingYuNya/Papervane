@@ -2,14 +2,13 @@ from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from types import SimpleNamespace
 from urllib.error import HTTPError
-from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import select
 
 from apps.api.app.db import ProviderCredentialState, TelegramUser
 from apps.api.tests.test_workspace_resources import login
-from apps.credential_health import CredentialObserver, credential_snapshot, begin_observation, finish_observation
+from apps.credential_health import CredentialObserver, credential_snapshot, begin_observation
 from apps.bot.telegram_api import TelegramApi, TelegramApiError
 from apps.x_api import XApi, XApiError
 

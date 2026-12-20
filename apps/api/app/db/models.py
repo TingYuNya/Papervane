@@ -5,7 +5,9 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, Enum, JSON, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy import and_, exists, or_
+from sqlalchemy.ext.hybrid import hybrid_property
+from sqlalchemy.orm import Mapped, column_property, mapped_column, object_session, query_expression, relationship
 
 from .base import Base
 
@@ -63,6 +65,40 @@ class DeliveryTaskStatus(str, enum.Enum):
     uncertain = "uncertain"
 
 
+class ForwardKey(Base):
+    __tablename__ = "forward_keys"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    client_request_id: Mapped[str] = mapped_column(String(36), nullable=False, unique=True)
+    parent_key_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    created_by_user_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("telegram_users.id", ondelete="SET NULL"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    duration_days: Mapped[int | None] = mapped_column(Integer)
+    redeem_before: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    redeemed_by_user_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("telegram_users.id", ondelete="SET NULL"), index=True)
+    redeemed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_by_user_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("telegram_users.id", ondelete="SET NULL"))
+
+
+class ForwardCooldown(Base):
+    __tablename__ = "forward_cooldowns"
+
+    subject: Mapped[str] = mapped_column(String(48), primary_key=True)
+    reserved_by: Mapped[str] = mapped_column(String(80), nullable=False)
+    next_allowed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+def active_admin_grant(user_id, now):
+    return and_(
+        ForwardKey.redeemed_by_user_id == user_id, ForwardKey.redeemed_at.is_not(None),
+        ForwardKey.revoked_at.is_(None),
+        or_(ForwardKey.expires_at.is_(None), ForwardKey.expires_at > now),
+    )
+
+
 class TelegramUser(Base):
     __tablename__ = "telegram_users"
 
@@ -73,7 +109,31 @@ class TelegramUser(Base):
     username: Mapped[str | None] = mapped_column(String(64))
     language_code: Mapped[str | None] = mapped_column(String(16))
     photo_url: Mapped[str | None] = mapped_column(Text)
-    is_platform_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    native_platform_admin: Mapped[bool] = mapped_column("is_platform_admin", Boolean, nullable=False, default=False, server_default="false")
+    # Fetch an inexpensive negative hint in the identity query. Positive results
+    # are always rechecked against current revocation and expiry, never trusted.
+    _has_grant = column_property(exists().where(
+        ForwardKey.redeemed_by_user_id == id, ForwardKey.revoked_at.is_(None)
+    ).correlate_except(ForwardKey))
+
+    @hybrid_property
+    def is_platform_admin(self) -> bool:
+        if self.native_platform_admin:
+            return True
+        session = object_session(self)
+        if not self.id or self.telegram_id <= 0 or session is None or not self._has_grant:
+            return False
+        return bool(session.scalar(exists().where(active_admin_grant(self.id, utc_now())).select()))
+
+    @is_platform_admin.inplace.setter
+    def _set_native_admin(self, value: bool) -> None:
+        self.native_platform_admin = value
+
+    @is_platform_admin.inplace.expression
+    @classmethod
+    def _admin_expression(cls):
+        return or_(cls.native_platform_admin, and_(cls.telegram_id > 0, exists().where(
+            active_admin_grant(cls.id, utc_now())).correlate_except(ForwardKey)))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
 
@@ -186,6 +246,7 @@ class WebSession(Base):
 
 class TelegramChannel(Base):
     __tablename__ = "telegram_channels"
+    publish_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     __table_args__ = (
         UniqueConstraint("workspace_id", "telegram_chat_id", name="uq_telegram_channel_workspace_chat"),
         Index("ix_telegram_channels_workspace_status", "workspace_id", "status"),
@@ -320,6 +381,8 @@ class WorkspaceXSource(Base):
     x_source_id: Mapped[str] = mapped_column(String(36), ForeignKey("x_sources.id", ondelete="CASCADE"), nullable=False)
     stream_rule_id: Mapped[str | None] = mapped_column(String(64))
     last_seen_post_id: Mapped[str | None] = mapped_column(String(32))
+    collection_issue: Mapped[str | None] = mapped_column(String(32))
+    collection_issue_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_by_user_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("telegram_users.id", ondelete="SET NULL"))
     status: Mapped[WorkspaceSourceStatus] = mapped_column(
         Enum(WorkspaceSourceStatus, name="workspace_source_status", native_enum=False, length=16),
@@ -348,6 +411,7 @@ class WorkspaceXCredential(Base):
 
 class Subscription(Base):
     __tablename__ = "subscriptions"
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     __table_args__ = (
         UniqueConstraint("channel_id", "x_source_id", name="uq_subscription_channel_source"),
         Index("ix_subscriptions_workspace_status", "workspace_id", "status"),
@@ -364,6 +428,7 @@ class Subscription(Base):
     include_reposts: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     include_images: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
     require_image: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    require_video: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     status: Mapped[SubscriptionStatus] = mapped_column(
         Enum(SubscriptionStatus, name="subscription_status", native_enum=False, length=16),
         nullable=False,
@@ -396,6 +461,7 @@ class XPost(Base):
     __tablename__ = "x_posts"
     __table_args__ = (
         Index("ix_x_posts_source_created", "x_source_id", "x_created_at"),
+        Index("ix_x_posts_source_repost", "x_source_id", "repost_original_id"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -403,6 +469,9 @@ class XPost(Base):
     x_source_id: Mapped[str] = mapped_column(String(36), ForeignKey("x_sources.id", ondelete="RESTRICT"), nullable=False)
     author_x_user_id: Mapped[str] = mapped_column(String(32), nullable=False)
     conversation_id: Mapped[str | None] = mapped_column(String(32))
+    repost_original_id: Mapped[str | None] = mapped_column(String(32))
+    content_restricted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    capture_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     text: Mapped[str] = mapped_column(Text, nullable=False)
     media_short_urls: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     x_created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -440,6 +509,10 @@ class XPostMedia(Base):
 
 class DeliveryTask(Base):
     __tablename__ = "delivery_tasks"
+    # Computed by delivery views only. No persisted or cached permissions.
+    source_enabled: Mapped[bool] = query_expression()
+    trial_pending: Mapped[bool] = query_expression()
+    latest_sent_trial: Mapped[str | None] = query_expression()
     __table_args__ = (
         UniqueConstraint("post_id", "channel_id", name="uq_delivery_task_post_channel"),
         Index("ix_delivery_tasks_status_next_attempt", "status", "next_attempt_at"),

@@ -13,6 +13,7 @@ import {
   createXSource,
   fetchXSources,
   setXSourceEnabled,
+  sourceUsername,
   unfollowXSource,
   type WorkspaceRole,
   type XSource,
@@ -22,6 +23,14 @@ import { useUnsavedChanges } from '../lib/unsavedChanges'
 import './SourcesPage.css'
 
 type SourceStatusFilter = 'all' | 'active' | 'attention'
+
+const issueDescriptions = {
+  history_gap: '来源只返回了部分历史。已保留可见帖子，请检查备用来源能否提供更早的记录。',
+  backfill: '还有较早的帖子待补采，下一轮会继续。',
+  source_unavailable: '本轮未能读取来源。系统会继续尝试，请检查账号和备用来源。',
+  rate_limited: '来源暂时限制请求频率，系统稍后会自动恢复采集。',
+  storage_error: '部分内容尚未保存。系统会重试，请检查数据库状态。',
+}
 
 const statusMeta: Record<XSourceStatus, { label: string; tone: StatusTone }> = {
   pending_verification: { label: '等待验证', tone: 'warning' },
@@ -39,10 +48,12 @@ const statusFilterOptions: ReadonlyArray<SegmentedOption<SourceStatusFilter>> = 
 export function SourcesPage({
   workspaceId,
   role,
+  demo = false,
   notify,
 }: {
   workspaceId: string
   role: WorkspaceRole
+  demo?: boolean
   notify: (message: string) => void
 }) {
   const [params, setParams] = useSearchParams()
@@ -55,13 +66,15 @@ export function SourcesPage({
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading')
   const [error, setError] = useState('')
   const [busyId, setBusyId] = useState<string | null>(null)
-  const [showComposer, setShowComposer] = useState(params.get('new') === '1' && canManage)
+  const [showComposer, setShowComposer] = useState(params.get('new') === '1' && canManage && !demo)
   const [recentAdded, setRecentAdded] = useState<XSource | null>(null)
   const [username, setUsername] = useState('')
   const [composerInitialUsername, setComposerInitialUsername] = useState('')
   const [addError, setAddError] = useState('')
   const [addNeedsRead, setAddNeedsRead] = useState(false)
   const addLocked = useRef(false)
+  const listVersion = useRef(0)
+  const invalidateList = useCallback(() => ++listVersion.current, [])
   const alive = useRef(true)
   useEffect(() => {
     alive.current = true
@@ -103,32 +116,35 @@ export function SourcesPage({
   const closeComposer = useCallback(() => {
     if (!submitting && confirmClose()) {
       setShowComposer(false)
-      setUsername('')
-      setComposerInitialUsername('')
-      setAddError('')
-      setAddNeedsRead(false)
+      if (!addNeedsRead) {
+        setUsername('')
+        setComposerInitialUsername('')
+        setAddError('')
+      }
       clearNewParam()
     }
-  }, [clearNewParam, confirmClose, submitting])
+  }, [clearNewParam, confirmClose, submitting, addNeedsRead])
 
   const openAddComposer = useCallback((trigger?: HTMLElement | null) => {
     composerTriggerRef.current = trigger ?? addButtonRef.current
-    setComposerInitialUsername('')
-    setUsername('')
-    setAddError('')
-    setAddNeedsRead(false)
+    if (!addNeedsRead) {
+      setComposerInitialUsername('')
+      setUsername('')
+      setAddError('')
+    }
     setShowComposer(true)
-  }, [])
+  }, [addNeedsRead])
 
   const openRetryComposer = useCallback((source: XSource, trigger: HTMLElement) => {
     composerTriggerRef.current = trigger
-    const prefilled = `@${source.username}`
-    setComposerInitialUsername(prefilled)
-    setUsername(prefilled)
-    setAddError('')
-    setAddNeedsRead(false)
+    if (!addNeedsRead) {
+      const prefilled = `@${source.username}`
+      setComposerInitialUsername(prefilled)
+      setUsername(prefilled)
+      setAddError('')
+    }
     setShowComposer(true)
-  }, [])
+  }, [addNeedsRead])
 
   const handleStatusChange = useCallback(
     (nextStatus: SourceStatusFilter) => {
@@ -150,35 +166,30 @@ export function SourcesPage({
   }, [handleStatusChange, statusFilter])
 
   const load = useCallback(async () => {
+    const version = invalidateList()
     setState('loading')
     try {
-      setSources(await fetchXSources(workspaceId))
+      const rows = await fetchXSources(workspaceId)
+      if (listVersion.current !== version) return
+      setSources(rows)
       setError('')
       setState('ready')
     } catch (reason) {
+      if (listVersion.current !== version) return
       setError(reason instanceof Error ? reason.message : 'X 来源读取失败')
       setState('error')
     }
-  }, [workspaceId])
+  }, [invalidateList, workspaceId])
 
   useEffect(() => {
-    let active = true
-    void fetchXSources(workspaceId)
-      .then((rows) => {
-        if (!active) return
-        setSources(rows)
-        setError('')
-        setState('ready')
-      })
-      .catch((reason: unknown) => {
-        if (!active) return
-        setError(reason instanceof Error ? reason.message : 'X 来源读取失败')
-        setState('error')
-      })
+    const version = invalidateList()
+    void Promise.resolve().then(() => {
+      if (listVersion.current === version) void load()
+    })
     return () => {
-      active = false
+      invalidateList()
     }
-  }, [workspaceId])
+  }, [invalidateList, load])
 
   const filtered = useMemo(
     () =>
@@ -186,9 +197,9 @@ export function SourcesPage({
         (source) =>
           `${source.username}${source.display_name}`.toLowerCase().includes(query.toLowerCase()) &&
           (statusFilter === 'active'
-            ? source.source_status === 'active' && source.workspace_status === 'enabled'
+            ? source.source_status === 'active' && source.workspace_status === 'enabled' && !source.collection_issue
             : statusFilter === 'attention'
-              ? source.source_status !== 'active' || source.workspace_status !== 'enabled'
+              ? source.source_status !== 'active' || source.workspace_status !== 'enabled' || Boolean(source.collection_issue)
               : true),
       ),
     [query, sources, statusFilter],
@@ -197,7 +208,7 @@ export function SourcesPage({
   const readyCount = useMemo(
     () =>
       sources.filter(
-        (source) => source.source_status === 'active' && source.workspace_status === 'enabled',
+        (source) => source.source_status === 'active' && source.workspace_status === 'enabled' && !source.collection_issue,
       ).length,
     [sources],
   )
@@ -259,6 +270,7 @@ export function SourcesPage({
       if (!created?.id || created.source_status !== 'active' || !created.x_user_id) {
         throw new Error('账号验证结果未完整返回，请读取关注列表核对。')
       }
+      if (state !== 'ready') void load()
       setSources((current) => [...current.filter((item) => item.id !== created.id), created])
       setQuery('')
       setUsername('')
@@ -303,13 +315,7 @@ export function SourcesPage({
       const current = await fetchXSources(workspaceId)
       if (!alive.current) return
       setSources(current)
-      const expected = username
-        .trim()
-        .replace(/^(?:https:\/\/)?(?:www\.)?(?:x|twitter)\.com\//i, '')
-        .replace(/[?#].*$/, '')
-        .replace(/^\/+|\/+$/g, '')
-        .replace(/^@/, '')
-        .toLowerCase()
+      const expected = sourceUsername(username)
       const found = current.find(
         (item) =>
           item.username.toLowerCase() === expected &&
@@ -348,6 +354,7 @@ export function SourcesPage({
   }
 
   async function toggle(source: XSource) {
+    if (!canManage || busyId || submitting) return
     setBusyId(source.id)
     try {
       const updated = await setXSourceEnabled(
@@ -387,8 +394,8 @@ export function SourcesPage({
           <PageHeader
             className="sources-page-header"
             title="X 账号"
-            description={subtitle}
-            actions={
+            description={demo ? '体验时请用示例账号创建规则。' : subtitle}
+            actions={!demo && (
               <button
                 ref={addButtonRef}
                 className="btn primary button sources-add-btn"
@@ -400,7 +407,7 @@ export function SourcesPage({
                 <Icon name="add" size={16} />
                 添加 X 账号
               </button>
-            }
+            )}
           />
         </div>
 
@@ -472,9 +479,9 @@ export function SourcesPage({
         {state === 'ready' && sources.length === 0 && (
           <ResourceEmpty
             title="还没有关注 X 账号"
-            description="添加公开 X 用户名后，系统会自动验证账号并准备采集。"
+            description={demo ? '重启本机体验即可恢复示例账号。' : '添加公开 X 用户名后，系统会自动验证账号并准备采集。'}
             action={
-              canManage ? (
+              canManage && !demo ? (
                 <button
                   className="btn primary button"
                   type="button"
@@ -491,12 +498,13 @@ export function SourcesPage({
             {filtered.map((source) => {
               const meta = statusMeta[source.source_status]
               const enabled = source.workspace_status === 'enabled'
+              const issue = enabled && source.collection_issue ? issueDescriptions[source.collection_issue] : null
               const needsVerificationRetry =
                 source.source_status === 'pending_verification' ||
                 source.source_status === 'invalid'
               const showPausedHint = !enabled && source.source_status !== 'disabled'
               const showPlatformDisabledHint = source.source_status === 'disabled'
-              const showRetryHint = canManage && needsVerificationRetry
+              const showRetryHint = canManage && !demo && needsVerificationRetry
               const isBusy = busyId === source.id
 
               return (
@@ -517,14 +525,15 @@ export function SourcesPage({
                       <div className="source-row-meta">
                         <span className="source-row-handle">@{source.username}</span>
                         <StatusBadge
-                          tone={enabled ? meta.tone : 'neutral'}
+                          tone={issue ? 'warning' : enabled ? meta.tone : 'neutral'}
                           variant="dot"
                         >
-                          {enabled ? meta.label : '已停用'}
+                          {issue ? (source.collection_issue === 'backfill' ? '补采中' : '采集需检查') : enabled ? meta.label : '已停用'}
                         </StatusBadge>
                       </div>
-                      {(showPausedHint || showPlatformDisabledHint || showRetryHint) && (
+                      {(showPausedHint || showPlatformDisabledHint || showRetryHint || issue) && (
                         <div className="source-row-notes">
+                          {issue && <p className="source-row-note is-warn">{issue}</p>}
                           {showPlatformDisabledHint && (
                             <p className="source-row-note">账号已被平台停用</p>
                           )}
@@ -567,7 +576,7 @@ export function SourcesPage({
                     <button
                       className="source-row-btn source-row-btn-neutral"
                       type="button"
-                      disabled={!canManage || isBusy}
+                      disabled={!canManage || busyId !== null || submitting}
                       aria-label={enabled ? `停用 @${source.username}` : `启用 @${source.username}`}
                       onClick={() => void toggle(source)}
                     >
@@ -667,7 +676,7 @@ export function SourcesPage({
       >
         <AdaptiveSheet.Header
           title="输入公开用户名"
-          description="支持 @用户名 或主页链接，提交后自动验证该公开账号是否有效，仅读取公开内容。"
+          description="支持 @用户名 或主页链接。提交后自动验证该公开账号是否有效。用户名会发给采集服务，请只添加获授权的公开来源。"
           closeLabel="关闭添加窗口"
         />
         <form className="source-sheet-form" onSubmit={addSource}>
@@ -676,6 +685,7 @@ export function SourcesPage({
               <span>X 用户名</span>
               <input
                 name="username"
+                maxLength={2048}
                 type="text"
                 autoComplete="off"
                 autoCorrect="off"

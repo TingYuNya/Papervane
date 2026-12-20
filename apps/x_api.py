@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 from decimal import Decimal
 import socket
 import time
 from dataclasses import dataclass
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, HTTPRedirectHandler, build_opener
+
+from apps.credential_health import begin_observation, finish_observation
+from apps.runtime_guard import OperationTimeout, check_deadline, log_skip, remaining_timeout
+
+logger = logging.getLogger(__name__)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -55,17 +61,65 @@ class XPostEnvelope:
     matching_rules: tuple[dict[str, Any], ...] = ()
 
 
-POST_FIELDS = "attachments,author_id,conversation_id,created_at,entities,note_tweet,referenced_tweets"
-POST_EXPANSIONS = "attachments.media_keys"
+class XPostPage(list[XPostEnvelope]):
+    """A list for legacy consumers, with an optional continuation for the collector."""
+
+    def __init__(self, items: Iterable[XPostEnvelope] = (), *, next_token: str | None = None,
+                 truncated: bool = False) -> None:
+        super().__init__(items)
+        self.next_token = next_token
+        self.truncated = truncated
+
+
+_COMMON_FIELDS = (
+    "id,text,article,attachments,card_uri,community_id,conversation_id,created_at,"
+    "entities,paid_partnership,possibly_sensitive,withheld"
+)
+_COMMON_EXPANSIONS = (
+    "attachments.media_keys,attachments.poll_ids,author_id,in_reply_to_user_id,"
+    "article.cover_media,article.media_entities"
+)
+POST_FIELDS = _COMMON_FIELDS + ",author_id,edit_history_tweet_ids,in_reply_to_user_id,note_tweet,referenced_tweets"
+POST_EXPANSIONS = (
+    _COMMON_EXPANSIONS + ",referenced_tweets.id,referenced_tweets.id.attachments.media_keys,"
+    "referenced_tweets.id.author_id"
+)
 MEDIA_FIELDS = "alt_text,height,media_key,preview_image_url,type,url,variants,width"
 
 
-from apps.credential_health import begin_observation, finish_observation
+def _post_query(*, post_names: bool = False) -> dict[str, str]:
+    # The stream and legacy timeline use tweet.fields. Newer timeline deployments
+    # document post.fields with a different expansion vocabulary.
+    query = {
+        "media.fields": MEDIA_FIELDS,
+        "poll.fields": "id,options,end_datetime,voting_status,duration_minutes",
+        "user.fields": "id,username,protected,withheld",
+    }
+    if post_names:
+        query["post.fields"] = _COMMON_FIELDS + ",note_post,article_title"
+        query["expansions"] = _COMMON_EXPANSIONS + ",referenced_posts,edit_history_post_ids"
+    else:
+        query["tweet.fields"] = POST_FIELDS
+        query["expansions"] = POST_EXPANSIONS
+    return query
+
+
+def _read_chunk(response: Any, size: int, timeout: float) -> bytes:
+    """Tighten urllib's socket timeout as a response or stream frame ages."""
+    timeout = remaining_timeout(timeout)
+    raw = getattr(getattr(response, "fp", None), "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if isinstance(sock, socket.socket):
+        sock.settimeout(timeout)
+    chunk = response.read1(size)
+    check_deadline()
+    return chunk
 
 
 class XApi:
     provider_name = "x_api"
     supports_stream = True
+    supports_pagination = True
 
     def __init__(self, bearer_token: str, *, timeout_seconds: int = 20, observer=None, budget=None, credential_observer=None) -> None:
         self._credential_observer = credential_observer
@@ -74,6 +128,7 @@ class XApi:
         self._timeout_seconds = timeout_seconds
         self._base_url = "https://api.x.com"
         self._observer = observer
+        self._timeline_post_names = False
 
     def _check_budget(self, *, stream=False):
         if self._budget is None:
@@ -125,13 +180,7 @@ class XApi:
         stop_after_seconds: int,
         should_stop: Callable[[], bool] | None = None,
     ) -> Iterator[XPostEnvelope]:
-        query = urlencode(
-            {
-                "tweet.fields": POST_FIELDS,
-                "expansions": POST_EXPANSIONS,
-                "media.fields": MEDIA_FIELDS,
-            }
-        )
+        query = urlencode(_post_query())
         request = Request(
             f"{self._base_url}/2/tweets/search/stream?{query}",
             headers={
@@ -142,49 +191,64 @@ class XApi:
             method="GET",
         )
         started_at = time.monotonic()
+        check_deadline()
         self._check_budget()
         self._observe("attempt")
         credential_ticket = begin_observation(self._credential_observer)
         try:
-            with urlopen(request, timeout=30) as response:
+            with urlopen(request, timeout=remaining_timeout(30)) as response:
                 finish_observation(self._credential_observer, credential_ticket, 200, success=True)
                 self._observe("stream_connected")
                 pending = bytearray()
                 frame_limit = 8 * 1024 * 1024
+                frame_end = None
+                invalid_frames = 0
                 while time.monotonic() - started_at < stop_after_seconds and not (should_stop and should_stop()):
+                    check_deadline()
                     self._check_budget(stream=True)
                     if time.monotonic() - started_at >= stop_after_seconds or (should_stop and should_stop()):
                         break
                     newline = pending.find(b"\n")
                     if newline < 0:
                         if len(pending) > frame_limit:
+                            log_skip(logger, "x.stream", "frame_too_large")
                             raise XApiError(None, "invalid_response", "X Stream 单帧超过大小限制")
-                        chunk = response.read1(min(65536, frame_limit + 1 - len(pending)))
+                        now = time.monotonic()
+                        if frame_end is None:
+                            frame_end = now + 30
+                        left = min(started_at + stop_after_seconds, frame_end) - now
+                        if left <= 0:
+                            raise TimeoutError("stream frame exceeded deadline")
+                        chunk = _read_chunk(response, min(65536, frame_limit + 1 - len(pending)), left)
                         if time.monotonic() - started_at >= stop_after_seconds or (should_stop and should_stop()):
                             break
+                        if time.monotonic() >= frame_end:
+                            raise TimeoutError("stream frame exceeded deadline")
                         self._check_budget(stream=True)
                         if chunk:
                             pending.extend(chunk)
                             continue
                         if not pending:
+                            if invalid_frames:
+                                raise XApiError(None, "invalid_response", "X Stream 返回了无效事件")
                             raise XApiError(None, "stream_disconnected", "X Filtered Stream 连接已关闭")
                         line = bytes(pending)
                         pending.clear()
                     else:
                         line = bytes(pending[:newline])
                         del pending[:newline + 1]
+                    frame_end = None
                     self._observe("stream_activity")
                     if not line.strip():
                         self._observe("stream_keepalive")
                         continue
                     try:
                         payload = json.loads(line)
-                    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
-                        raise XApiError(None, "invalid_response", "X Stream 返回了无效 JSON") from exc
-                    if not isinstance(payload, dict):
-                        raise XApiError(None, "invalid_response", "X Stream 事件格式无效")
-                    data = payload.get("data")
+                    except (ValueError, RecursionError):
+                        payload = None
+                    data = payload.get("data") if isinstance(payload, dict) else None
                     if isinstance(data, dict):
+                        invalid_frames = 0
                         if time.monotonic() - started_at >= stop_after_seconds or (should_stop and should_stop()):
                             break
                         includes = payload.get("includes")
@@ -196,16 +260,25 @@ class XApi:
                                 item for item in matching_rules if isinstance(item, dict)
                             ) if isinstance(matching_rules, list) else (),
                         )
-                    elif payload.get("errors"):
+                    elif isinstance(payload, dict) and payload.get("errors"):
                         raise XApiError(400, "stream_event_error", "X Stream 返回错误事件")
+                    else:
+                        invalid_frames += 1
+                        log_skip(logger, "x.stream", "invalid_frame")
+                        if invalid_frames >= 8:
+                            raise XApiError(None, "invalid_response", "X Stream 连续返回无效事件")
+        except OperationTimeout:
+            log_skip(logger, "x.stream", "deadline")
+            raise
         except HTTPError as exc:
             finish_observation(self._credential_observer, credential_ticket, exc.code)
             self._observe("http_error", exc.code)
-            raise self._http_error(exc) from exc
-        except (URLError, TimeoutError, socket.timeout, OSError) as exc:
+            raise self._http_error(exc) from None
+        except (URLError, TimeoutError, socket.timeout, OSError):
             finish_observation(self._credential_observer, credential_ticket)
             self._observe("network_error")
-            raise XApiError(None, "network_unavailable", "X Filtered Stream 网络不可用") from exc
+            log_skip(logger, "x.stream", "network_or_timeout")
+            raise XApiError(None, "network_unavailable", "X Filtered Stream 网络不可用") from None
 
         except XApiError:
             self._observe("stream_error")
@@ -213,33 +286,52 @@ class XApi:
         finally:
             self._observe("stream_disconnected")
 
-    def fetch_user_posts(self, x_user_id: str, *, username: str | None = None, since_id: str | None = None, start_time: str | None = None, max_pages: int = 3) -> list[XPostEnvelope]:
+    def fetch_user_posts(
+        self, x_user_id: str, *, username: str | None = None, since_id: str | None = None,
+        start_time: str | None = None, max_pages: int = 3, pagination_token: str | None = None,
+        return_page: bool = False,
+    ) -> list[XPostEnvelope]:
         if bool(since_id) == bool(start_time):
             raise ValueError("Exactly one timeline boundary is required")
         envelopes: list[XPostEnvelope] = []
-        pagination_token: str | None = None
+        previous_tokens: set[str] = set()
         for _ in range(max_pages):
-            params = {
-                "max_results": "100",
-                "tweet.fields": POST_FIELDS,
-                "expansions": POST_EXPANSIONS,
-                "media.fields": MEDIA_FIELDS,
-            }
+            params = {"max_results": "100"}
             params["since_id" if since_id else "start_time"] = since_id or start_time
             if pagination_token:
+                previous_tokens.add(pagination_token)
                 params["pagination_token"] = pagination_token
-            payload = self._request("GET", f"/2/users/{quote(x_user_id, safe='')}/tweets?{urlencode(params)}")
-            data = payload.get("data") or []
-            if not isinstance(data, list):
+            path = f"/2/users/{quote(x_user_id, safe='')}/tweets?"
+            post_names = self._timeline_post_names
+            try:
+                payload = self._request("GET", path + urlencode(params | _post_query(post_names=post_names)))
+            except XApiError as exc:
+                if exc.status_code != 400 or post_names or pagination_token:
+                    raise
+                payload = self._request("GET", path + urlencode(params | _post_query(post_names=True)))
+                self._timeline_post_names = True
+            data = payload.get("data", [])
+            if not data and payload.get("errors"):
+                raise XApiError(None, "invalid_response", "X 用户时间线返回错误")
+            if not isinstance(data, list) or len(data) > 100:
                 raise XApiError(None, "invalid_response", "X 用户时间线响应字段无效")
             includes = payload.get("includes")
             safe_includes = includes if isinstance(includes, dict) else {}
             for item in data:
                 if isinstance(item, dict):
                     envelopes.append(XPostEnvelope(data=item, includes=safe_includes))
+                else:
+                    log_skip(logger, "x.timeline", "invalid_post", source_id=x_user_id)
             meta = payload.get("meta")
             pagination_token = meta.get("next_token") if isinstance(meta, dict) else None
-            if not isinstance(pagination_token, str) or not pagination_token:
+            if pagination_token is not None and (
+                not isinstance(pagination_token, str) or len(pagination_token) > 4096
+                or not pagination_token.isprintable() or pagination_token in previous_tokens
+            ):
+                raise XApiError(None, "invalid_response", "X 用户时间线分页信息无效")
+            if return_page:
+                return XPostPage(envelopes, next_token=pagination_token or None)
+            if not pagination_token:
                 return envelopes
         raise XApiError(
             None,
@@ -280,18 +372,20 @@ class XApi:
         if data is not None:
             headers["Content-Type"] = "application/json"
         request = Request(self._base_url + path, data=data, headers=headers, method=method)
+        check_deadline()
         self._check_budget()
         self._observe("attempt")
         credential_ticket = begin_observation(self._credential_observer)
         try:
             deadline = time.monotonic() + 30
             limit = (1 if usage_response else 8) * 1024 * 1024
-            with urlopen(request, timeout=min(self._timeout_seconds, 30)) as response:
+            with urlopen(request, timeout=remaining_timeout(min(self._timeout_seconds, 30))) as response:
                 raw = bytearray()
                 while True:
-                    if time.monotonic() >= deadline:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
                         raise TimeoutError("X response deadline")
-                    chunk = response.read1(min(65536, limit + 1 - len(raw)))
+                    chunk = _read_chunk(response, min(65536, limit + 1 - len(raw)), min(left, self._timeout_seconds))
                     if time.monotonic() >= deadline:
                         raise TimeoutError("X response deadline")
                     if not chunk:
@@ -300,21 +394,25 @@ class XApi:
                     if len(raw) > limit:
                         raise XApiError(None, "invalid_response", "X API 响应超过大小限制")
                 result = json.loads(raw, parse_float=Decimal) if usage_response else json.loads(raw)
+        except OperationTimeout:
+            finish_observation(self._credential_observer, credential_ticket)
+            log_skip(logger, "x.request", "deadline")
+            raise
         except HTTPError as exc:
             finish_observation(self._credential_observer, credential_ticket, exc.code)
             self._observe("http_error", exc.code)
-            raise self._http_error(exc) from exc
-        except (URLError, TimeoutError, socket.timeout, OSError) as exc:
+            raise self._http_error(exc) from None
+        except (URLError, TimeoutError, socket.timeout, OSError):
             finish_observation(self._credential_observer, credential_ticket)
             self._observe("network_error")
-            raise XApiError(None, "network_unavailable", "无法连接 X API") from exc
+            raise XApiError(None, "network_unavailable", "无法连接 X API") from None
         except XApiError:
             finish_observation(self._credential_observer, credential_ticket)
             raise
-        except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        except (ValueError, UnicodeDecodeError, RecursionError):
             finish_observation(self._credential_observer, credential_ticket)
             self._observe("invalid_response")
-            raise XApiError(None, "invalid_response", "X API 返回了无效 JSON") from exc
+            raise XApiError(None, "invalid_response", "X API 返回了无效 JSON") from None
         if not isinstance(result, dict):
             finish_observation(self._credential_observer, credential_ticket)
             raise XApiError(None, "invalid_response", "X API 返回格式无效")

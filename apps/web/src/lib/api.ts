@@ -61,6 +61,7 @@ export interface DeliveryRecord {
   review_action: string | null
   reviewed_by_user_id: string | null
   reviewed_at: string | null
+  review_version?: string
   can_confirm_sent: boolean
   can_retry: boolean
 }
@@ -117,6 +118,8 @@ export interface XSource {
   display_name: string
   source_status: XSourceStatus
   workspace_status: WorkspaceSourceStatus
+  collection_issue?: 'history_gap' | 'backfill' | 'source_unavailable' | 'rate_limited' | 'storage_error' | null
+  collection_issue_since?: string | null
   created_at: string
   updated_at: string
 }
@@ -133,6 +136,7 @@ export interface Subscription {
   include_reposts: boolean
   include_images: boolean
   require_image?: boolean
+  require_video?: boolean
   status: SubscriptionStatus
   created_at: string
   updated_at: string
@@ -140,6 +144,7 @@ export interface Subscription {
 
 export interface SubscriptionCreate {
   require_image?: boolean
+  require_video?: boolean
   channel_id: string
   x_source_id: string
   include_originals: boolean
@@ -155,28 +160,58 @@ export class ApiError extends Error {
   }
 }
 
+const httpErrors: Record<number, string> = {
+  401: '登录已过期，请重新登录',
+  403: '没有操作权限，请联系工作空间管理员',
+  404: '记录不存在或已无访问权限，请刷新核对',
+  409: '记录已变化，请刷新后重新核对',
+  422: '请检查填写的内容和格式',
+  429: '请求过于频繁，请稍后再试',
+}
+
+function errorDetail(detail: unknown, fallback: string) {
+  if (typeof detail !== 'string') return fallback
+  const message = detail.trim()
+  if (!message || message.length > 180 || !/[\u3400-\u9fff]/.test(message)
+    || /https?:\/\/|[\r\n<>]|(?:token|secret|password|api[_-]?key|authorization|init_data|密钥|密码)\s*[:=：]|bearer\s+\S{8,}|[\w-]{24,}/i.test(message)) return fallback
+  return message
+}
+
 export async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, {
-    ...init,
-    credentials: 'include',
-    headers: {
-      Accept: 'application/json',
-      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-      ...init?.headers,
-    },
-  })
-  if (!response.ok) {
-    let message = '请求失败，请稍后重试'
-    try {
-      const body = await response.json() as { detail?: string }
-      if (typeof body.detail === 'string') message = body.detail
-    } catch {
-      // Non-JSON error responses use the safe fallback message.
+  const writing = !!init?.method && init.method !== 'GET'
+  const guidance = writing ? '请先刷新核对操作结果，避免重复提交' : '请检查网络后重试'
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  const timeout = window.setTimeout(abort, path.endsWith('/send') ? 90_000 : 30_000)
+  if (init?.signal?.aborted) abort()
+  init?.signal?.addEventListener('abort', abort, { once: true })
+  try {
+    const response = await fetch(path, {
+      ...init,
+      signal: controller.signal,
+      credentials: 'include',
+      headers: {
+        Accept: 'application/json',
+        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+        ...init?.headers,
+      },
+    })
+    if (!response.ok) {
+      const body = await response.json().catch(() => null) as { detail?: unknown } | null
+      const fallback = httpErrors[response.status] ?? `请求失败，${guidance}`
+      throw new ApiError(response.status, errorDetail(body?.detail, fallback))
     }
-    throw new ApiError(response.status, message)
+    if (response.status === 204) return undefined as T
+    return await response.json() as T
+  } catch (reason) {
+    if (reason instanceof ApiError) throw reason
+    if (controller.signal.aborted) throw new ApiError(504, `请求超时，${guidance}`)
+    if (reason instanceof SyntaxError) throw new ApiError(502, `服务响应格式异常，${guidance}`)
+    throw new ApiError(503, `连接中断，${guidance}`)
+  } finally {
+    window.clearTimeout(timeout)
+    init?.signal?.removeEventListener('abort', abort)
   }
-  if (response.status === 204) return undefined as T
-  return response.json() as Promise<T>
 }
 
 function workspacePath(workspaceId: string, resource: string) {
@@ -214,10 +249,20 @@ export function fetchXSources(workspaceId: string): Promise<XSource[]> {
   return request<XSource[]>(workspacePath(workspaceId, 'x-sources'))
 }
 
-export function createXSource(workspaceId: string, username: string): Promise<XSource> {
+export function sourceUsername(input: string): string | null {
+  const value = input.trim()
+  if (value.length > 2048 || /[\\\s]/.test(value)) return null
+  const handle = value.match(/^@?([A-Za-z0-9_]{1,15})$/)?.[1]
+    ?? value.match(/^(?:https:\/\/)?(?:www\.)?(?:x|twitter)\.com(?::443)?\/+@?([A-Za-z0-9_]{1,15})\/*(?:[?#].*)?$/i)?.[1]
+  return handle?.toLowerCase() ?? null
+}
+
+export async function createXSource(workspaceId: string, username: string): Promise<XSource> {
+  const handle = sourceUsername(username)
+  if (!handle) throw new ApiError(422, '请填写 1 至 15 位字母、数字或下划线组成的 X 用户名，或 HTTPS 主页链接，不支持帖子链接。')
   return request<XSource>(workspacePath(workspaceId, 'x-sources'), {
     method: 'POST',
-    body: JSON.stringify({ username }),
+    body: JSON.stringify({ username: username.includes('/') ? handle : username.trim() }),
   })
 }
 
@@ -239,7 +284,7 @@ export function createSubscription(workspaceId: string, payload: SubscriptionCre
   })
 }
 
-export function updateSubscription(workspaceId: string, subscriptionId: string, payload: Pick<Subscription, 'include_originals' | 'include_quotes' | 'include_replies' | 'include_reposts' | 'include_images' | 'require_image'>): Promise<Subscription> {
+export function updateSubscription(workspaceId: string, subscriptionId: string, payload: Pick<Subscription, 'include_originals' | 'include_quotes' | 'include_replies' | 'include_reposts' | 'include_images' | 'require_image' | 'require_video'>): Promise<Subscription> {
   return request<Subscription>(workspacePath(workspaceId, `subscriptions/${encodeURIComponent(subscriptionId)}`), {
     method: 'PATCH', body: JSON.stringify(payload),
   })
@@ -284,7 +329,7 @@ export function fetchDelivery(workspaceId: string, deliveryId: string): Promise<
 export function reviewDelivery(
   workspaceId: string,
   deliveryId: string,
-  payload: { action: 'confirm_sent' | 'retry'; confirm_original_not_sent?: boolean },
+  payload: { action: 'confirm_sent' | 'retry'; confirm_original_not_sent?: boolean; expected_review_version?: string },
 ): Promise<DeliveryRecord> {
   return request<DeliveryRecord>(workspacePath(workspaceId, `deliveries/${encodeURIComponent(deliveryId)}/review`), {
     method: 'POST',
@@ -297,6 +342,7 @@ export interface WorkspaceSettings { name: string; timezone: string }
 export interface WorkspaceMember {
   id: string
   user_id: string
+  is_platform_admin?: boolean
   telegram_id: number
   first_name: string
   last_name: string | null
@@ -337,8 +383,9 @@ export function setMemberRole(workspaceId: string, memberId: string, role: Exclu
   return request(workspacePath(workspaceId, `members/${encodeURIComponent(memberId)}`), { method: 'PATCH', body: JSON.stringify({ role, expected_role: expectedRole }) })
 }
 
-export function removeMember(workspaceId: string, memberId: string): Promise<void> {
-  return request(workspacePath(workspaceId, `members/${encodeURIComponent(memberId)}`), { method: 'DELETE' })
+export function removeMember(workspaceId: string, memberId: string, expectedRole?: Exclude<WorkspaceRole, 'owner'>): Promise<void> {
+  const query = expectedRole ? `?expected_role=${encodeURIComponent(expectedRole)}` : ''
+  return request(workspacePath(workspaceId, `members/${encodeURIComponent(memberId)}${query}`), { method: 'DELETE' })
 }
 
 export function fetchAdminOverview(): Promise<AdminOverview> {
@@ -415,7 +462,7 @@ export function fetchPlatformTelemetry(): Promise<PlatformTelemetry> {
   return request('/api/v1/admin/telemetry')
 }
 
-export type RuleDraft = Required<Omit<SubscriptionCreate, 'channel_id'>>
+export type RuleDraft = Required<Omit<SubscriptionCreate, 'channel_id' | 'require_video'>> & { require_video?: boolean }
 export interface TestDeliveryResponse {
   rule_draft?: RuleDraft | null
   id: string
@@ -449,7 +496,8 @@ function validateTestDelivery(value: unknown): TestDeliveryResponse {
     || typeof item.can_send !== 'boolean' || typeof item.include_images !== 'boolean'
     || !Array.isArray(item.media_types) || !item.media_types.every((kind) => typeof kind === 'string')
     || (item.media !== undefined && (!Array.isArray(item.media) || item.media.some((media) => !media || typeof media !== 'object' || typeof media.type !== 'string' || ![media.url, media.preview_url, media.alt_text].every((value) => value === undefined || value === null || typeof value === 'string'))))
-    || !Array.isArray(item.messages) || !item.messages.every((entry) => entry && typeof entry === 'object'
+    || !Array.isArray(item.messages) || (item.can_send && (item.status !== 'prepared' || !item.messages.length))
+    || !item.messages.every((entry) => entry && typeof entry === 'object'
       && ['text', 'photo', 'video', 'animation', 'album'].includes(entry.kind) && typeof entry.text === 'string'
       && typeof entry.original_link === 'boolean' && Array.isArray(entry.media_types) && entry.media_types.every((kind: unknown) => typeof kind === 'string'))
     || typeof item.created_at !== 'string' || !Number.isFinite(Date.parse(item.created_at))
@@ -467,14 +515,24 @@ export async function fetchTestDeliveries(workspaceId: string): Promise<TestDeli
 }
 export async function prepareTestDelivery(workspaceId: string, sourceDeliveryId: string, channelId: string, ruleDraft?: RuleDraft): Promise<TestDeliveryResponse> {
   const result = validateTestDelivery(await request(workspacePath(workspaceId, 'test-deliveries'), { method: 'POST', body: JSON.stringify({ source_delivery_id: sourceDeliveryId, channel_id: channelId, ...(ruleDraft ? { rule_draft: ruleDraft } : {}) }) }))
-  if (ruleDraft && (result.channel_id !== channelId || result.source_delivery_id !== sourceDeliveryId || !Object.entries(ruleDraft).every(([key,value]) => result.rule_draft?.[key as keyof RuleDraft] === value))) throw new ApiError(502, '规则测试快照与当前草稿不一致，请重新准备')
+  if (result.channel_id !== channelId || result.source_delivery_id !== sourceDeliveryId || result.status !== 'prepared') {
+    throw new ApiError(502, '预览与所选帖子或频道不一致，请刷新后重新准备')
+  }
+  if (ruleDraft ? !Object.entries(ruleDraft).every(([key,value]) => result.rule_draft?.[key as keyof RuleDraft] === value) : result.rule_draft) {
+    throw new ApiError(502, '规则测试快照与当前草稿不一致，请重新准备')
+  }
+  return result
+}
+function validateTestRecord(value: unknown, id: string): TestDeliveryResponse {
+  const result = validateTestDelivery(value)
+  if (result.id !== id) throw new ApiError(502, '测试记录不匹配，请重新查询状态')
   return result
 }
 export async function fetchTestDelivery(workspaceId: string, id: string): Promise<TestDeliveryResponse> {
-  return validateTestDelivery(await request(workspacePath(workspaceId, `test-deliveries/${encodeURIComponent(id)}`)))
+  return validateTestRecord(await request(workspacePath(workspaceId, `test-deliveries/${encodeURIComponent(id)}`)), id)
 }
 export async function sendTestDelivery(workspaceId: string, id: string): Promise<TestDeliveryResponse> {
-  return validateTestDelivery(await request(workspacePath(workspaceId, `test-deliveries/${encodeURIComponent(id)}/send`), { method: 'POST', body: JSON.stringify({ confirmed: true }) }))
+  return validateTestRecord(await request(workspacePath(workspaceId, `test-deliveries/${encodeURIComponent(id)}/send`), { method: 'POST', body: JSON.stringify({ confirmed: true }) }), id)
 }
 
 export interface AlertNotifications {
@@ -560,8 +618,9 @@ export function deleteMyData(token: string, confirmation: string, acknowledgeUnc
 }
 
 
-export function transferWorkspaceOwnership(workspaceId: string, memberId: string, confirmation: string): Promise<WorkspaceMember> {
-  return request(workspacePath(workspaceId, 'ownership'), { method: 'POST', body: JSON.stringify({ member_id: memberId, confirmation }) })
+export function transferWorkspaceOwnership(workspaceId: string, memberId: string, confirmation: string, expectedRole?: Exclude<WorkspaceRole, 'owner'>): Promise<WorkspaceMember> {
+  const query = expectedRole ? `?expected_role=${encodeURIComponent(expectedRole)}` : ''
+  return request(workspacePath(workspaceId, `ownership${query}`), { method: 'POST', body: JSON.stringify({ member_id: memberId, confirmation }) })
 }
 
 export interface PlatformPolicy {
@@ -794,7 +853,7 @@ export function unfollowXSource(workspaceId: string, sourceId: string): Promise<
 
 export interface RulePreview {
   matched: boolean
-  reason: 'matched' | 'post_type_filtered' | 'image_required'
+  reason: 'matched' | 'post_type_filtered' | 'image_required' | 'video_required'
   channel_id: string
   template_layout: 'auto' | 'text_first'
   post_text: string
@@ -805,12 +864,13 @@ export interface RulePreview {
 }
 export async function previewSubscription(workspaceId: string, payload: SubscriptionCreate & { sample_delivery_id: string }): Promise<RulePreview> {
   const value = await request<RulePreview>(workspacePath(workspaceId, 'subscriptions/preview'), { method: 'POST', body: JSON.stringify(payload) })
-  if (!value || typeof value.matched !== 'boolean' || !['matched', 'post_type_filtered', 'image_required'].includes(value.reason)
+  if (!value || typeof value.matched !== 'boolean' || !['matched', 'post_type_filtered', 'image_required', 'video_required'].includes(value.reason)
     || value.channel_id !== payload.channel_id || !['auto','text_first'].includes(value.template_layout)
     || typeof value.post_text !== 'string' || typeof value.post_url !== 'string' || !Array.isArray(value.media_types) || value.media_types.some(kind => typeof kind !== 'string')
     || (value.media !== undefined && (!Array.isArray(value.media) || value.media.some(media => !media || typeof media !== 'object' || typeof media.type !== 'string' || ![media.url, media.preview_url, media.alt_text].every(item => item === undefined || item === null || typeof item === 'string'))))
     || !Array.isArray(value.messages) || value.messages.some(message => !message || typeof message.kind !== 'string' || typeof message.text !== 'string' || !Array.isArray(message.media_types) || message.media_types.some(kind => typeof kind !== 'string') || typeof message.original_link !== 'boolean')
-    || (!value.matched && value.messages.length > 0)) throw new ApiError(502, '规则预览格式异常，请重新预览')
+    || value.matched !== (value.reason === 'matched')
+    || value.matched !== (value.messages.length > 0)) throw new ApiError(502, '规则预览格式异常，请重新预览')
   return value
 }
 

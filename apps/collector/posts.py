@@ -4,10 +4,10 @@ from dataclasses import dataclass
 from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
-import re
+import logging
 from urllib.parse import urlsplit
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, select, update
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
@@ -27,8 +27,24 @@ from apps.api.app.db import (
 )
 from apps.x_api import XPostEnvelope
 from apps.api.app.auth.session import normalized_utc
+from apps.post_content import (
+    MAX_MEDIA_PER_POST,
+    PostContent,
+    confirmed_media_short_urls as confirmed_media_short_urls,
+    is_valid_x_post_id,
+    normalize_post_content,
+    post_permalink,
+    repost_key,
+    repost_original_id,
+    referenced_types,
+)
+from apps.runtime_guard import ReaderBusy, log_skip, run_bounded
+from apps.route_limits import limited_ids
 
 from .rules import source_id_from_tag
+
+logger = logging.getLogger(__name__)
+CONTENT_TIMEOUT = 5.0
 
 
 @dataclass(frozen=True)
@@ -38,16 +54,17 @@ class PostPersistResult:
     delivery_task_ids: tuple[str, ...]
     filtered: int = 0
     workspace_counts: tuple[tuple[str, str, int], ...] = ()
+    skipped_content: bool = False
 
 
 def parse_x_datetime(value: Any) -> datetime | None:
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value or len(value) > 64:
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
 def managed_source_id(envelope: XPostEnvelope, workspace_id: str | None = None) -> str | None:
@@ -60,60 +77,13 @@ def managed_source_id(envelope: XPostEnvelope, workspace_id: str | None = None) 
     return None
 
 
-def referenced_types(data: dict[str, Any]) -> set[str]:
-    referenced = data.get("referenced_tweets")
-    if not isinstance(referenced, list):
-        return set()
-    return {
-        item["type"]
-        for item in referenced
-        if isinstance(item, dict) and isinstance(item.get("type"), str)
-    }
-
-
-
-def confirmed_media_short_urls(envelope: XPostEnvelope, text: str, entities: Any) -> list[str]:
-    attachments = envelope.data.get("attachments")
-    keys = attachments.get("media_keys") if isinstance(attachments, dict) else None
-    media = envelope.includes.get("media")
-    if not isinstance(keys, list) or not isinstance(media, list):
-        return []
-    verified_keys = {
-        item["media_key"] for item in media
-        if isinstance(item, dict) and isinstance(item.get("media_key"), str)
-        and item["media_key"] in keys and item.get("type") in ("photo", "video", "animated_gif")
-    }
-    urls = entities.get("urls") if isinstance(entities, dict) else None
-    if not verified_keys or not isinstance(urls, list):
-        return []
-    result = []
-    for entity in urls:
-        if not isinstance(entity, dict):
-            continue
-        short = entity.get("url")
-        if not isinstance(short, str) or not re.fullmatch(r"https?://t\.co/[A-Za-z0-9]+", short) or not re.search(r"(?<![A-Za-z0-9_/:])" + re.escape(short) + r"(?![A-Za-z0-9_/?#=&])", text):
-            continue
-        key = entity.get("media_key")
-        matched = isinstance(key, str) and key in verified_keys
-        expanded = entity.get("expanded_url")
-        if not matched and isinstance(expanded, str):
-            try:
-                parsed = urlsplit(expanded)
-                path = re.fullmatch(r"/(?:[A-Za-z0-9_]+|i/web)/status/([0-9]+)/(?:photo|video)/[1-9][0-9]*", parsed.path)
-                matched = (
-                    parsed.scheme in {"http", "https"}
-                    and parsed.netloc.lower() in {"x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com", "m.twitter.com"}
-                    and path is not None and path.group(1) == envelope.data.get("id")
-                )
-            except ValueError:
-                matched = False
-        if matched and short not in result:
-            result.append(short)
-    return result
-
-
-def subscription_matches(subscription: Subscription, *, is_reply: bool, is_quote: bool, is_repost: bool, has_image: bool = False) -> bool:
+def subscription_matches(
+    subscription: Subscription, *, is_reply: bool, is_quote: bool, is_repost: bool,
+    has_image: bool = False, has_video: bool = False,
+) -> bool:
     if subscription.require_image and not has_image:
+        return False
+    if getattr(subscription, "require_video", False) and not has_video:
         return False
     if is_repost:
         return subscription.include_reposts
@@ -124,11 +94,12 @@ def subscription_matches(subscription: Subscription, *, is_reply: bool, is_quote
     return subscription.include_originals
 
 
-_NUMERIC_ID_RE = re.compile(r"^[0-9]{1,32}$")
-
-
-def is_valid_x_post_id(value: Any) -> bool:
-    return isinstance(value, str) and bool(_NUMERIC_ID_RE.fullmatch(value))
+def matches_post(subscription: Subscription, post: XPost) -> bool:
+    return subscription_matches(
+        subscription, is_reply=post.is_reply, is_quote=post.is_quote, is_repost=post.is_repost,
+        has_image=any(item.media_type == "photo" for item in post.media),
+        has_video=any(item.media_type == "video" for item in post.media),
+    )
 
 
 def newer_post_id(current: str | None, candidate: str) -> str:
@@ -141,7 +112,14 @@ def newer_post_id(current: str | None, candidate: str) -> str:
 
 
 class PostIngestor:
-    def persist(self, db: Session, envelope: XPostEnvelope, *, source_id: str | None = None, workspace_id: str | None = None, credential_fingerprint: str | None = None, compensation: bool = False, expected_link_id: str | None = None, exclude_workspace_ids: set[str] | frozenset[str] | None = None) -> PostPersistResult:
+    def persist(
+        self, db: Session, envelope: XPostEnvelope, *, source_id: str | None = None,
+        workspace_id: str | None = None, credential_fingerprint: str | None = None,
+        compensation: bool = False, expected_link_id: str | None = None,
+        exclude_workspace_ids: set[str] | frozenset[str] | None = None,
+        advance_cursor: bool = True,
+        allowed_link_ids: frozenset[str] | None = None,
+    ) -> PostPersistResult:
         if workspace_id and (credential_fingerprint is not None or compensation):
             from apps.api.app.db import WorkspaceXCredential
             from apps.platform_policy import lock_policy
@@ -159,6 +137,20 @@ class PostIngestor:
         if source is None or source.status != XSourceStatus.active:
             return PostPersistResult(None, False, ())
 
+        eligible_links = None
+        if allowed_link_ids is not None:
+            eligible_links = select(WorkspaceXSource.workspace_id).where(
+                WorkspaceXSource.x_source_id == source.id,
+                WorkspaceXSource.status == WorkspaceSourceStatus.enabled,
+                WorkspaceXSource.id.in_(allowed_link_ids),
+            )
+            if workspace_id:
+                eligible_links = eligible_links.where(WorkspaceXSource.workspace_id == workspace_id)
+            if exclude_workspace_ids:
+                eligible_links = eligible_links.where(WorkspaceXSource.workspace_id.notin_(exclude_workspace_ids))
+            if not allowed_link_ids or db.scalar(eligible_links.limit(1)) is None:
+                return PostPersistResult(None, False, ())
+
         link = None
         if workspace_id:
             link = db.scalar(select(WorkspaceXSource).where(
@@ -169,94 +161,167 @@ class PostIngestor:
                 return PostPersistResult(None, False, ())
 
         data = envelope.data
+        if not isinstance(data, dict):
+            log_skip(logger, "post.persist", "invalid_data", source_id=source.id)
+            return PostPersistResult(None, False, ())
         x_post_id = data.get("id")
         author_id = data.get("author_id")
-        note_tweet = data.get("note_tweet")
-        note_text = note_tweet.get("text") if isinstance(note_tweet, dict) else None
-        text = note_text if isinstance(note_text, str) and note_text else data.get("text")
         created_at = parse_x_datetime(data.get("created_at"))
-        if not is_valid_x_post_id(x_post_id) or not isinstance(author_id, str) or not author_id or not isinstance(text, str) or created_at is None:
+        if (not is_valid_x_post_id(x_post_id) or not isinstance(author_id, str)
+                or not 0 < len(author_id) <= 32 or not author_id.isascii()
+                or not author_id.isprintable() or created_at is None):
+            log_skip(logger, "post.persist", "invalid_identity", source_id=source.id, post_id=x_post_id)
             return PostPersistResult(None, False, ())
         if source.x_user_id and source.x_user_id != author_id:
             if not (source_id is not None and source.x_user_id.startswith("rss:") and is_valid_x_post_id(author_id)):
+                log_skip(logger, "post.persist", "wrong_author", source_id=source.id, post_id=x_post_id)
                 return PostPersistResult(None, False, ())
             owner_id = db.scalar(select(XSource.id).where(XSource.x_user_id == author_id))
             if owner_id is not None and owner_id != source.id:
+                log_skip(logger, "post.persist", "conflicting_author", source_id=source.id, post_id=x_post_id)
                 return PostPersistResult(None, False, ())
 
+        # The reader owns only the immutable-by-convention response. It cannot
+        # write to the database even if it finishes after the caller gave up.
+        try:
+            content = run_bounded(lambda: normalize_post_content(envelope), CONTENT_TIMEOUT)
+        except ReaderBusy:
+            # A saturated read pool is temporary. Never mark unread items done.
+            raise
+        except Exception as exc:
+            reason = "timeout" if isinstance(exc, TimeoutError) else "invalid_content"
+            log_skip(logger, "post.normalize", reason, source_id=source.id, post_id=x_post_id)
+            return PostPersistResult(None, False, (), skipped_content=True)
+        usable_media = any(self._media_url(item) for item in content.media)
+        capture = not content.restricted and not usable_media and (content.capture_required or bool(content.media))
+        if not content.text and not usable_media:
+            if not capture:
+                log_skip(logger, "post.persist", "empty_post", source_id=source.id, post_id=x_post_id)
+                return PostPersistResult(None, False, ())
+            # A valid media-only post may have only a stream playlist or an
+            # expired attachment. Preserve its permalink without fetching it.
+            log_skip(logger, "post.media", "media_unavailable", source_id=source.id, post_id=x_post_id)
+            content = PostContent("附件需在 X 查看 " + post_permalink("", x_post_id), [], [], capture_required=True)
+        conversation_id = data.get("conversation_id")
+        if not is_valid_x_post_id(conversation_id):
+            conversation_id = None
         types = referenced_types(data)
         incoming_is_repost = "retweeted" in types
-        existing = db.scalar(select(XPost).where(XPost.x_post_id == x_post_id))
-        reclaimed_cross_source = False
-        if existing is not None and existing.x_source_id != source.id:
-            if existing.is_repost and not incoming_is_repost:
-                existing.x_source_id = source.id
-                existing.author_x_user_id = author_id
-                existing.conversation_id = data.get("conversation_id") if isinstance(data.get("conversation_id"), str) else existing.conversation_id
-                existing.text = text
-                existing.media_short_urls = confirmed_media_short_urls(
-                    envelope, text, note_tweet.get("entities") if isinstance(note_text, str) and note_text else data.get("entities")
-                )
-                existing.x_created_at = created_at
-                existing.is_reply = "replied_to" in types
-                existing.is_quote = "quoted" in types
-                existing.is_repost = False
-                if not existing.media:
-                    self._add_media(db, existing, envelope)
-                reclaimed_cross_source = True
-            else:
-                return PostPersistResult(None, False, ())
+        original_id = repost_original_id(data)
+        uses_original_id = data.get("repost_uses_original_id") is True
+        # An original post ID is not a chronological event in the reposter's feed.
+        advance_cursor = advance_cursor and not uses_original_id
+        stored_id = repost_key(source.id, x_post_id) if uses_original_id else x_post_id
+        if uses_original_id and not (stored_id and original_id == x_post_id):
+            log_skip(logger, "post.persist", "invalid_repost_identity", source_id=source.id, post_id=x_post_id)
+            return PostPersistResult(None, False, ())
 
-        if workspace_id is None:
-            source.last_seen_post_id = newer_post_id(source.last_seen_post_id, x_post_id)
-        if existing is not None and workspace_id is None and exclude_workspace_ids is None and not reclaimed_cross_source:
-            pending_ids = tuple(db.scalars(select(DeliveryTask.id).where(
-                DeliveryTask.post_id == existing.id,
-                DeliveryTask.status == DeliveryTaskStatus.queued,
-                DeliveryTask.enqueued_at.is_(None))))
-            db.commit()
-            return PostPersistResult(existing.id, False, pending_ids)
+        # Two simultaneous providers can both see an absent row at different
+        # keys. Serialize those lookups on their shared, existing source row.
+        if original_id and not _lock_repost_source(db, source):
+            return PostPersistResult(None, False, ())
+
+        # Older feeds used a single ID for the original and the repost. Move only
+        # the storage key, leaving historical tasks, author, text and media intact.
+        # Always acquire the original before the namespaced key.
+        original = _locked_post(db, x_post_id)
+        existing = _locked_post(db, stored_id) if uses_original_id else original
+        if original is not None and original.is_repost and original.repost_original_id is None:
+            recovering_repost = uses_original_id and original.x_source_id == source.id and existing is None
+            recovering_original = not incoming_is_repost and original.x_source_id != source.id
+            if recovering_repost or recovering_original:
+                key = repost_key(original.x_source_id, x_post_id)
+                if not key or _locked_post(db, key) is not None:
+                    log_skip(logger, "post.persist", "ambiguous_repost", source_id=source.id, post_id=x_post_id)
+                    return PostPersistResult(None, False, ())
+                original.x_post_id = key
+                original.repost_original_id = x_post_id
+                db.flush()
+                existing = original if recovering_repost else None
+
+        if original_id and existing is None:
+            if uses_original_id:
+                # A public snapshot cannot distinguish multiple genuine repost
+                # events. Only attach it to the latest known event for this actor.
+                existing = db.scalar(select(XPost).where(
+                    XPost.x_source_id == source.id, XPost.is_repost.is_(True),
+                    XPost.repost_original_id == original_id,
+                ).order_by(XPost.x_created_at.desc(), XPost.id.desc()).limit(1)
+                    .with_for_update().execution_options(populate_existing=True))
+            elif key := repost_key(source.id, original_id):
+                # Distinct official event IDs are never folded together.
+                existing = _locked_post(db, key)
 
         created = False
         post = existing
         if post is None:
-            post = XPost(x_post_id=x_post_id, x_source_id=source.id,
+            post = XPost(x_post_id=stored_id, x_source_id=source.id,
                 author_x_user_id=author_id,
-                conversation_id=data.get("conversation_id") if isinstance(data.get("conversation_id"), str) else None,
-                text=text, media_short_urls=confirmed_media_short_urls(
-                    envelope, text, note_tweet.get("entities") if isinstance(note_text, str) and note_text else data.get("entities")),
+                conversation_id=conversation_id,
+                repost_original_id=original_id, content_restricted=content.restricted,
+                capture_required=capture,
+                text=content.text, media_short_urls=content.media_short_urls,
                 x_created_at=created_at, is_reply="replied_to" in types,
                 is_quote="quoted" in types, is_repost=incoming_is_repost)
             try:
                 with db.begin_nested():
                     db.add(post)
                     db.flush()
-                    self._add_media(db, post, envelope)
+                    self._add_media(post, content.media)
                     db.flush()
             except IntegrityError:
-                post = db.scalar(select(XPost).where(XPost.x_post_id == x_post_id))
+                post = _locked_post(db, stored_id)
                 if post is None:
                     raise
-                if post.x_source_id != source.id:
-                    return PostPersistResult(None, False, ())
             else:
                 created = True
 
+        enriched = False
+        if not created:
+            if (not _same_actor(post, source, author_id)
+                    or (post.is_repost != incoming_is_repost and not content.restricted)
+                    or (original_id and post.repost_original_id not in (None, original_id))):
+                log_skip(logger, "post.persist", "conflicting_identity", source_id=source.id, post_id=x_post_id)
+                db.rollback()
+                return PostPersistResult(None, False, ())
+            if original_id:
+                post.repost_original_id = original_id
+                if not uses_original_id and post.x_post_id == repost_key(source.id, original_id):
+                    # Upgrade the external permalink only. All existing tasks,
+                    # including completed ones, remain bound to the same UUID.
+                    post.x_post_id = x_post_id
+                    post.x_created_at = created_at
+            if conversation_id and (not post.conversation_id or post.conversation_id == x_post_id):
+                post.conversation_id = conversation_id
+            enriched = self._enrich(post, content, types)
+            if post.content_restricted or any(item.url for item in post.media):
+                post.capture_required = False
+            elif enriched or post.text == content.text:
+                post.capture_required = capture
+            if post.content_restricted:
+                from apps.content_privacy import redact_test_snapshots
+                redact_test_snapshots(db, post.id)
+        if advance_cursor and workspace_id is None:
+            source.last_seen_post_id = newer_post_id(source.last_seen_post_id, x_post_id)
+
         db.flush()
         task_ids: list[str] = []
-        if workspace_id:
-            task_ids.extend(db.scalars(select(DeliveryTask.id).where(
-                DeliveryTask.workspace_id == workspace_id, DeliveryTask.post_id == post.id,
-                DeliveryTask.status == DeliveryTaskStatus.queued, DeliveryTask.enqueued_at.is_(None))))
-        elif exclude_workspace_ids is not None and existing is not None:
+        if not created:
             pending_query = select(DeliveryTask.id).where(
                 DeliveryTask.post_id == post.id,
                 DeliveryTask.status == DeliveryTaskStatus.queued,
                 DeliveryTask.enqueued_at.is_(None),
             )
-            if exclude_workspace_ids:
+            if workspace_id:
+                pending_query = pending_query.where(DeliveryTask.workspace_id == workspace_id)
+            elif exclude_workspace_ids:
                 pending_query = pending_query.where(DeliveryTask.workspace_id.notin_(exclude_workspace_ids))
+            if eligible_links is not None:
+                pending_query = pending_query.where(DeliveryTask.workspace_id.in_(eligible_links))
             task_ids.extend(db.scalars(pending_query))
+            if not enriched and workspace_id is None and exclude_workspace_ids is None and eligible_links is None:
+                db.commit()
+                return PostPersistResult(post.id, False, tuple(task_ids))
         filtered = 0
         workspace_counts = Counter()
         rows = db.execute(
@@ -271,6 +336,8 @@ class PostIngestor:
             )
             .where(
                 Subscription.x_source_id == source.id,
+                TelegramChannel.workspace_id == Subscription.workspace_id,
+                *([WorkspaceXSource.id.in_(allowed_link_ids)] if allowed_link_ids is not None else []),
                 *([Subscription.workspace_id == workspace_id] if workspace_id else []),
                 *([Subscription.workspace_id.notin_(exclude_workspace_ids)] if (workspace_id is None and exclude_workspace_ids) else []),
                 Subscription.status == SubscriptionStatus.active,
@@ -280,17 +347,27 @@ class PostIngestor:
             )
         ).all()
         from apps.channel_management import lock_channel
+        limited = limited_ids(db, (rule.id for rule, _ in rows))
         for subscription, channel in sorted(rows, key=lambda row: row[1].id):
+            if subscription.id in limited:
+                filtered += 1
+                workspace_counts[(subscription.workspace_id, "filtered")] += 1
+                continue
             channel = lock_channel(db, channel.id)
             db.refresh(subscription)
-            if channel is None or channel.status != ChannelStatus.active or not channel.bot_can_post or subscription.status != SubscriptionStatus.active:
+            if (channel is None or channel.status != ChannelStatus.active or not channel.bot_can_post
+                    or subscription.status != SubscriptionStatus.active or subscription.x_source_id != source.id
+                    or subscription.channel_id != channel.id or subscription.workspace_id != channel.workspace_id):
                 continue
             link_now = db.scalar(select(WorkspaceXSource).where(
                 WorkspaceXSource.workspace_id == subscription.workspace_id,
                 WorkspaceXSource.x_source_id == source.id).execution_options(populate_existing=True))
             if link_now is None or link_now.status != WorkspaceSourceStatus.enabled:
                 continue
-            if compensation and created_at < max(normalized_utc(link_now.created_at), normalized_utc(subscription.updated_at)):
+            if allowed_link_ids is not None and link_now.id not in allowed_link_ids:
+                continue
+            if compensation and created_at < max(normalized_utc(link_now.created_at),
+                                                 normalized_utc(subscription.activated_at or subscription.updated_at)):
                 continue
             if db.scalar(select(DeliveryTask.id).where(DeliveryTask.channel_id == channel.id,
                     DeliveryTask.post_id == post.id)) is not None:
@@ -300,13 +377,7 @@ class PostIngestor:
                 continue
             workspace_counts[(subscription.workspace_id, 'generated')] += 0
             workspace_counts[(subscription.workspace_id, 'filtered')] += 0
-            if not subscription_matches(
-                subscription,
-                is_reply=post.is_reply,
-                is_quote=post.is_quote,
-                is_repost=post.is_repost,
-                has_image=any(item.media_type == "photo" for item in post.media),
-            ):
+            if not matches_post(subscription, post):
                 filtered += 1
                 workspace_counts[(subscription.workspace_id, 'filtered')] += 1
                 continue
@@ -323,12 +394,14 @@ class PostIngestor:
             db.flush()
             task_ids.append(task.id)
             workspace_counts[(subscription.workspace_id, "generated")] += 1
-        if workspace_id:
+        if advance_cursor and workspace_id:
             # Channel locks precede the link lock, matching unfollow's lock order.
             current_link = db.scalar(select(WorkspaceXSource).where(
                 WorkspaceXSource.workspace_id == workspace_id,
                 WorkspaceXSource.x_source_id == source.id).with_for_update().execution_options(populate_existing=True))
-            if current_link is not None:
+            if (current_link is not None and current_link.status == WorkspaceSourceStatus.enabled
+                    and (allowed_link_ids is None or current_link.id in allowed_link_ids)
+                    and (not compensation or current_link.id == expected_link_id)):
                 current_link.last_seen_post_id = newer_post_id(current_link.last_seen_post_id, x_post_id)
         db.commit()
         return PostPersistResult(post.id, created, tuple(task_ids), filtered,
@@ -336,61 +409,156 @@ class PostIngestor:
 
     @staticmethod
     def _media_url(item: dict[str, Any]) -> str | None:
-        direct_url = item.get("url")
-        if isinstance(direct_url, str) and direct_url:
+        direct_url = _attachment_url(item.get("url"))
+        if item.get("type") == "photo":
             return direct_url
         variants = item.get("variants")
-        if not isinstance(variants, list):
-            return None
-        playable = [
-            variant
-            for variant in variants
-            if (
-                isinstance(variant, dict)
-                and isinstance(variant.get("url"), str)
-                and (variant.get("content_type") == "video/mp4" or ".mp4" in variant["url"])
-            )
-        ]
-        if not playable:
-            return None
-        best = max(
-            playable,
-            key=lambda variant: variant.get("bit_rate") if isinstance(variant.get("bit_rate"), int) else 0,
-        )
-        return str(best["url"])
+        playable = []
+        gif_url = None
+        for variant in variants[:64] if isinstance(variants, list) else ():
+            if not isinstance(variant, dict):
+                continue
+            url = _attachment_url(variant.get("url"))
+            if not url:
+                continue
+            path = urlsplit(url).path.lower()
+            mime = str(variant.get("content_type") or "").lower().partition(";")[0].strip()
+            if path.endswith(".m3u8") or "mpegurl" in mime:
+                continue
+            if item.get("type") == "animated_gif" and (mime == "image/gif" or path.endswith(".gif")):
+                gif_url = url
+                continue
+            if mime != "video/mp4" and not path.endswith(".mp4"):
+                continue
+            rate = variant.get("bit_rate")
+            playable.append((rate if type(rate) is int and rate >= 0 else 0, url))
+        if playable:
+            return max(playable, key=lambda candidate: candidate[0])[1]
+        if gif_url:
+            return gif_url
+        if direct_url and not urlsplit(direct_url).path.lower().endswith(".m3u8"):
+            return direct_url
+        return None
 
     @staticmethod
-    def _add_media(db: Session, post: XPost, envelope: XPostEnvelope) -> None:
-        attachments = envelope.data.get("attachments")
-        media_keys = attachments.get("media_keys") if isinstance(attachments, dict) else None
-        if not isinstance(media_keys, list):
-            return
-        media_items = envelope.includes.get("media")
-        if not isinstance(media_items, list):
-            return
-        by_key = {
-            item.get("media_key"): item
-            for item in media_items
-            if isinstance(item, dict) and isinstance(item.get("media_key"), str)
-        }
-        for position, media_key in enumerate(media_keys):
-            if not isinstance(media_key, str):
-                continue
-            item = by_key.get(media_key)
-            if not isinstance(item, dict) or not isinstance(item.get("type"), str):
-                continue
-            db.add(
-                XPostMedia(
-                    post_id=post.id,
-                    media_key=media_key,
-                    media_type=item["type"],
-                    url=PostIngestor._media_url(item),
-                    preview_image_url=(
-                        item.get("preview_image_url") if isinstance(item.get("preview_image_url"), str) else None
-                    ),
-                    width=item.get("width") if isinstance(item.get("width"), int) else None,
-                    height=item.get("height") if isinstance(item.get("height"), int) else None,
-                    alt_text=item.get("alt_text") if isinstance(item.get("alt_text"), str) else None,
-                    position=position,
-                )
+    def _enrich(post: XPost, content: PostContent, types: set[str]) -> bool:
+        # Never allow a later, less restrictive feed to reconstruct the post.
+        if content.restricted:
+            post.content_restricted = True
+            post.text = content.text
+            post.media_short_urls = []
+            post.media.clear()
+            return False
+        if post.content_restricted:
+            return False
+        changed = False
+        previous = post.text.strip()
+        if len(content.text.strip()) > len(previous) and (
+            not previous or content.expanded_text or previous.rstrip("….") in content.text
+        ):
+            post.text = content.text
+            post.media_short_urls = content.media_short_urls
+            changed = True
+        elif post.text == content.text and content.media_short_urls:
+            known = post.media_short_urls or []
+            post.media_short_urls = list(dict.fromkeys([*known, *content.media_short_urls]))[:64]
+        if not post.is_reply and "replied_to" in types:
+            post.is_reply = True
+            changed = True
+        if not post.is_quote and "quoted" in types:
+            post.is_quote = True
+            changed = True
+        added = PostIngestor._add_media(post, content.media)
+        return changed or added
+
+    @staticmethod
+    def _add_media(post: XPost, media: list[dict]) -> bool:
+        if not media:
+            return False
+        by_key = {row.media_key: row for row in post.media}
+        # Providers use different attachment keys and image size parameters.
+        by_url = {_media_identity(row.url): row for row in post.media if _attachment_url(row.url)}
+        position = max((row.position for row in post.media), default=-1) + 1
+        changed = False
+        for item in media:
+            alt = item.get("alt_text")
+            candidate = XPostMedia(
+                media_key=item["media_key"],
+                media_type=item["type"],
+                url=PostIngestor._media_url(item),
+                preview_image_url=_attachment_url(item.get("preview_image_url")),
+                width=_dimension(item.get("width")),
+                height=_dimension(item.get("height")),
+                alt_text=alt[:4096].replace("\0", "").encode("utf-8", "replace").decode("utf-8")
+                if isinstance(alt, str) else None,
+                position=position,
             )
+            identity = _media_identity(candidate.url) if candidate.url else None
+            row = by_key.get(candidate.media_key) or by_url.get(identity)
+            if row:
+                if row.media_type != candidate.media_type:
+                    continue
+                if row.url and identity and _media_identity(row.url) != identity:
+                    continue
+                for attr in ("url", "preview_image_url", "width", "height", "alt_text"):
+                    if not getattr(row, attr) and getattr(candidate, attr):
+                        setattr(row, attr, getattr(candidate, attr))
+                        changed = True
+                if identity:
+                    by_url[identity] = row
+            elif len(by_key) < MAX_MEDIA_PER_POST:
+                post.media.append(candidate)
+                by_key[candidate.media_key] = candidate
+                if identity:
+                    by_url[identity] = candidate
+                position += 1
+                changed = True
+        return changed
+
+
+def _media_identity(url: str) -> tuple[str, str]:
+    parsed = urlsplit(_attachment_url(url) or "")
+    return parsed.hostname or "", parsed.path
+
+
+def _same_actor(post: XPost, source: XSource, author_id: str) -> bool:
+    if post.x_source_id != source.id:
+        return False
+    if post.author_x_user_id == author_id:
+        return True
+    # An RSS-only source may subsequently have been verified by its public ID.
+    return (post.author_x_user_id == f"rss:{source.username.lower()}"
+            and source.x_user_id == author_id and is_valid_x_post_id(author_id))
+
+
+def _lock_repost_source(db: Session, source: XSource) -> bool:
+    conditions = (XSource.id == source.id, XSource.x_user_id == source.x_user_id,
+                  XSource.username == source.username, XSource.status == XSourceStatus.active)
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite ignores FOR UPDATE. Match the normal channel-lock strategy.
+        return db.execute(update(XSource).where(*conditions).values(updated_at=XSource.updated_at)).rowcount == 1
+    return db.scalar(select(XSource.id).where(*conditions).with_for_update()) is not None
+
+
+def _locked_post(db: Session, stored_id: str) -> XPost | None:
+    return db.scalar(select(XPost).where(XPost.x_post_id == stored_id)
+                     .with_for_update().execution_options(populate_existing=True))
+
+
+def _attachment_url(value: Any) -> str | None:
+    if (not isinstance(value, str) or len(value) > 4096 or not value.isascii()
+            or not value.isprintable() or " " in value or "\\" in value or "#" in value):
+        return None
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme == "https" and parsed.hostname in {"pbs.twimg.com", "video.twimg.com"}
+                and parsed.username is None and parsed.port in (None, 443)
+                and not parsed.netloc.endswith(":") and len(parsed.path) > 1):
+            return value
+    except ValueError:
+        pass
+    return None
+
+
+def _dimension(value: Any) -> int | None:
+    return value if type(value) is int and 0 < value <= 2_147_483_647 else None

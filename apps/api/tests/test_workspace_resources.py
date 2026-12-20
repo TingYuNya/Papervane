@@ -188,6 +188,11 @@ def test_legacy_paused_subscription_cannot_activate_before_verification(client, 
     cannot_delete_channel = client.delete(f"/api/v1/workspaces/{workspace_id}/channels/{channel['id']}")
     assert cannot_delete_channel.status_code == 409
     assert client.delete(f"/api/v1/workspaces/{workspace_id}/subscriptions/{rule['id']}").status_code == 204
+    assert client.delete(f"/api/v1/workspaces/{workspace_id}/channels/{channel['id']}").status_code == 403
+    from apps.api.app.db import ChannelAuthorization
+    with app.state.database.session_factory.begin() as db:
+        owner = db.scalar(select(TelegramUser).where(TelegramUser.telegram_id == 24001))
+        db.add(ChannelAuthorization(channel_id=channel["id"], telegram_user_id=owner.id, telegram_role="creator"))
     assert client.delete(f"/api/v1/workspaces/{workspace_id}/channels/{channel['id']}").status_code == 204
 
 

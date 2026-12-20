@@ -74,6 +74,10 @@ function CredentialForm({ workspaceId, role, notify }: Props) {
 
   async function mutate(action: 'save' | 'remove') {
     if (locked.current || unknown || !canManage || !data || (action === 'save' && !token.trim())) return
+    if (action === 'save' && /[^!-~]/.test(token.trim())) {
+      setError('请只粘贴令牌本身，去掉 Bearer 前缀、空格和换行。')
+      return
+    }
     locked.current = true
     setBusy(true)
     setError('')
@@ -142,8 +146,10 @@ function CredentialForm({ workspaceId, role, notify }: Props) {
   }
 
   const isOptional = data?.required === false
+  const hybrid = data?.mode === 'hybrid' || data?.provider === 'auto'
+  const fixedPublic = data?.mode === 'no_api_public' || data?.mode === 'no_api_rss'
   const collapseOptional = isOptional && Boolean(data && !data.configured && !unknown)
-  const modeSummary = (data?.mode && modeSummaryLabels[data.mode]) ?? '当前采集模式：免推特 API 采集'
+  const modeSummary = (data?.mode && modeSummaryLabels[data.mode]) ?? '采集模式未确认，请联系管理员核对配置。'
 
   const tokenLabel = isOptional
     ? data?.configured
@@ -191,7 +197,8 @@ function CredentialForm({ workspaceId, role, notify }: Props) {
           </div>
         </div>
         <p id={noteId} className="credential-hint">
-          {data.configured ? '留空不会修改现有凭证；密钥加密保存且不回显。' : '密钥加密保存，保存后不会回显。'}
+          {data.configured ? '留空不会修改现有凭证，密钥加密保存且不回显。' : '密钥加密保存，保存后不会回显。'}
+          {!fixedPublic && '使用官方 X API 可能产生费用，请先核对用量和预算。'}
         </p>
         <div className="form-actions credential-form-actions">
           <button className="btn btn-primary credential-submit-btn" type="submit" disabled={busy || !token.trim()}>
@@ -274,14 +281,18 @@ function CredentialForm({ workspaceId, role, notify }: Props) {
                   </span>
                   <div className="credential-mode-body">
                     <div className="credential-mode-head">
-                      <span className="credential-row-title">免推特 API 采集</span>
+                      <span className="credential-row-title">{hybrid ? '混合采集' : fixedPublic ? '免推特 API 采集' : '可选凭证'}</span>
                       <StatusBadge tone="success" variant="dot">
                         已启用
                       </StatusBadge>
                     </div>
                     <p className="credential-mode-line">{modeSummary}</p>
                     <p className="credential-row-desc">
-                      未配置凭证也可正常添加账号和自动转发；仅当你想使用自己的官方 X API 凭证时才需填写。
+                      {hybrid
+                        ? '保存有效凭证后会优先使用官方 X API，可能产生费用。未配置时使用公开来源。'
+                        : fixedPublic
+                          ? '无需填写凭证。当前固定使用公开来源，保存凭证不会切换到官方 X API。'
+                          : '启用官方 X API 前请核对收费和采集设置。'}
                     </p>
                   </div>
                 </div>
@@ -344,7 +355,7 @@ function CredentialForm({ workspaceId, role, notify }: Props) {
                             已配置凭证
                           </StatusBadge>
                         </div>
-                        <p className="credential-row-desc">移除后将自动回退到免 API 采集。</p>
+                        <p className="credential-row-desc">{hybrid ? '移除后将自动回退到免 API 采集。' : '凭证已保存，实际采集方式由服务配置决定。'}</p>
                       </div>
                     </div>
                     <GroupedBlock className="credential-body">
@@ -431,8 +442,10 @@ function CredentialForm({ workspaceId, role, notify }: Props) {
         onOpenChange={handleRemoveSheetChange}
         title="移除工作空间 X 凭证？"
         description={
-          isOptional
+          hybrid
             ? '移除后将回退到免推特 API 采集模式，已有来源、规则与投递记录保留。'
+            : fixedPublic
+              ? '移除后仍使用公开来源，已有规则和记录保留。'
             : '移除后，此工作空间将无法使用该凭证采集新内容。已有来源、规则与投递记录会保留。'
         }
         confirmLabel={busy ? '正在移除…' : '确认移除凭证'}

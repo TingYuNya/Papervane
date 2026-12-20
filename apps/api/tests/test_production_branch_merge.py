@@ -39,7 +39,7 @@ def assert_branch_merge_preserves_data(engine, starting_revision):
         'audit_logs': dict(id='audit-1', actor_user_id='user-1', workspace_id='workspace-1', action='synthetic.preserved', target_type='delivery', target_id='delivery-1', created_at=now),
     }
     if 'is_demo' in metadata.tables['web_sessions'].c:
-        samples['web_sessions']['is_demo'] = True
+        samples['web_sessions']['is_demo'] = False
     if 'workspace_x_credentials' in metadata.tables:
         samples['workspace_x_sources'].update(stream_rule_id='private-rule', last_seen_post_id='456')
         samples['workspace_x_credentials'] = dict(workspace_id='workspace-1', encrypted_token='synthetic-encrypted-value', token_fingerprint='f' * 64, created_at=now, updated_at=now)
@@ -53,7 +53,9 @@ def assert_branch_merge_preserves_data(engine, starting_revision):
     with engine.begin() as connection:
         upgrade_on_connection(connection, 'head')
     with engine.connect() as connection:
-        assert connection.execute(text('SELECT version_num FROM alembic_version')).scalars().all() == ['20261018_0021']
+        assert connection.execute(text('SELECT version_num FROM alembic_version')).scalars().all() == ['20261220_0025']
+        assert connection.execute(text("SELECT capture_required FROM x_posts")).scalar_one() == 0
+        assert connection.execute(text("SELECT require_video FROM subscriptions")).scalar_one() == 0
         for table in metadata.sorted_tables:
             if table.name != 'alembic_version':
                 assert connection.execute(select(table).order_by(*table.primary_key.columns)).all() == before[table.name], table.name
@@ -78,7 +80,11 @@ def test_both_migration_branches_preserve_every_existing_column(tmp_path, starti
 
 def test_migration_graph_has_one_merged_head():
     script = ScriptDirectory.from_config(Config('alembic.ini'))
-    assert script.get_heads() == ['20261018_0021']
+    assert script.get_heads() == ['20261220_0025']
+    assert script.get_revision('20261220_0025').down_revision == '20261220_0024'
+    assert script.get_revision('20261220_0024').down_revision == '20261217_0023'
+    assert script.get_revision('20261217_0023').down_revision == '20261217_0022'
+    assert script.get_revision('20261217_0022').down_revision == '20261018_0021'
     assert script.get_revision('20261018_0021').down_revision == '20261017_0020'
     assert script.get_revision('20261017_0020').down_revision == '20261016_0019'
     assert script.get_revision('20261016_0019').down_revision == '20261016_0018'

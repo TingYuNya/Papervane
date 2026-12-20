@@ -1,3 +1,20 @@
-{$SITE_DOMAIN:relay.example.com} {
-    reverse_proxy web:80
+{
+	log {
+		exclude http.log.error
+	}
+}
+
+https://{$SITE_DOMAIN} {
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+	}
+
+	@backend path /api/* /health/*
+	reverse_proxy @backend api:8000 {
+		header_up -Forwarded
+		header_up -X-Real-IP
+	}
+
+	reverse_proxy web:80
 }

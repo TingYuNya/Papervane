@@ -5,8 +5,7 @@ from contextlib import contextmanager
 
 import pytest
 from sqlalchemy import select, delete
-from apps.api.app.db import (PlatformPolicy, XRequestDay, TelegramUser, Subscription, SubscriptionStatus,
-                            TelegramChannel, ChannelStatus, XSource, XSourceStatus, AuditLog)
+from apps.api.app.db import (PlatformPolicy, XRequestDay, TelegramUser, TelegramChannel, ChannelStatus, XSource, XSourceStatus, AuditLog)
 from apps.platform_policy import XRequestBudget, RequestLimitReached, PolicyUnavailable
 from apps.x_api import XApi, XApiError
 from apps.api.tests.test_workspace_resources import login, create_channel, create_source, create_rule

@@ -246,6 +246,11 @@ describe('第 2 波交互提速、按钮层级与设置重构', () => {
     )
 
     expect(await screen.findByRole('dialog', { name: '在 Telegram Bot 中完成绑定' })).toBeVisible()
+    expect(await screen.findByRole('link', { name: '在 Telegram 中打开 Bot' }))
+      .toHaveAttribute('href', 'https://t.me/relaydesk_bot?start=connect_w')
+    expect(screen.getByText('空间编号 w')).toBeVisible()
+    expect(screen.getByText(/核对空间编号后点「绑定频道」/)).toBeVisible()
+    expect(screen.queryByText(/\/connect/)).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '关闭' }))
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
     expect(screen.getByLabelText('当前地址查询')).toHaveTextContent('')

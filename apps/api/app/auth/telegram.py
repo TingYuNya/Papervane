@@ -26,15 +26,23 @@ class TelegramMiniAppUser(BaseModel):
     @field_validator("id")
     @classmethod
     def require_positive_id(cls, value: int) -> int:
-        if value <= 0:
+        if not 0 < value < 2**63:
             raise ValueError("Telegram user id 无效")
         return value
 
     @field_validator("first_name")
     @classmethod
     def require_first_name(cls, value: str) -> str:
-        if not value.strip():
+        if not value.strip() or len(value) > 255 or "\x00" in value:
             raise ValueError("Telegram first_name 不能为空")
+        return value
+
+    @field_validator("last_name", "username", "language_code", "photo_url")
+    @classmethod
+    def safe_profile_field(cls, value, info):
+        limit = {"last_name": 255, "username": 64, "language_code": 16, "photo_url": 4096}
+        if value is not None and ("\x00" in value or len(value) > limit[info.field_name]):
+            raise ValueError("Telegram 资料格式无效")
         return value
 
 

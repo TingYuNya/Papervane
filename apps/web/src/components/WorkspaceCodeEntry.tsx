@@ -108,7 +108,7 @@ export function WorkspaceCodeEntry({
               maxLength={128}
               placeholder="粘贴空间开通码"
               autoComplete="off"
-              autoCapitalize="characters"
+              autoCapitalize="none"
               autoCorrect="off"
               spellCheck={false}
               enterKeyHint="go"

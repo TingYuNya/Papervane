@@ -8,6 +8,7 @@ import http.client
 from io import BytesIO
 import ipaddress
 import json
+import logging
 import math
 import re
 import socket
@@ -17,13 +18,14 @@ import time
 from typing import Any, Callable, Protocol, runtime_checkable
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
-from urllib.request import Request, build_opener, getproxies
+from urllib.request import Request
 import xml.etree.ElementTree as ET
 from xml.parsers import expat
 import zlib
 
 from apps.avatars import valid_x_avatar_url
-from apps.x_api import NoRedirect, XApiError, XPostEnvelope, XUser
+from apps.runtime_guard import OperationTimeout, check_deadline, log_skip, remaining_timeout
+from apps.x_api import XApiError, XPostEnvelope, XPostPage, XUser
 
 
 DEFAULT_FXTWITTER_BASE_URL = "https://api.fxtwitter.com"
@@ -44,8 +46,12 @@ POOL_IDLE_TTL_SECONDS = 30.0
 X_USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
 NUMERIC_ID_RE = re.compile(r"^[0-9]{1,32}$")
 TCO_URL_RE = re.compile(r"https?://t\.co/[A-Za-z0-9]+")
-STATUS_ID_RE = re.compile(r"/status(?:es)?/([0-9]{1,32})(?:[/?#]|$)")
-STATUS_HANDLE_ID_RE = re.compile(r"(?:/i/web|/([A-Za-z0-9_]{1,32}))/status(?:es)?/([0-9]{1,32})(?:[/?#]|$)", re.IGNORECASE)
+STATUS_HANDLE_ID_RE = re.compile(r"(?:/i/web|/([A-Za-z0-9_]{1,15}))/status(?:es)?/([0-9]{1,32})(?:/(?:photo|video)/[1-9][0-9]*)?/?", re.IGNORECASE)
+STATUS_HOSTS = frozenset({
+    "x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com",
+    "m.twitter.com", "fxtwitter.com", "fixupx.com", "vxtwitter.com",
+})
+RETWEETER_RE = re.compile(r"^RT\s+by\s+@([A-Za-z0-9_]{1,15})(?=[:\s]|$)", re.IGNORECASE)
 XXE_FORBIDDEN_TEXT_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 RT_PREFIX_RE = re.compile(
     r"^(?:RT(?:[ \t]{1,4}by)?[ \t]{1,4}@[A-Za-z0-9_]{1,15}:?|Re[ \t]{1,4}@[A-Za-z0-9_]{1,15}:|Reposted[ \t]{1,4})",
@@ -68,7 +74,7 @@ HTML_VOID_TAGS = frozenset(
 REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 _SSL_CONTEXT_LOCK = threading.Lock()
 _SHARED_SSL_CONTEXT: ssl.SSLContext | None = None
-_NO_REDIRECT_OPENER = build_opener(NoRedirect)
+_LOGGER = logging.getLogger(__name__)
 
 
 def _get_ssl_context() -> ssl.SSLContext:
@@ -195,6 +201,10 @@ class _PooledHttpResponse:
                 pass
 
 
+class _BlockedResolution(URLError):
+    """A public endpoint resolved to an address that must never be contacted."""
+
+
 class _SafeHttpConnectionPool:
     def __init__(
         self,
@@ -231,7 +241,7 @@ class _SafeHttpConnectionPool:
             try:
                 _validate_ip_address(address, allow_private=allow_private)
             except ValueError as exc:
-                raise URLError("Resolved IP address is blocked") from exc
+                raise _BlockedResolution("Resolved IP address is blocked") from exc
         return addresses[0]
 
     def _open_new_connection(
@@ -248,7 +258,8 @@ class _SafeHttpConnectionPool:
             return self._connection_factory(scheme, host, port, timeout, ctx)
         pinned_ip = self._resolve_pinned_ip(host, port, allow_private=allow_private)
         if scheme == "https":
-            assert ctx is not None
+            if ctx is None:
+                raise RuntimeError("TLS context unavailable")
             return _PinnedHTTPSConnection(host, port, pinned_ip=pinned_ip, timeout=timeout, context=ctx)
         return _PinnedHTTPConnection(host, port, pinned_ip=pinned_ip, timeout=timeout)
 
@@ -335,12 +346,15 @@ class _SafeHttpConnectionPool:
         reusable = method == "GET"
 
         for attempt in range(2):
+            timeout = remaining_timeout(timeout)
             conn, from_pool = self._checkout(key, float(timeout)) if reusable else (
                 self._open_new_connection(scheme, hostname, port, float(timeout), allow_private=allow_private),
                 False,
             )
             try:
+                check_deadline()
                 conn.request(method, target, headers=headers)
+                check_deadline()
                 response = conn.getresponse()
             except (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError):
                 try:
@@ -384,10 +398,7 @@ _HTTP_POOL = _SafeHttpConnectionPool()
 
 
 def urlopen(request: Request, *, timeout: int | float):
-    scheme = (urlsplit(request.full_url).scheme or "").lower()
-    proxies = getproxies()
-    if proxies and (scheme in proxies or "all" in proxies):
-        return _NO_REDIRECT_OPENER.open(request, timeout=timeout)
+    # Implicit proxies would resolve the host again, bypassing IP pinning.
     return _HTTP_POOL.open(request, timeout=timeout)
 
 
@@ -474,8 +485,8 @@ def validate_fxtwitter_base_url(base_url: str) -> str:
     try:
         parsed = urlsplit(base_url)
         port = parsed.port
-    except ValueError as exc:
-        raise ValueError("Invalid FxTwitter base_url") from exc
+    except ValueError:
+        raise ValueError("Invalid FxTwitter base_url") from None
     if port is not None and not (1 <= port <= 65535):
         raise ValueError("Invalid FxTwitter port")
     if (
@@ -519,8 +530,8 @@ def _validate_rss_url_template(url_template: str) -> tuple[str, str, str]:
     try:
         parsed = urlsplit(sample)
         port = parsed.port
-    except ValueError as exc:
-        raise ValueError("Invalid RSS url_template") from exc
+    except ValueError:
+        raise ValueError("Invalid RSS url_template") from None
     if port is not None and not (1 <= port <= 65535):
         raise ValueError("Invalid RSS url_template port")
     if (
@@ -614,7 +625,7 @@ def _normalize_twimg_media_url(value: Any, *, allow_avatar: bool = False) -> str
     except ValueError:
         return None
     hostname = (parsed.hostname or "").lower()
-    if hostname not in ALLOWED_MEDIA_HOSTS:
+    if hostname not in ALLOWED_MEDIA_HOSTS or parsed.username is not None or parsed.password is not None or parsed.fragment:
         return None
     if parsed.scheme == "http":
         if port not in (None, 80):
@@ -624,8 +635,6 @@ def _normalize_twimg_media_url(value: Any, *, allow_avatar: bool = False) -> str
         if port not in (None, 443):
             return None
     else:
-        return None
-    if parsed.username is not None or parsed.password is not None or parsed.fragment:
         return None
     if not parsed.path.startswith("/") or len(parsed.path) <= 1:
         return None
@@ -649,11 +658,24 @@ def _normalize_twimg_media_url(value: Any, *, allow_avatar: bool = False) -> str
     return normalized
 
 
+def _is_gif_type(value: Any) -> bool:
+    return isinstance(value, str) and value.partition(";")[0].strip().lower() in {"image/gif", "gif", "animated_gif"}
+
+
+def _is_gif_url(url: str) -> bool:
+    parsed = urlsplit(url)
+    return parsed.path.lower().endswith(".gif") or (
+        parsed.hostname == "pbs.twimg.com" and any(
+            key.lower() == "format" and value.lower() == "gif" for key, value in parse_qsl(parsed.query)
+        )
+    )
+
+
 def _parse_datetime(value: Any) -> datetime | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        if not math.isfinite(value) or value < 0 or value > 4102444800:
+        if value < 0 or value > 4102444800 or not math.isfinite(value):
             return None
         try:
             return datetime.fromtimestamp(value, tz=timezone.utc)
@@ -667,12 +689,12 @@ def _parse_datetime(value: Any) -> datetime | None:
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
         return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
-    except ValueError:
+    except (OverflowError, ValueError):
         pass
     try:
         parsed = datetime.strptime(text, "%a %b %d %H:%M:%S %z %Y")
         return parsed.astimezone(timezone.utc)
-    except ValueError:
+    except (OverflowError, ValueError):
         pass
     try:
         parsed = parsedate_to_datetime(text)
@@ -716,16 +738,178 @@ def _as_non_empty_id(value: Any) -> str | None:
 def _as_positive_int(value: Any) -> int | None:
     if isinstance(value, bool):
         return None
-    if isinstance(value, int) and value > 0:
+    if isinstance(value, int) and 0 < value <= 2_147_483_647:
         return value
-    if isinstance(value, str) and value.isascii() and value.isdecimal():
+    if isinstance(value, str) and len(value) <= 10 and value.isascii() and value.isdecimal():
         parsed = int(value)
-        return parsed if parsed > 0 else None
+        return parsed if 0 < parsed <= 2_147_483_647 else None
     return None
 
 
 def _strip_tco(text: str) -> str:
     return TCO_URL_RE.sub("", text)
+
+
+def _numeric_id(value: Any) -> str | None:
+    candidate = _as_non_empty_id(value)
+    return candidate if candidate and NUMERIC_ID_RE.fullmatch(candidate) else None
+
+
+def _validate_source(x_user_id: str, username: str | None) -> str | None:
+    handle = _validate_username(username) if username is not None else None
+    if isinstance(x_user_id, str) and x_user_id.startswith("rss:"):
+        name = _validate_username(x_user_id[4:])
+        if handle and name.lower() != handle.lower():
+            raise ValueError("RSS 账号与指定的用户名不一致")
+        return handle or name
+    if not isinstance(x_user_id, str) or not NUMERIC_ID_RE.fullmatch(x_user_id):
+        raise ValueError("Invalid x_user_id")
+    return handle
+
+
+def _actor_name(actor: Any) -> str | None:
+    name = (actor.get("screen_name") or actor.get("username")) if isinstance(actor, dict) else actor
+    return name if isinstance(name, str) and X_USERNAME_RE.fullmatch(name) else None
+
+
+def _reposter(item: dict[str, Any]) -> Any:
+    return item["reposted_by"] if item.get("reposted_by") is not None else item.get("retweeted_by")
+
+
+def _unavailable(item: dict[str, Any]) -> bool:
+    author = item.get("author")
+    return bool(
+        item.get("type") == "tombstone" or item.get("withheld") or item.get("deleted") is True
+        or (isinstance(author, dict) and author.get("protected") is True)
+    )
+
+
+def _clean_text(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.replace("\x00", "").encode("utf-8", "replace").decode("utf-8")
+
+
+def _fx_article(item: dict[str, Any]) -> dict[str, str]:
+    article = item.get("article")
+    if not isinstance(article, dict):
+        return {}
+    normalized = {key: _clean_text(article.get(key)) for key in ("title", "preview_text", "plain_text")}
+    content = article.get("content")
+    if not normalized["plain_text"]:
+        normalized["plain_text"] = _clean_text(article.get("text")) or _clean_text(content)
+    if not normalized["plain_text"] and isinstance(content, dict):
+        blocks = content.get("blocks")
+        if isinstance(blocks, list):
+            normalized["plain_text"] = "\n".join(
+                _clean_text(block.get("text")) for block in blocks if isinstance(block, dict)
+            ).strip()
+    return {key: val for key, val in normalized.items() if val}
+
+
+def _fx_poll(item: dict[str, Any]) -> dict[str, Any] | None:
+    poll = item.get("poll")
+    if not isinstance(poll, dict):
+        return None
+    choices = poll.get("choices") or poll.get("options")
+    if not isinstance(choices, list):
+        return None
+    options = []
+    for choice in choices[:32]:
+        if not isinstance(choice, dict):
+            continue
+        label = _clean_text(choice.get("label")).strip()
+        if not label:
+            continue
+        option: dict[str, Any] = {"label": label}
+        votes = choice.get("count", choice.get("votes"))
+        if type(votes) is int and votes >= 0:
+            option["votes"] = votes
+        options.append(option)
+    if not options:
+        return None
+    result: dict[str, Any] = {"options": options}
+    end = _parse_datetime(poll.get("ends_at") or poll.get("end_datetime"))
+    status = poll.get("voting_status")
+    if end:
+        result["end_datetime"] = _format_utc_iso(end)
+        if status not in ("open", "closed"):
+            status = "closed" if end <= datetime.now(timezone.utc) else "open"
+    if status in ("open", "closed"):
+        result["voting_status"] = status
+    return result
+
+
+def _fx_card(item: dict[str, Any]) -> dict[str, str]:
+    media = item.get("media")
+    card = item.get("card")
+    if not isinstance(card, dict) and isinstance(media, dict):
+        card = media.get("broadcast") or media.get("external")
+    if not isinstance(card, dict):
+        return {}
+    result = {key: _clean_text(card.get(key)) for key in ("title", "description")}
+    if card.get("state") in ("LIVE", "ENDED"):
+        result["description"] = "直播中" if card["state"] == "LIVE" else "直播已结束"
+    if url := _web_link(card.get("expanded_url")) or _web_link(card.get("url")):
+        result["url"] = url
+    return {key: value for key, value in result.items() if value}
+
+
+def _fx_restricted_attachment(post: dict[str, Any]) -> bool:
+    # Normalization discards most provider metadata. Retain visibility before
+    # converting an unplayable attachment into a public-page fallback.
+    def hidden(value: Any) -> bool:
+        for item in value if isinstance(value, list) else (value,):
+            if isinstance(item, dict) and (_unavailable(item) or any(item.get(k) is True for k in (
+                "protected", "possibly_sensitive", "subscribers_only", "is_subscriber_only", "super_followers_only",
+            ))):
+                return True
+        return False
+
+    for key, fields in (
+        ("media", ("all", "photos", "videos", "gifs", "audio", "voice", "broadcast", "external")),
+        ("article", ("cover_media", "media_entities")), ("card", ("image",)), ("poll", ()),
+        ("community_note", ()), ("note_tweet", ()),
+    ):
+        node = post.get(key)
+        if hidden(node) or (isinstance(node, dict) and any(hidden(node.get(field)) for field in fields)):
+            return True
+    return False
+
+
+def _web_link(value: Any) -> str | None:
+    """Only display ordinary public links. Never fetch the targets here."""
+    if not isinstance(value, str) or not value or len(value) > 2048 or _has_unsafe_chars(value):
+        return None
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme not in ("http", "https") or parsed.username is not None or not parsed.hostname:
+            return None
+        if parsed.port == 0:
+            return None
+        _validate_host_safety(parsed.hostname, allow_private=False)
+    except ValueError:
+        return None
+    return value
+
+
+def _status_link(value: str, extra_host: str | None = None) -> tuple[str | None, str] | None:
+    if not value or len(value) > 2048 or _has_unsafe_chars(value):
+        return None
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme not in ("http", "https") or parsed.username is not None or
+                not parsed.hostname or (parsed.hostname not in STATUS_HOSTS and parsed.hostname != extra_host)):
+            return None
+        if parsed.hostname in STATUS_HOSTS and parsed.port not in (None, 443 if parsed.scheme == "https" else 80):
+            return None
+    except ValueError:
+        return None
+    match = STATUS_HANDLE_ID_RE.fullmatch(parsed.path)
+    if not match:
+        return None
+    name = (match.group(1) or "").lower()
+    return (name if name and name != "i" else None, match.group(2))
 
 
 def _local_tag(tag: str) -> str:
@@ -734,12 +918,42 @@ def _local_tag(tag: str) -> str:
     return tag.lower()
 
 
+_RSS_RESTRICTION_FLAGS = frozenset({
+    "restricted", "protected", "withheld", "deleted", "possiblysensitive", "sensitive",
+    "subscribersonly", "issubscriberonly", "superfollowersonly",
+})
+
+
+def _rss_restricted(entry: ET.Element) -> bool:
+    """Read explicit flags on the entry and its author, never words in a post or quote."""
+
+    def enabled(name: str, value: str | None) -> bool:
+        key = _local_tag(name).replace("_", "").replace("-", "")
+        return key in _RSS_RESTRICTION_FLAGS and (value or "").strip().lower() in {"true", "1", "yes"}
+
+    def has_flag(node: ET.Element) -> bool:
+        return any(enabled(k, v) for k, v in node.attrib.items()) or any(
+            enabled(child.tag, child.text) for child in node
+        )
+
+    return has_flag(entry) or any(
+        has_flag(child) for child in entry if _local_tag(child.tag) in {"author", "creator"}
+    )
+
+
 def _decode_xml_bytes(raw: bytes) -> str:
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16")
-    if raw.startswith(b"\xef\xbb\xbf"):
-        return raw.decode("utf-8-sig")
-    return raw.decode("utf-8")
+        text = raw.decode("utf-16")
+        allowed = {"utf-16", "utf-16le" if raw.startswith(b"\xff\xfe") else "utf-16be"}
+    else:
+        text = raw.decode("utf-8-sig")
+        allowed = {"utf-8", "utf8", "us-ascii"}
+    if re.match(r"<\?xml\s", text):
+        declaration = text.partition("?>")[0]
+        encoding = re.search(r"""encoding\s*=\s*["']([^"']+)["']""", declaration, re.IGNORECASE)
+        if encoding and encoding[1].lower() not in allowed:
+            raise ValueError("Unsupported XML encoding")
+    return text
 
 
 def _strip_cdata_sections(text: str) -> str:
@@ -785,6 +999,8 @@ def _safe_parse_xml(raw: bytes) -> ET.Element:
         nonlocal depth, element_count
         depth += 1
         element_count += 1
+        if not element_count % 128:
+            check_deadline()
         if depth > MAX_XML_DEPTH:
             raise ValueError("XML nesting depth limit exceeded")
         if element_count > MAX_XML_ELEMENTS:
@@ -808,7 +1024,7 @@ def _safe_parse_xml(raw: bytes) -> ET.Element:
     parser.CharacterDataHandler = builder.data
     parser.buffer_text = True
 
-    parser.Parse(text.encode("utf-8"), True)
+    parser.Parse(text, True)
     return builder.close()
 
 
@@ -822,9 +1038,10 @@ class _RssHtmlExtractor(HTMLParser):
         self._quote_depth = 0
         self._tag_stack: list[tuple[str, bool]] = []
         self._video_poster_stack: list[str | None] = []
+        self._anchor: tuple[str, int] | None = None
 
     def _add_media_candidate(self, candidate: dict[str, Any]) -> None:
-        if len(self.media_candidates) < MAX_RSS_MEDIA_CANDIDATES:
+        if not self._quote_depth and not self._skip_depth and len(self.media_candidates) < MAX_RSS_MEDIA_CANDIDATES:
             self.media_candidates.append(candidate)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -840,11 +1057,12 @@ class _RssHtmlExtractor(HTMLParser):
             self._tag_stack.append((lower, is_quote))
             if is_quote:
                 self._quote_depth += 1
-        if lower == "a" and self._quote_depth > 0:
-            href = attr_map.get("href", "")
-            match = STATUS_ID_RE.search(href)
-            if match:
-                self.quoted_status_ids.append(match.group(1))
+        if lower == "a":
+            href = _web_link(attr_map.get("href", ""))
+            if href:
+                self._anchor = (href, len(self.text_parts))
+                if self._quote_depth > 0 and (target := _status_link(href)):
+                    self.quoted_status_ids.append(target[1])
         if lower == "img":
             src = attr_map.get("src", "").strip()
             if src:
@@ -852,6 +1070,7 @@ class _RssHtmlExtractor(HTMLParser):
                     {
                         "url": src,
                         "hint": "photo",
+                        "content_type": attr_map.get("type", "").strip().lower(),
                         "alt_text": attr_map.get("alt", "").strip() or None,
                         "width": _as_positive_int(attr_map.get("width")),
                         "height": _as_positive_int(attr_map.get("height")),
@@ -871,14 +1090,15 @@ class _RssHtmlExtractor(HTMLParser):
                         "height": _as_positive_int(attr_map.get("height")),
                     }
                 )
-        elif lower == "source":
+        elif lower in {"source", "audio"}:
             src = attr_map.get("src", "").strip()
             if src:
                 poster = self._video_poster_stack[-1] if self._video_poster_stack else None
+                audio = lower == "audio" or (self._tag_stack and self._tag_stack[-1][0] == "audio")
                 self._add_media_candidate(
                     {
                         "url": src,
-                        "hint": "video",
+                        "hint": "audio" if audio else "video",
                         "content_type": attr_map.get("type", "").strip().lower(),
                         "preview_image_url": poster,
                     }
@@ -889,6 +1109,12 @@ class _RssHtmlExtractor(HTMLParser):
         if lower in {"script", "style"} and self._skip_depth > 0:
             self._skip_depth -= 1
             return
+        if lower == "a" and self._anchor:
+            href, begin = self._anchor
+            self._anchor = None
+            label = "".join(self.text_parts[begin:]).strip()
+            if href not in label and not label.startswith(("@", "#")):
+                self.text_parts.append(f" ({href})" if label else href)
         if lower in {"p", "div", "blockquote", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"}:
             self.text_parts.append("\n")
         if lower == "video" and self._video_poster_stack:
@@ -912,6 +1138,32 @@ class _RssHtmlExtractor(HTMLParser):
         lines = [INLINE_WHITESPACE_RE.sub(" ", line).strip() for line in joined.split("\n")]
         collapsed = EXCESS_NEWLINES_RE.sub("\n\n", "\n".join(lines))
         return collapsed.strip()
+
+    @classmethod
+    def from_block(cls, block: ET.Element, *, is_atom: bool) -> "_RssHtmlExtractor":
+        parser = cls()
+        if len(block):
+            # XHTML is already decoded XML. Walking the tree keeps namespace
+            # prefixes out of tag names and retains text before/after children.
+            def visit(node: ET.Element) -> None:
+                if node.text:
+                    parser.handle_data(node.text)
+                for child in node:
+                    tag = _local_tag(child.tag)
+                    parser.handle_starttag(tag, [(_local_tag(k), v) for k, v in child.attrib.items()])
+                    visit(child)
+                    parser.handle_endtag(tag)
+                    if child.tail:
+                        tail = child.tail.lstrip() if tag in ("br", "hr") else child.tail
+                        parser.handle_data(tail)
+
+            visit(block)
+        elif is_atom and block.attrib.get("type", "text").lower() in ("text", "text/plain"):
+            parser.handle_data((block.text or "")[:MAX_HTML_INPUT_CHARS])
+        else:
+            parser.feed((block.text or "")[:MAX_HTML_INPUT_CHARS])
+            parser.close()
+        return parser
 
 
 class _BaseHttpXProvider:
@@ -937,10 +1189,10 @@ class _BaseHttpXProvider:
 
         try:
             self._budget.reserve()
-        except RequestLimitReached as exc:
-            raise XApiError(429, "local_request_limit", "本地 UTC 日请求上限已达到") from exc
-        except PolicyUnavailable as exc:
-            raise XApiError(None, "local_budget_unavailable", "本地请求预算暂不可用") from exc
+        except RequestLimitReached:
+            raise XApiError(429, "local_request_limit", "本地 UTC 日请求上限已达到") from None
+        except PolicyUnavailable:
+            raise XApiError(None, "local_budget_unavailable", "本地请求预算暂不可用") from None
 
     def _observe(self, event: str, status: int | None = None) -> None:
         if self._observer:
@@ -960,9 +1212,10 @@ class _BaseHttpXProvider:
             method="GET",
         )
         setattr(request, "_relaydesk_allow_private_ip", self._allow_private_ip)
+        check_deadline()
         self._check_budget()
         self._observe("attempt")
-        effective_timeout = min(self._timeout_seconds, 30)
+        effective_timeout = remaining_timeout(min(self._timeout_seconds, 30))
         deadline = time.monotonic() + effective_timeout
         try:
             with urlopen(request, timeout=effective_timeout) as response:
@@ -981,6 +1234,7 @@ class _BaseHttpXProvider:
                 raw = bytearray()
                 compressed_total = 0
                 while True:
+                    check_deadline()
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError(f"{provider_label} response deadline")
@@ -1009,6 +1263,9 @@ class _BaseHttpXProvider:
                             self._observe("invalid_response")
                             raise XApiError(None, "invalid_response", f"{provider_label} 解压响应超过大小限制")
                 if decompressor is not None:
+                    if not decompressor.eof or decompressor.unused_data:
+                        self._observe("invalid_response")
+                        raise XApiError(None, "invalid_response", f"{provider_label} gzip 响应不完整或包含多余数据")
                     budget_left = MAX_RESPONSE_BYTES - len(raw)
                     tail = decompressor.flush(budget_left + 1)
                     raw.extend(tail)
@@ -1022,6 +1279,12 @@ class _BaseHttpXProvider:
         except zlib.error:
             self._observe("invalid_response")
             raise XApiError(None, "invalid_response", f"{provider_label} gzip 响应损坏") from None
+        except OperationTimeout:
+            raise
+        except _BlockedResolution:
+            self._observe("network_error")
+            log_skip(_LOGGER, "public.resolve", "address_blocked")
+            raise XApiError(None, "address_blocked", "采集源域名解析到了不允许访问的地址") from None
         except (URLError, TimeoutError, socket.timeout, http.client.HTTPException, OSError):
             self._observe("network_error")
             raise XApiError(None, "network_unavailable", f"无法连接 {provider_label}") from None
@@ -1032,6 +1295,7 @@ class _BaseHttpXProvider:
 class FxTwitterProvider(_BaseHttpXProvider):
     provider_name = "fxtwitter"
     supports_stream = False
+    supports_pagination = True
 
     def __init__(
         self,
@@ -1058,19 +1322,21 @@ class FxTwitterProvider(_BaseHttpXProvider):
         )
         try:
             payload = json.loads(raw)
-        except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        except (ValueError, UnicodeDecodeError, RecursionError):
             self._observe("invalid_response")
-            raise XApiError(None, "invalid_response", "FxTwitter 返回了无效 JSON") from exc
+            raise XApiError(None, "invalid_response", "FxTwitter 返回了无效 JSON") from None
         if not isinstance(payload, dict):
             self._observe("invalid_response")
             raise XApiError(None, "invalid_response", "FxTwitter 返回格式无效")
         code = payload.get("code")
         if isinstance(code, int) and not isinstance(code, bool) and code >= 400:
             if code == 404:
+                if payload.get("reason") in ("protected", "private", "suspended", "blocked"):
+                    raise XApiError(403, "access_denied", "账号受限，无法采集公开内容")
                 raise XApiError(404, "not_found", "X 用户不存在")
             if code == 429:
                 raise XApiError(429, "rate_limited", "FxTwitter 请求频率受限")
-            raise XApiError(code, "http_error", f"FxTwitter 返回错误状态 {code}")
+            raise XApiError(code if code <= 599 else None, "http_error", "FxTwitter 返回错误状态")
         return payload
 
     def lookup_user(self, username: str) -> XUser:
@@ -1084,6 +1350,8 @@ class FxTwitterProvider(_BaseHttpXProvider):
             self._observe("invalid_response")
             raise XApiError(None, "invalid_response", "FxTwitter 用户响应缺少 user")
 
+        if user.get("protected") is True:
+            raise XApiError(403, "access_denied", "无法采集受保护账号的内容")
         user_id = _as_non_empty_id(user.get("id"))
         resolved_username = user.get("screen_name") or user.get("username")
         raw_name = user.get("name")
@@ -1116,165 +1384,144 @@ class FxTwitterProvider(_BaseHttpXProvider):
         since_id: str | None = None,
         start_time: str | None = None,
         max_pages: int = 3,
+        pagination_token: str | None = None,
+        return_page: bool = False,
     ) -> list[XPostEnvelope]:
         since_id_int, start_dt = _parse_boundaries(since_id, start_time, max_pages)
         handle, encoded_handle = self._resolve_profile_handle(x_user_id, username)
+        if pagination_token is not None and not self._valid_cursor(pagination_token):
+            raise ValueError("无效的时间线分页标记")
 
         envelopes: list[XPostEnvelope] = []
         seen_ids: set[str] = set()
-        seen_cursors: set[str] = set()
-        cursor_bottom: str | None = None
-
-        for page_index in range(max_pages):
-            path = f"/2/profile/{encoded_handle}/statuses"
-            if cursor_bottom:
-                path = f"{path}?{urlencode({'cursor': cursor_bottom})}"
-            payload = self._get_json(path)
+        seen_cursors = {pagination_token} if pagination_token else set()
+        cursor = pagination_token
+        for _ in range(1 if return_page else max_pages):
+            check_deadline()
+            query = {"with_replies": "1"}
+            if cursor:
+                query["cursor"] = cursor
+            payload = self._get_json(f"/2/profile/{encoded_handle}/statuses?{urlencode(query)}")
             raw_items = self._extract_timeline_items(payload)
-            if not raw_items:
-                break
-
-            implicit_pinned_index = (
-                self._detect_implicit_pinned_index(
-                    raw_items,
-                    page_index=page_index,
-                    x_user_id=x_user_id,
-                    expected_handle=handle,
-                )
-                if (since_id_int is not None or start_dt is not None)
-                else None
-            )
             reached_boundary = False
-
-            for idx, item in enumerate(raw_items):
-                if not isinstance(item, dict):
+            for item, in_thread in raw_items:
+                check_deadline()
+                post_id = _numeric_id(item.get("id")) if isinstance(item, dict) else None
+                if not post_id or not isinstance(item, dict):
+                    log_skip(_LOGGER, "fx.item", "invalid_post", source_id=x_user_id)
                     continue
-                if not self._belongs_to_source(item, x_user_id=x_user_id, expected_handle=handle):
-                    continue
-                post_id = _as_non_empty_id(item.get("id"))
-                if not post_id or not NUMERIC_ID_RE.fullmatch(post_id):
-                    continue
-
-                is_pinned = bool(item.get("pinned") or item.get("is_pinned") or item.get("pinned_tweet")) or (
-                    idx == implicit_pinned_index
-                )
-                if since_id_int is not None and int(post_id) <= since_id_int:
-                    if is_pinned:
-                        continue
-                    reached_boundary = True
-                    break
-
-                created_dt = self._parse_tweet_created_at(item)
-                if created_dt is None:
-                    continue
-
-                if start_dt is not None and created_dt < start_dt:
-                    if is_pinned:
-                        continue
-                    reached_boundary = True
-                    break
-
                 if post_id in seen_ids:
                     continue
+                if not self._belongs_to_source(item, x_user_id=x_user_id, expected_handle=handle):
+                    log_skip(_LOGGER, "fx.item", "unverified_author", source_id=x_user_id, post_id=post_id)
+                    continue
+                # Thread members and pinned rows are context, not chronological
+                # positions. An old original can represent a fresh repost only
+                # when the source has a standalone repost in the timeline.
+                context = in_thread or item.get("pinned") or item.get("is_pinned") or item.get("pinned_tweet")
+                old_id = since_id_int is not None and int(post_id) <= since_id_int
+                try:
+                    if old_id and (context or _reposter(item) is None):
+                        if not context and not self._is_repost(item):
+                            reached_boundary = True
+                        continue
+                    created_dt = self._parse_tweet_created_at(item)
+                    if created_dt is None:
+                        raise ValueError("Missing post timestamp")
+                    if start_dt is not None and created_dt < start_dt:
+                        if not context and not self._is_repost(item):
+                            reached_boundary = True
+                        continue
+                    envelope = self._tweet_to_envelope(
+                        item, post_id=post_id, created_dt=created_dt, x_user_id=x_user_id,
+                    )
+                    if old_id and not envelope.data.get("repost_uses_original_id"):
+                        continue
+                    # A newer post after an earlier one invalidates a provisional
+                    # boundary, including an unmarked pinned first post.
+                    if not old_id:
+                        reached_boundary = False
+                except OperationTimeout:
+                    raise
+                except (ValueError, OverflowError, TypeError, KeyError, IndexError, RecursionError):
+                    log_skip(_LOGGER, "fx.item", "invalid_post", source_id=x_user_id, post_id=post_id)
+                    continue
                 seen_ids.add(post_id)
-                envelopes.append(self._tweet_to_envelope(item, post_id=post_id, created_dt=created_dt, x_user_id=x_user_id))
-
-            if reached_boundary:
-                break
+                envelopes.append(envelope)
 
             cursor_obj = payload.get("cursor")
-            next_cursor = cursor_obj.get("bottom") if isinstance(cursor_obj, dict) else None
-            if (
-                not isinstance(next_cursor, str)
-                or not next_cursor
-                or len(next_cursor) > MAX_CURSOR_LENGTH
-                or _has_unsafe_chars(next_cursor)
-                or next_cursor in seen_cursors
-            ):
-                break
-            seen_cursors.add(next_cursor)
-            cursor_bottom = next_cursor
+            if reached_boundary or cursor_obj is None:
+                return XPostPage(envelopes)
+            next_cursor = cursor_obj.get("bottom") if isinstance(cursor_obj, dict) else False
+            if next_cursor is None or next_cursor == "":
+                return XPostPage(envelopes)
+            if not self._valid_cursor(next_cursor) or next_cursor in seen_cursors:
+                log_skip(_LOGGER, "fx.timeline", "invalid_cursor", source_id=x_user_id)
+                return XPostPage(envelopes, truncated=True)
+            cursor = next_cursor
+            seen_cursors.add(cursor)
 
-        return envelopes
+        if not return_page:
+            log_skip(_LOGGER, "fx.timeline", "page_limit", source_id=x_user_id)
+        return XPostPage(envelopes, next_token=cursor, truncated=not return_page)
+
+    @staticmethod
+    def _valid_cursor(value: Any) -> bool:
+        return isinstance(value, str) and 0 < len(value) <= MAX_CURSOR_LENGTH and not _has_unsafe_chars(value)
 
     @staticmethod
     def _resolve_profile_handle(x_user_id: str, username: str | None) -> tuple[str | None, str]:
-        if username is not None:
-            valid_username = _validate_username(username)
-            return valid_username.lower(), quote(valid_username, safe="")
-        if isinstance(x_user_id, str) and x_user_id.startswith("rss:"):
-            candidate = x_user_id[4:]
-            valid_username = _validate_username(candidate)
-            return valid_username.lower(), quote(valid_username, safe="")
-        if not isinstance(x_user_id, str) or not NUMERIC_ID_RE.fullmatch(x_user_id):
-            raise ValueError("Invalid x_user_id")
+        handle = _validate_source(x_user_id, username)
+        if handle:
+            return handle.lower(), quote(handle, safe="")
         return None, quote(f"id:{x_user_id}", safe=":")
 
-    def _extract_timeline_items(self, payload: dict[str, Any]) -> list[Any]:
+    def _extract_timeline_items(self, payload: dict[str, Any]) -> list[tuple[Any, bool]]:
+        """Pair each post with its thread membership without altering upstream data."""
         for key in ("statuses", "results", "tweets"):
             if key in payload:
                 value = payload.get(key)
                 if isinstance(value, list):
-                    return value
+                    items = []
+                    for row in value:
+                        if isinstance(row, dict) and row.get("type") == "thread":
+                            members = row.get("statuses")
+                            if isinstance(members, list):
+                                items.extend((member, True) for member in members)
+                            else:
+                                log_skip(_LOGGER, "fx.item", "invalid_thread")
+                        else:
+                            items.append((row, False))
+                    return items
                 self._observe("invalid_response")
                 raise XApiError(None, "invalid_response", "FxTwitter 时间线响应列表字段无效")
         self._observe("invalid_response")
         raise XApiError(None, "invalid_response", "FxTwitter 时间线响应缺少推文列表")
 
     @staticmethod
-    def _actor_matches_source(actor: Any, *, x_user_id: str, expected_handle: str | None) -> bool | None:
-        if not isinstance(actor, dict):
-            return None
-        actor_id = _as_non_empty_id(actor.get("id"))
-        actor_handle = actor.get("screen_name") or actor.get("username")
-        is_rss_id = isinstance(x_user_id, str) and x_user_id.startswith("rss:")
-        if not is_rss_id and actor_id is not None:
+    def _actor_matches_source(actor: Any, *, x_user_id: str, expected_handle: str | None) -> bool:
+        if not isinstance(actor, dict) or actor.get("protected") is True:
+            return False
+        actor_id = _numeric_id(actor.get("id"))
+        actor_name = _actor_name(actor)
+        if actor.get("id") is not None and not actor_id:
+            return False
+        if expected_handle and (actor.get("screen_name") or actor.get("username")):
+            if not actor_name or actor_name.lower() != expected_handle:
+                return False
+        if not x_user_id.startswith("rss:") and actor_id is not None:
             return actor_id == x_user_id
-        if expected_handle and isinstance(actor_handle, str) and actor_handle.strip():
-            return actor_handle.strip().lower() == expected_handle
-        return None
+        return bool(expected_handle and actor_name and actor_name.lower() == expected_handle)
 
     @classmethod
     def _belongs_to_source(cls, item: dict[str, Any], *, x_user_id: str, expected_handle: str | None) -> bool:
-        retweeted_by_match = cls._actor_matches_source(
-            item.get("retweeted_by"),
-            x_user_id=x_user_id,
-            expected_handle=expected_handle,
+        if _unavailable(item):
+            return False
+        actors = [item[k] for k in ("reposted_by", "retweeted_by") if item.get(k) is not None]
+        return all(
+            cls._actor_matches_source(actor, x_user_id=x_user_id, expected_handle=expected_handle)
+            for actor in actors or [item.get("author")]
         )
-        if retweeted_by_match is True:
-            return True
-        author_match = cls._actor_matches_source(
-            item.get("author"),
-            x_user_id=x_user_id,
-            expected_handle=expected_handle,
-        )
-        return author_match is True
-
-    def _detect_implicit_pinned_index(
-        self,
-        raw_items: list[Any],
-        *,
-        page_index: int,
-        x_user_id: str,
-        expected_handle: str | None,
-    ) -> int | None:
-        if page_index != 0 or len(raw_items) < 2:
-            return None
-        first_own_idx: int | None = None
-        first_own_id: int | None = None
-        for idx, item in enumerate(raw_items):
-            if not isinstance(item, dict) or not self._belongs_to_source(item, x_user_id=x_user_id, expected_handle=expected_handle):
-                continue
-            post_id = _as_non_empty_id(item.get("id"))
-            if not post_id or not NUMERIC_ID_RE.fullmatch(post_id):
-                continue
-            numeric = int(post_id)
-            if first_own_idx is None:
-                first_own_idx = idx
-                first_own_id = numeric
-            elif first_own_id is not None and numeric > first_own_id:
-                return first_own_idx
-        return None
 
     @staticmethod
     def _parse_tweet_created_at(item: dict[str, Any]) -> datetime | None:
@@ -1284,6 +1531,11 @@ class FxTwitterProvider(_BaseHttpXProvider):
             if parsed is not None:
                 return parsed
         return _parse_datetime(item.get("created_at"))
+
+    @classmethod
+    def _is_repost(cls, item: dict[str, Any]) -> bool:
+        refs = cls._extract_referenced_tweets(item, cls._extract_tweet_text(item))
+        return any(ref["type"] == "retweeted" for ref in refs)
 
     @staticmethod
     def _extract_tweet_text(item: dict[str, Any]) -> str:
@@ -1301,15 +1553,12 @@ class FxTwitterProvider(_BaseHttpXProvider):
         if raw_text:
             if not chosen or len(_strip_tco(raw_text).strip()) > len(_strip_tco(chosen).strip()) or raw_text == chosen:
                 chosen = raw_text
-        if note_text and len(note_text) > len(chosen):
+        if note_text and len(_strip_tco(note_text).strip()) >= len(_strip_tco(chosen).strip()):
             chosen = note_text
-        if not chosen:
-            article = item.get("article")
-            if isinstance(article, dict):
-                title = article.get("title") if isinstance(article.get("title"), str) else ""
-                preview = article.get("preview_text") if isinstance(article.get("preview_text"), str) else ""
-                chosen = "\n\n".join(part.strip() for part in (title, preview) if part.strip())
-        return chosen.replace("\x00", "")
+        full = _clean_text(item.get("full_text"))
+        if len(_strip_tco(full).strip()) > len(_strip_tco(chosen).strip()):
+            chosen = full
+        return _clean_text(chosen)
 
     @staticmethod
     def _extract_referenced_tweets(item: dict[str, Any], text: str) -> list[dict[str, str]]:
@@ -1317,7 +1566,7 @@ class FxTwitterProvider(_BaseHttpXProvider):
         seen: set[tuple[str, str]] = set()
 
         def _add(ref_type: str, ref_id: Any) -> None:
-            resolved_id = _as_non_empty_id(ref_id) or "unknown"
+            resolved_id = _numeric_id(ref_id) or "unknown"
             key = (ref_type, resolved_id)
             if key not in seen:
                 seen.add(key)
@@ -1326,17 +1575,19 @@ class FxTwitterProvider(_BaseHttpXProvider):
         existing = item.get("referenced_tweets")
         if isinstance(existing, list):
             for ref in existing:
-                if isinstance(ref, dict) and ref.get("type") in {"replied_to", "quoted", "retweeted"}:
+                if isinstance(ref, dict) and ref.get("type") in ("replied_to", "quoted", "retweeted"):
                     _add(ref["type"], ref.get("id"))
 
+        replying_to = item.get("replying_to")
         reply_id = (
             item.get("replying_to_status")
+            or (replying_to.get("status") if isinstance(replying_to, dict) else None)
             or item.get("in_reply_to_status_id_str")
             or item.get("in_reply_to_status_id")
         )
         if reply_id:
-            _add("replied_to", reply_id)
-        elif isinstance(item.get("replying_to"), str) and item["replying_to"].strip():
+            _add("replied_to", reply_id.get("id") if isinstance(reply_id, dict) else reply_id)
+        elif _actor_name(replying_to):
             _add("replied_to", "unknown")
 
         quote = item.get("quote") or item.get("quoted_status") or item.get("quoted_tweet")
@@ -1352,7 +1603,7 @@ class FxTwitterProvider(_BaseHttpXProvider):
             retweet is True
             or item.get("is_retweet") is True
             or item.get("retweeted_status_id")
-            or isinstance(item.get("retweeted_by"), dict)
+            or isinstance(_reposter(item), dict)
         ):
             _add("retweeted", item.get("retweeted_status_id") or item.get("id"))
         elif not any(r["type"] == "retweeted" for r in refs) and FX_RT_PREFIX_RE.match(text[:64]):
@@ -1361,7 +1612,8 @@ class FxTwitterProvider(_BaseHttpXProvider):
         return refs
 
     @staticmethod
-    def _select_best_mp4_url(media_item: dict[str, Any]) -> str | None:
+    def _select_playable_url(media_item: dict[str, Any], *, allow_gif: bool = False) -> str | None:
+        """Prefer the highest bitrate MP4. A native GIF ranks below any MP4."""
         candidates: list[tuple[int, str]] = []
         for container_key in ("formats", "variants"):
             entries = media_item.get(container_key)
@@ -1378,80 +1630,153 @@ class FxTwitterProvider(_BaseHttpXProvider):
                 lower_path = urlsplit(url).path.lower()
                 if ".m3u8" in lower_path or "mpegurl" in content_type or container == "m3u8":
                     continue
-                if content_type == "video/mp4" or container == "mp4" or lower_path.endswith(".mp4") or ".mp4" in url:
+                if content_type == "video/mp4" or container == "mp4" or lower_path.endswith(".mp4"):
                     raw_bitrate = entry.get("bitrate") if "bitrate" in entry else entry.get("bit_rate")
-                    bitrate = raw_bitrate if isinstance(raw_bitrate, int) and not isinstance(raw_bitrate, bool) else 0
+                    bitrate = _as_positive_int(raw_bitrate) or 0
                     candidates.append((bitrate, url))
+                elif allow_gif and (_is_gif_type(content_type) or container == "gif" or _is_gif_url(url)):
+                    candidates.append((-1, url))
 
         direct_url = _normalize_twimg_media_url(media_item.get("url"))
         if direct_url:
             lower_path = urlsplit(direct_url).path.lower()
-            if ".m3u8" not in lower_path and (lower_path.endswith(".mp4") or ".mp4" in direct_url):
-                candidates.append((0, direct_url))
+            content_type = _clean_text(media_item.get("content_type") or media_item.get("mime_type")).lower()
+            container = _clean_text(media_item.get("container")).lower()
+            if ".m3u8" not in lower_path and "mpegurl" not in content_type and container != "m3u8":
+                if lower_path.endswith(".mp4"):
+                    candidates.append((0, direct_url))
+                elif allow_gif and (_is_gif_type(content_type) or container == "gif" or _is_gif_url(direct_url)):
+                    candidates.append((-1, direct_url))
 
         if not candidates:
             return None
         return max(candidates, key=lambda pair: pair[0])[1]
 
-    def _extract_media(self, item: dict[str, Any], *, post_id: str) -> tuple[list[str], list[dict[str, Any]]]:
+    @staticmethod
+    def _article_media(article: Any) -> list[dict[str, Any]]:
+        if not isinstance(article, dict):
+            return []
+        entities = article.get("media_entities")
+        candidates = [article.get("cover_media")]
+        if isinstance(entities, list):
+            candidates.extend(entities)
+        media = []
+        for entity in candidates:
+            if not isinstance(entity, dict):
+                continue
+            info = entity.get("media_info")
+            if not isinstance(info, dict):
+                media.append(entity)
+                continue
+            data = {"media_key": entity.get("media_key"), "id": entity.get("media_id")}
+            video = info.get("video_info")
+            if isinstance(video, dict):
+                data.update(
+                    type=info.get("type") or "video",
+                    variants=video.get("variants"),
+                    preview_image_url=info.get("media_url_https"),
+                    alt_text=info.get("ext_alt_text"),
+                )
+            else:
+                data.update(
+                    type="photo", url=info.get("original_img_url"),
+                    width=info.get("original_img_width"), height=info.get("original_img_height"),
+                )
+            media.append(data)
+        return media
+
+    def _extract_media(self, item: dict[str, Any], *, post_id: str) -> tuple[list[str], list[dict[str, Any]], bool]:
         media_block = item.get("media")
         raw_media: list[Any] = []
+        unsupported = False
         if isinstance(media_block, dict):
+            unsupported = any(media_block.get(kind) for kind in ("audio", "voice", "broadcast"))
             all_items = media_block.get("all")
             if isinstance(all_items, list) and all_items:
                 raw_media = list(all_items)
-            else:
-                photos = media_block.get("photos")
-                videos = media_block.get("videos")
-                if isinstance(photos, list):
-                    raw_media.extend(photos)
-                if isinstance(videos, list):
-                    raw_media.extend(videos)
+            elif all_items:
+                unsupported = True
+            for field, kind in (("photos", "photo"), ("videos", "video"), ("gifs", "gif")):
+                entries = media_block.get(field)
+                if isinstance(entries, list):
+                    raw_media.extend({"type": kind, **entry} if isinstance(entry, dict) else entry for entry in entries)
+                elif entries:
+                    unsupported = True
         elif isinstance(media_block, list):
             raw_media = list(media_block)
+        elif media_block:
+            unsupported = True
+        raw_media.extend(self._article_media(item.get("article")))
+        card = item.get("card")
+        if isinstance(card, dict) and isinstance(card.get("image"), dict):
+            image = card["image"]
+            raw_media.append({**image, "type": "photo", "alt_text": image.get("alt")})
 
         media_keys: list[str] = []
         includes_media: list[dict[str, Any]] = []
         used_keys: set[str] = set()
         seen_urls: set[str] = set()
+        seen_ids: set[str] = set()
 
         for idx, entry in enumerate(raw_media):
+            check_deadline()
             if not isinstance(entry, dict):
+                unsupported = True
                 continue
-            raw_type = str(entry.get("type") or "").strip().lower()
+            raw_type = _clean_text(entry.get("type")).strip().lower()
+            direct = _normalize_twimg_media_url(entry.get("url"))
+            if raw_type in {"", "photo", "image"} and direct:
+                if _is_gif_url(direct) or _is_gif_type(entry.get("content_type") or entry.get("mime_type")):
+                    raw_type = "gif"
+                elif not raw_type:
+                    parsed = urlsplit(direct)
+                    if "/tweet_video/" in parsed.path:
+                        raw_type = "gif"
+                    else:
+                        raw_type = "video" if parsed.hostname == "video.twimg.com" else "photo"
             if raw_type in {"photo", "image"}:
                 media_type = "photo"
                 prefix = "3"
-                url = _normalize_twimg_media_url(entry.get("url"))
+                url = direct
             elif raw_type in {"gif", "animated_gif"}:
                 media_type = "animated_gif"
                 prefix = "16"
-                url = self._select_best_mp4_url(entry)
+                url = self._select_playable_url(entry, allow_gif=True)
             elif raw_type == "video":
                 media_type = "video"
                 prefix = "7"
-                url = self._select_best_mp4_url(entry)
+                url = self._select_playable_url(entry)
             else:
+                unsupported = True
                 continue
 
-            if not url or url in seen_urls:
+            entry_id = _numeric_id(entry.get("id"))
+            if url in seen_urls or (entry_id and entry_id in seen_ids) or (direct and direct in seen_urls):
+                continue
+            if not url:
+                unsupported = True
                 continue
             seen_urls.add(url)
+            if direct:
+                seen_urls.add(direct)
+            if entry_id:
+                seen_ids.add(entry_id)
 
             raw_key = entry.get("media_key")
-            if isinstance(raw_key, str) and raw_key.strip() and len(raw_key.strip()) <= 64:
-                media_key = raw_key.strip()
+            if isinstance(raw_key, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw_key):
+                media_key = raw_key
             else:
-                entry_id = _as_non_empty_id(entry.get("id"))
                 media_key = f"{prefix}_{entry_id}" if entry_id else f"{prefix}_{post_id}_{idx}"
-                media_key = media_key[:64]
             if media_key in used_keys:
-                media_key = f"{prefix}_{post_id}_{idx}"[:64]
+                serial = idx
+                while media_key in used_keys:
+                    serial += 1
+                    media_key = f"{prefix}_{post_id}_{serial}"
             used_keys.add(media_key)
 
             preview = _normalize_twimg_media_url(entry.get("preview_image_url") or entry.get("thumbnail_url"))
             alt_text = entry.get("alt_text") if isinstance(entry.get("alt_text"), str) else entry.get("altText")
-            normalized_alt = alt_text.strip() if isinstance(alt_text, str) and alt_text.strip() else None
+            normalized_alt = _clean_text(alt_text).strip() or None
 
             media_record: dict[str, Any] = {
                 "media_key": media_key,
@@ -1471,8 +1796,10 @@ class FxTwitterProvider(_BaseHttpXProvider):
 
             media_keys.append(media_key)
             includes_media.append(media_record)
+            if len(media_keys) >= MAX_RSS_MEDIA_CANDIDATES:
+                break
 
-        return media_keys, includes_media
+        return media_keys, includes_media, unsupported
 
     @staticmethod
     def _extract_media_short_url_entities(
@@ -1481,45 +1808,40 @@ class FxTwitterProvider(_BaseHttpXProvider):
         text: str,
         media_keys: list[str],
     ) -> list[dict[str, str]]:
-        if not media_keys:
-            return []
-        entities_urls: list[dict[str, str]] = []
-        seen_shorts: set[str] = set()
-        default_key = media_keys[0]
+        entities: dict[str, dict[str, str]] = {}
+        short_urls = set(TCO_URL_RE.findall(text))
 
-        def _add_short(short_url: Any, *, media_key: str | None = None, expanded_url: Any = None) -> None:
-            if not isinstance(short_url, str) or not TCO_URL_RE.fullmatch(short_url):
+        def add(entry: dict[str, Any], *, facet: bool = False) -> None:
+            short = (entry.get("original") if facet else None) or entry.get("url")
+            if not isinstance(short, str) or short not in short_urls:
                 return
-            if short_url in seen_shorts or short_url not in text:
-                return
-            seen_shorts.add(short_url)
-            entry: dict[str, str] = {"url": short_url, "media_key": media_key if media_key in media_keys else default_key}
-            if isinstance(expanded_url, str) and expanded_url:
-                entry["expanded_url"] = expanded_url
-            entities_urls.append(entry)
+            result = entities.setdefault(short, {"url": short})
+            if facet and entry.get("type") == "media" and media_keys:
+                result["media_key"] = media_keys[0]
+            elif entry.get("media_key") in media_keys:
+                result["media_key"] = entry["media_key"]
+            expanded = _web_link(entry.get("replacement") if facet else entry.get("expanded_url"))
+            if expanded:
+                result["expanded_url"] = expanded
+            for key in ("title", "description"):
+                if value := _clean_text(entry.get(key)):
+                    result[key] = value
 
         raw_obj = item.get("raw_text")
         facets = raw_obj.get("facets") if isinstance(raw_obj, dict) else None
         if isinstance(facets, list):
             for facet in facets:
-                if not isinstance(facet, dict):
-                    continue
-                if facet.get("type") == "media":
-                    _add_short(facet.get("original") or facet.get("url"), expanded_url=facet.get("replacement"))
+                if isinstance(facet, dict) and facet.get("type") in ("url", "media"):
+                    add(facet, facet=True)
 
-        existing_entities = item.get("entities")
-        urls = existing_entities.get("urls") if isinstance(existing_entities, dict) else None
-        if isinstance(urls, list):
-            for url_item in urls:
-                if not isinstance(url_item, dict):
-                    continue
-                _add_short(
-                    url_item.get("url"),
-                    media_key=url_item.get("media_key") if isinstance(url_item.get("media_key"), str) else None,
-                    expanded_url=url_item.get("expanded_url"),
-                )
-
-        return entities_urls
+        for block in (item, item.get("note_tweet")):
+            existing = block.get("entities") if isinstance(block, dict) else None
+            urls = existing.get("urls") if isinstance(existing, dict) else None
+            if isinstance(urls, list):
+                for url in urls:
+                    if isinstance(url, dict):
+                        add(url)
+        return list(entities.values())
 
     def _tweet_to_envelope(
         self,
@@ -1529,38 +1851,110 @@ class FxTwitterProvider(_BaseHttpXProvider):
         created_dt: datetime,
         x_user_id: str,
     ) -> XPostEnvelope:
-        author = item.get("author")
-        retweeted_by = item.get("retweeted_by")
-        tweet_author_id = _as_non_empty_id(author.get("id")) if isinstance(author, dict) else None
-        retweeter_id = _as_non_empty_id(retweeted_by.get("id")) if isinstance(retweeted_by, dict) else None
-        if isinstance(x_user_id, str) and x_user_id.startswith("rss:"):
-            effective_author_id = x_user_id
-        elif retweeter_id is not None:
-            effective_author_id = retweeter_id
-        else:
-            effective_author_id = tweet_author_id or x_user_id
+        includes: dict[str, list[dict[str, Any]]] = {}
+        visited_ids: set[str] = set()
+        users: dict[str, str] = {}
+        media_ids: set[str] = set()
 
-        text = self._extract_tweet_text(item)
-        conversation_id = _as_non_empty_id(item.get("conversation_id")) or post_id
-        referenced_tweets = self._extract_referenced_tweets(item, text)
-        media_keys, includes_media = self._extract_media(item, post_id=post_id)
-        entity_urls = self._extract_media_short_url_entities(item, text=text, media_keys=media_keys)
+        def convert(post: dict[str, Any], current_id: str, depth: int) -> dict[str, Any]:
+            check_deadline()
+            visited_ids.add(current_id)
+            author = post.get("author")
+            reposter = _reposter(post)
+            actor = reposter if reposter is not None else author
+            author_id = _numeric_id(actor.get("id")) if isinstance(actor, dict) else None
+            if depth == 0:
+                # Source was checked against the reposter (or original author)
+                # before conversion. Preserve RSS identity for the ingestor.
+                author_id = x_user_id
+            data: dict[str, Any] = {"id": current_id, "text": self._extract_tweet_text(post)}
+            if author_id:
+                data["author_id"] = author_id
+                if name := _actor_name(actor):
+                    users.setdefault(author_id, name)
+            elif name := _actor_name(actor):
+                data["username"] = name
+            if reposter is not None and (original := _actor_name(author)):
+                data["retweeted_from"] = original
+            if name := _actor_name(post.get("replying_to")):
+                data["replying_to"] = name
+            if conversation_id := _numeric_id(post.get("conversation_id")):
+                data["conversation_id"] = conversation_id
+            if community_id := _numeric_id(post.get("community_id")):
+                data["community_id"] = community_id
+            note = post.get("community_note")
+            if isinstance(note, dict) and isinstance(note.get("text"), str):
+                data["community_note"] = {"text": note["text"]}
+            if post.get("protected") is True or (isinstance(author, dict) and author.get("withheld")):
+                data["withheld"] = True
+            for flag in ("paid_partnership", "subscribers_only", "is_subscriber_only", "super_followers_only"):
+                if post.get(flag) is True:
+                    data[flag] = True
+            if _fx_restricted_attachment(post):
+                data["withheld"] = True
+            if isinstance(post.get("article"), dict) and post["article"]:
+                data["article"] = _fx_article(post)
+            if isinstance(post.get("poll"), dict) and post["poll"]:
+                data["poll"] = _fx_poll(post) or {"options": []}
+            uri = post.get("card_uri")
+            if isinstance(uri, str) and (re.fullmatch(r"card://[A-Za-z0-9_-]{1,128}", uri) or _web_link(uri)):
+                data["card_uri"] = uri
+            if card := _fx_card(post):
+                data["card"] = card
+            elif ((isinstance(post.get("card"), dict) and post["card"] and "card_uri" not in data)
+                  or (isinstance(post.get("media"), dict) and post["media"].get("external"))):
+                data["unsupported_media"] = True
+            if post.get("possibly_sensitive") is True:
+                data["possibly_sensitive"] = True
+            retweet = post.get("retweet") or post.get("retweeted_status") or post.get("retweeted_tweet")
+            if isinstance(retweet, dict) and _unavailable(retweet):
+                data["withheld"] = True
+            edits = post.get("edit_history_tweet_ids")
+            if isinstance(edits, list):
+                data["edit_history_tweet_ids"] = [v for edit in edits if (v := _numeric_id(edit))]
+            refs = self._extract_referenced_tweets(post, data["text"])
+            if refs:
+                data["referenced_tweets"] = refs
+                if reposter is not None and {r["id"] for r in refs if r["type"] == "retweeted"} == {current_id}:
+                    data["repost_uses_original_id"] = True
+            keys, media, unsupported = self._extract_media(post, post_id=current_id)
+            if unsupported:
+                data["unsupported_media"] = True
+            if media:
+                # Nested attachments belong to the cited post only. Do not let
+                # an upstream media_key collision overwrite the outer one.
+                for idx, record in enumerate(media):
+                    if keys[idx] in media_ids:
+                        serial = len(media_ids)
+                        while (key := f"fx_{current_id}_{serial}") in media_ids:
+                            serial += 1
+                        keys[idx] = record["media_key"] = key
+                    media_ids.add(keys[idx])
+                includes.setdefault("media", []).extend(media)
+                data["attachments"] = {"media_keys": keys}
+            urls = self._extract_media_short_url_entities(post, text=data["text"], media_keys=keys)
+            if urls:
+                data["entities"] = {"urls": urls}
+            if depth < 3:
+                reply = post.get("replying_to")
+                for nested in (
+                    retweet,
+                    post.get("quote") or post.get("quoted_status") or post.get("quoted_tweet"),
+                    post.get("replying_to_status") or (reply.get("status") if isinstance(reply, dict) else None),
+                ):
+                    if not isinstance(nested, dict) or _unavailable(nested):
+                        continue
+                    nested_id = _numeric_id(nested.get("id"))
+                    if not nested_id or nested_id in visited_ids:
+                        continue
+                    child = convert(nested, nested_id, depth + 1)
+                    includes.setdefault("tweets", []).append(child)
+            return data
 
-        data: dict[str, Any] = {
-            "id": post_id,
-            "author_id": effective_author_id,
-            "conversation_id": conversation_id,
-            "text": text,
-            "created_at": _format_utc_iso(created_dt),
-        }
-        if referenced_tweets:
-            data["referenced_tweets"] = referenced_tweets
-        if media_keys:
-            data["attachments"] = {"media_keys": media_keys}
-        if entity_urls:
-            data["entities"] = {"urls": entity_urls}
-
-        includes: dict[str, Any] = {"media": includes_media} if includes_media else {}
+        data = convert(item, post_id, 0)
+        data["created_at"] = _format_utc_iso(created_dt)
+        if users:
+            includes["users"] = [{"id": user_id, "username": name} for user_id, name in users.items()]
         return XPostEnvelope(data=data, includes=includes)
 
 
@@ -1588,6 +1982,7 @@ class RssXProvider(_BaseHttpXProvider):
         self._url_template = template
         self._expected_scheme = scheme
         self._expected_netloc = netloc
+        self._feed_host = urlsplit(template).hostname
 
     def _build_feed_url(self, username: str) -> str:
         valid_username = _validate_username(username)
@@ -1606,9 +2001,9 @@ class RssXProvider(_BaseHttpXProvider):
         )
         try:
             root = _safe_parse_xml(raw)
-        except (expat.ExpatError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        except (expat.ExpatError, UnicodeDecodeError, ValueError, LookupError, RecursionError):
             self._observe("invalid_response")
-            raise XApiError(None, "invalid_response", "RSS XML 响应无效或包含禁止的实体声明") from exc
+            raise XApiError(None, "invalid_response", "RSS XML 响应无效或包含禁止的实体声明") from None
 
         tag = _local_tag(root.tag)
         if tag == "rss":
@@ -1622,10 +2017,51 @@ class RssXProvider(_BaseHttpXProvider):
         self._observe("invalid_response")
         raise XApiError(None, "invalid_response", "响应不是有效的 RSS 2.0 或 Atom Feed")
 
+    def _feed_matches(self, root: ET.Element, username: str) -> bool:
+        """Require an explicit channel identity or a matching status permalink."""
+        channel = root if _local_tag(root.tag) == "feed" else next(
+            child for child in root if _local_tag(child.tag) == "channel"
+        )
+        handles = set()
+        own_post = False
+        for field in channel:
+            check_deadline()
+            tag = _local_tag(field.tag)
+            if tag in ("item", "entry"):
+                if not own_post:
+                    for child in field:
+                        if _local_tag(child.tag) not in ("link", "guid", "id"):
+                            continue
+                        if child.attrib.get("rel", "alternate").lower() != "alternate":
+                            continue
+                        url = (child.attrib.get("href") or child.text or "").strip()
+                        target = _status_link(url, self._feed_host)
+                        if target and target[0] == username:
+                            own_post = True
+                            break
+            elif tag == "title":
+                match = re.search(r"(?:^|[\s(/])@([A-Za-z0-9_]{1,15})(?=[\s)/]|$)", field.text or "")
+                if match:
+                    handles.add(match[1].lower())
+            elif tag == "link" and field.attrib.get("rel", "alternate").lower() == "alternate":
+                href = (field.attrib.get("href") or field.text or "").strip()
+                if _web_link(href):
+                    parsed = urlsplit(href)
+                    name = parsed.path.strip("/")
+                    if parsed.hostname in STATUS_HOSTS and X_USERNAME_RE.fullmatch(name):
+                        handles.add(name.lower())
+        if handles - {username}:
+            self._observe("invalid_response")
+            raise XApiError(None, "invalid_response", "RSS 频道与请求的 X 用户名不符")
+        return own_post or username in handles
+
     def lookup_user(self, username: str) -> XUser:
         valid_username = _validate_username(username)
         root = self._fetch_feed_root(valid_username)
         normalized_username = valid_username.lower()
+        if not self._feed_matches(root, normalized_username):
+            self._observe("invalid_response")
+            raise XApiError(None, "invalid_response", "RSS 频道缺少可核实的 X 账号或帖子链接")
         root_tag = _local_tag(root.tag)
 
         title = ""
@@ -1673,11 +2109,7 @@ class RssXProvider(_BaseHttpXProvider):
         since_id_int, start_dt = _parse_boundaries(since_id, start_time, max_pages)
         resolved_username = self._resolve_username(x_user_id, username)
         root = self._fetch_feed_root(resolved_username)
-        effective_author_id = (
-            x_user_id.strip()
-            if isinstance(x_user_id, str) and x_user_id.strip() and len(x_user_id.strip()) <= 32
-            else f"rss:{resolved_username.lower()}"
-        )
+        verified_feed = self._feed_matches(root, resolved_username.lower())
 
         root_tag = _local_tag(root.tag)
         if root_tag == "rss":
@@ -1686,34 +2118,50 @@ class RssXProvider(_BaseHttpXProvider):
         else:
             entries = [child for child in root if _local_tag(child.tag) == "entry"]
 
-        envelopes: list[XPostEnvelope] = []
-        seen_ids: set[str] = set()
-
+        envelopes: dict[str, XPostEnvelope] = {}
+        boundary = since_id_int in (None, 0) and start_dt is None
         for entry in entries:
-            envelope = self._entry_to_envelope(
-                entry,
-                is_atom=(root_tag == "feed"),
-                author_id=effective_author_id,
-                expected_username=resolved_username.lower(),
-                since_id_int=since_id_int,
-                start_dt=start_dt,
-            )
+            check_deadline()
+            try:
+                envelope = self._entry_to_envelope(
+                    entry,
+                    is_atom=(root_tag == "feed"),
+                    author_id=x_user_id,
+                    expected_username=resolved_username.lower(),
+                    verified_feed=verified_feed,
+                    feed_host=self._feed_host,
+                )
+            except OperationTimeout:
+                raise
+            except (AssertionError, ValueError, OverflowError, TypeError, LookupError, RecursionError):
+                envelope = None
             if envelope is None:
+                log_skip(_LOGGER, "rss.item", "invalid_post", source_id=x_user_id)
                 continue
             post_id = envelope.data["id"]
-            if post_id in seen_ids:
+            created = _parse_datetime(envelope.data["created_at"])
+            if not created:
+                log_skip(_LOGGER, "rss.item", "invalid_date", source_id=x_user_id, post_id=post_id)
                 continue
-            seen_ids.add(post_id)
-            envelopes.append(envelope)
+            if ((since_id_int is not None and int(post_id) <= since_id_int
+                 and not envelope.data.get("repost_uses_original_id"))
+                    or (start_dt is not None and created < start_dt)):
+                if not any(ref["type"] == "retweeted" for ref in envelope.data.get("referenced_tweets", [])):
+                    boundary = True
+                continue
+            # A duplicate can carry a restriction missing from the first copy.
+            if post_id not in envelopes or envelope.data.get("withheld"):
+                envelopes[post_id] = envelope
 
-        return envelopes
+        gap = bool(envelopes) and not boundary
+        if gap:
+            log_skip(_LOGGER, "rss.feed", "unconfirmed_boundary", source_id=x_user_id)
+        return XPostPage(envelopes.values(), truncated=gap)
 
     @staticmethod
     def _resolve_username(x_user_id: str, username: str | None) -> str:
-        if username is not None:
-            return _validate_username(username)
-        if isinstance(x_user_id, str) and x_user_id.startswith("rss:"):
-            return _validate_username(x_user_id[4:])
+        if handle := _validate_source(x_user_id, username):
+            return handle
         raise ValueError("RssXProvider requires a valid username")
 
     @staticmethod
@@ -1723,13 +2171,15 @@ class RssXProvider(_BaseHttpXProvider):
         is_atom: bool,
         author_id: str,
         expected_username: str,
-        since_id_int: int | None,
-        start_dt: datetime | None,
+        verified_feed: bool,
+        feed_host: str | None,
     ) -> XPostEnvelope | None:
         id_candidates: list[str] = []
-        date_candidates: list[str] = []
+        date_candidates: dict[str, str] = {}
+        author_handles: set[str] = set()
+        parent_post: tuple[str | None, str] | None = None
         title_text = ""
-        html_blocks_by_priority: dict[str, str] = {}
+        html_blocks_by_priority: dict[str, ET.Element] = {}
         xml_media_candidates: list[dict[str, Any]] = []
         thumbnails: list[str] = []
 
@@ -1766,15 +2216,21 @@ class RssXProvider(_BaseHttpXProvider):
                             "content_type": (child.attrib.get("type") or "").strip().lower(),
                         }
                     )
-                else:
+                elif rel == "alternate":
                     if href:
                         id_candidates.append(href)
                     if text_val:
                         id_candidates.append(text_val)
             elif tag in {"guid", "id"} and text_val:
                 id_candidates.append(text_val)
+            elif tag == "in-reply-to":
+                parent_post = _status_link(child.attrib.get("href") or child.attrib.get("ref") or "", feed_host)
+            elif tag in {"author", "creator"}:
+                for name in [text_val, *((n.text or "").strip() for n in child if _local_tag(n.tag) == "name")]:
+                    if name.startswith("@") and X_USERNAME_RE.fullmatch(name[1:]):
+                        author_handles.add(name[1:].lower())
             elif tag in {"pubdate", "published", "updated", "date"} and text_val:
-                date_candidates.append(text_val)
+                date_candidates[tag] = text_val
             elif tag == "title" and text_val:
                 title_text = html.unescape(text_val).strip()
             elif tag == "enclosure":
@@ -1789,56 +2245,46 @@ class RssXProvider(_BaseHttpXProvider):
             elif tag in {"thumbnail", "group"} or (tag == "content" and child.attrib.get("url")):
                 _collect_mrss(child)
             elif tag in {"encoded", "content", "description", "summary"}:
-                block = text_val
-                if not block and len(child) > 0:
-                    block = "".join(ET.tostring(sub, encoding="unicode") for sub in child).strip()
-                if block and tag not in html_blocks_by_priority:
-                    html_blocks_by_priority[tag] = block
+                if text_val or len(child):
+                    html_blocks_by_priority.setdefault(tag, child)
 
-        post_id: str | None = None
-        link_handle: str | None = None
+        targets = []
         for candidate in id_candidates:
-            handle_match = STATUS_HANDLE_ID_RE.search(candidate)
-            if handle_match:
-                link_handle = handle_match.group(1)
-                post_id = handle_match.group(2)
+            parsed_target = _status_link(candidate, feed_host)
+            if parsed_target:
+                targets.append(parsed_target)
+            elif "/status/" in candidate or "/statuses/" in candidate:
+                return None
+        post_ids = {post_id for _, post_id in targets}
+        handles = {name for name, _ in targets if name}
+        if len(post_ids) != 1 or len(handles) > 1:
+            return None
+        post_id = post_ids.pop()
+        link_handle = next(iter(handles), None)
+        if not link_handle and not verified_feed and author_handles != {expected_username}:
+            return None
+
+        created_dt = None
+        for tag in ("published", "pubdate", "date", "updated"):
+            if tag in date_candidates and (created_dt := _parse_datetime(date_candidates[tag])):
                 break
-            match = STATUS_ID_RE.search(candidate)
-            if match:
-                post_id = match.group(1)
-                break
-        if not post_id:
-            return None
-        if since_id_int is not None and int(post_id) <= since_id_int:
+        if not created_dt:
             return None
 
-        created_dt: datetime | None = None
-        for raw_date in date_candidates:
-            created_dt = _parse_datetime(raw_date)
-            if created_dt is not None:
-                break
-        if created_dt is None:
-            return None
-
-        if start_dt is not None and created_dt < start_dt:
-            return None
-
-        extractor = _RssHtmlExtractor()
-        primary_html = next(
-            (html_blocks_by_priority[k] for k in ("encoded", "content", "description", "summary") if k in html_blocks_by_priority),
-            "",
-        )
-        if primary_html:
-            extractor.feed(primary_html[:MAX_HTML_INPUT_CHARS])
-            extractor.close()
-        clean_text = extractor.cleaned_text() or title_text
-
-        all_candidates = [*extractor.media_candidates, *xml_media_candidates]
-        media_keys, includes_media = RssXProvider._build_media(
-            all_candidates,
-            thumbnails=thumbnails,
-            post_id=post_id,
-        )
+        clean_text = ""
+        all_candidates = []
+        quoted_ids = []
+        for key in ("encoded", "content", "description", "summary"):
+            block = html_blocks_by_priority.get(key)
+            if block is None:
+                continue
+            extractor = _RssHtmlExtractor.from_block(block, is_atom=is_atom)
+            body = extractor.cleaned_text()
+            if not clean_text or body.startswith(clean_text):
+                clean_text = body
+            all_candidates.extend(extractor.media_candidates)
+            quoted_ids.extend(extractor.quoted_status_ids)
+        clean_text = clean_text or title_text
 
         referenced_tweets: list[dict[str, str]] = []
         ref_seen: set[str] = set()
@@ -1852,25 +2298,58 @@ class RssXProvider(_BaseHttpXProvider):
             if "replied_to" not in ref_seen and "retweeted" not in ref_seen and REPLY_PREFIX_RE.match(head):
                 referenced_tweets.append({"type": "replied_to", "id": "rss_reply"})
                 ref_seen.add("replied_to")
-        for quoted_id in extractor.quoted_status_ids:
+        for quoted_id in quoted_ids:
             if quoted_id != post_id and "quoted" not in ref_seen:
                 referenced_tweets.append({"type": "quoted", "id": quoted_id})
                 ref_seen.add("quoted")
 
-        if link_handle is not None and link_handle.lower() not in {expected_username, "i"} and "retweeted" not in ref_seen:
+        reposters = {
+            match[1].lower()
+            for text in (title_text, clean_text)
+            if (match := RETWEETER_RE.match(text[:128]))
+        }
+        if reposters - {expected_username}:
+            return None
+        if link_handle and link_handle != expected_username and expected_username not in reposters:
+            return None
+        if author_handles - {expected_username, link_handle}:
             return None
 
         data: dict[str, Any] = {
             "id": post_id,
             "author_id": author_id,
-            "conversation_id": post_id,
             "text": clean_text.replace("\x00", ""),
             "created_at": _format_utc_iso(created_dt),
         }
+        if reposters and link_handle and link_handle != expected_username:
+            data["retweeted_from"] = link_handle
+            data["repost_uses_original_id"] = True
+            referenced_tweets = [ref for ref in referenced_tweets if ref["type"] != "retweeted"]
+            referenced_tweets.append({"type": "retweeted", "id": post_id})
+        if parent_post:
+            referenced_tweets = [ref for ref in referenced_tweets if ref["type"] != "replied_to"]
+            referenced_tweets.append({"type": "replied_to", "id": parent_post[1]})
+            if parent_post[0]:
+                data["replying_to"] = parent_post[0]
         if referenced_tweets:
             data["referenced_tweets"] = referenced_tweets
+        if _rss_restricted(entry):
+            # Keep verified identity and repost routing for redaction of existing rows.
+            data.update(text="", withheld=True)
+            return XPostEnvelope(data=data, includes={})
+
+        all_candidates.extend(xml_media_candidates)
+        media_keys, includes_media = RssXProvider._build_media(
+            all_candidates,
+            thumbnails=thumbnails,
+            post_id=post_id,
+        )
         if media_keys:
             data["attachments"] = {"media_keys": media_keys}
+        elif any(_normalize_twimg_media_url(item.get("url")) for item in all_candidates):
+            # A real X attachment was present but only a playlist or audio was
+            # available. Ignore third-party images, tracking pixels and avatars.
+            data["unsupported_media"] = True
 
         includes: dict[str, Any] = {"media": includes_media} if includes_media else {}
         return XPostEnvelope(data=data, includes=includes)
@@ -1886,13 +2365,21 @@ class RssXProvider(_BaseHttpXProvider):
         includes_media: list[dict[str, Any]] = []
         seen_urls: set[str] = set()
         video_posters: set[str] = set()
+        gif_urls: set[str] = set()
 
         for candidate in candidates:
+            check_deadline()
             poster = _normalize_twimg_media_url(candidate.get("preview_image_url"))
             if poster:
                 video_posters.add(poster)
+            # An HTML image may precede the enclosure that declares its MIME type.
+            if any(_is_gif_type(candidate.get(field)) for field in ("content_type", "type", "medium", "hint")):
+                declared = _normalize_twimg_media_url(candidate.get("url"))
+                if declared:
+                    gif_urls.add(declared)
 
         for idx, candidate in enumerate(candidates):
+            check_deadline()
             url = _normalize_twimg_media_url(candidate.get("url"))
             if not url or url in seen_urls:
                 continue
@@ -1902,19 +2389,21 @@ class RssXProvider(_BaseHttpXProvider):
             medium = str(candidate.get("medium") or "").lower()
             hint = str(candidate.get("hint") or "").lower()
 
-            if ".m3u8" in lower_path or "mpegurl" in content_type:
+            if (".m3u8" in lower_path or "mpegurl" in content_type or content_type.startswith("audio/")
+                    or medium == "audio" or hint == "audio" or lower_path.endswith((".mp3", ".m4a", ".wav", ".ogg"))):
                 continue
 
-            if parsed.hostname == "video.twimg.com" or content_type.startswith("video/") or medium == "video" or hint == "video":
-                if "/tweet_video/" in lower_path:
-                    media_type = "animated_gif"
-                    prefix = "16"
-                else:
-                    media_type = "video"
-                    prefix = "7"
+            is_video = (parsed.hostname == "video.twimg.com" or content_type.startswith("video/")
+                        or medium == "video" or hint == "video")
+            if not is_video and url in video_posters:
+                continue
+            if url in gif_urls or _is_gif_url(url) or (is_video and "/tweet_video/" in lower_path):
+                media_type = "animated_gif"
+                prefix = "16"
+            elif is_video:
+                media_type = "video"
+                prefix = "7"
             else:
-                if url in video_posters:
-                    continue
                 media_type = "photo"
                 prefix = "3"
 
@@ -1939,6 +2428,8 @@ class RssXProvider(_BaseHttpXProvider):
 
             media_keys.append(media_key)
             includes_media.append(record)
+            if len(media_keys) >= MAX_RSS_MEDIA_CANDIDATES:
+                break
 
         return media_keys, includes_media
 
@@ -1946,17 +2437,18 @@ class RssXProvider(_BaseHttpXProvider):
 class FallbackXProvider:
     supports_stream = False
 
-    def __init__(self, primary: XSourceProvider, fallback: XSourceProvider) -> None:
+    def __init__(self, primary: XSourceProvider, fallback: XSourceProvider, *, allow_verified_404: bool = False) -> None:
         self.primary = primary
         self.fallback = fallback
         self.provider_name = primary.provider_name
+        self.supports_pagination = getattr(primary, "supports_pagination", False) is True
+        self._allow_verified_404 = allow_verified_404 and isinstance(fallback, RssXProvider)
 
-    @staticmethod
-    def _should_fallback(exc: XApiError) -> bool:
-        if exc.status_code == 404 or exc.title == "not_found":
-            return False
+    def _should_fallback(self, exc: XApiError) -> bool:
         if exc.title in {"local_request_limit", "local_budget_unavailable"}:
             return False
+        if exc.status_code == 404 or exc.title == "not_found":
+            return self._allow_verified_404
         if exc.status_code is None:
             return True
         if exc.status_code == 429 or exc.status_code >= 500:
@@ -1965,13 +2457,30 @@ class FallbackXProvider:
             return True
         return False
 
+    def _retry(self, failure: XApiError, source_id: str, operation: Callable[[], Any]) -> Any:
+        check_deadline()
+        log_skip(_LOGGER, "public.primary", "trying_fallback", source_id=source_id)
+        try:
+            return operation()
+        except XApiError as secondary:
+            log_skip(_LOGGER, "public.fallback", "unavailable", source_id=source_id)
+            # Never lose a local budget halt or primary rate-limit backoff
+            # to an unrelated 404 returned by the optional feed.
+            if secondary.title in {"local_request_limit", "local_budget_unavailable"}:
+                raise
+            if failure.status_code == 429 or secondary.status_code == 404:
+                raise failure from None
+            raise
+        except ValueError:
+            raise failure from None
+
     def lookup_user(self, username: str) -> XUser:
         try:
             return self.primary.lookup_user(username)
         except XApiError as exc:
             if not self._should_fallback(exc):
                 raise
-            return self.fallback.lookup_user(username)
+            return self._retry(exc, username, lambda: self.fallback.lookup_user(username))
 
     def fetch_user_posts(
         self,
@@ -1981,7 +2490,12 @@ class FallbackXProvider:
         since_id: str | None = None,
         start_time: str | None = None,
         max_pages: int = 3,
+        pagination_token: str | None = None,
+        return_page: bool = False,
     ) -> list[XPostEnvelope]:
+        options = {}
+        if pagination_token is not None or return_page:
+            options = {"pagination_token": pagination_token, "return_page": return_page}
         try:
             return self.primary.fetch_user_posts(
                 x_user_id,
@@ -1989,20 +2503,22 @@ class FallbackXProvider:
                 since_id=since_id,
                 start_time=start_time,
                 max_pages=max_pages,
+                **options,
             )
         except XApiError as exc:
-            if not self._should_fallback(exc):
+            # A cursor is opaque and provider-specific. Switching to a fresh
+            # RSS snapshot here would silently skip the remaining FX pages.
+            if pagination_token is not None or not self._should_fallback(exc):
                 raise
-            try:
-                return self.fallback.fetch_user_posts(
-                    x_user_id,
-                    username=username,
-                    since_id=since_id,
-                    start_time=start_time,
-                    max_pages=max_pages,
-                )
-            except ValueError:
-                raise exc
+            posts = self._retry(
+                exc, x_user_id,
+                lambda: self.fallback.fetch_user_posts(
+                    x_user_id, username=username, since_id=since_id, start_time=start_time, max_pages=max_pages,
+                ),
+            )
+            if exc.status_code == 404 and not posts:
+                raise
+            return posts
 
 
 def build_public_x_provider(settings: Any, *, observer=None, budget=None) -> XSourceProvider:
@@ -2034,6 +2550,6 @@ def build_public_x_provider(settings: Any, *, observer=None, budget=None) -> XSo
                 observer=observer,
                 budget=budget,
             )
-            return FallbackXProvider(fx, rss)
+            return FallbackXProvider(fx, rss, allow_verified_404=True)
         return fx
-    raise ValueError(f"Unsupported public X collector provider: {provider_kind}")
+    raise ValueError("Unsupported public X collector provider")

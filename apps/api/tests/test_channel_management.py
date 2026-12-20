@@ -6,7 +6,7 @@ from sqlalchemy import select, delete
 
 from apps.api.app.db import (ChannelAuthorization, ChannelStatus, DeliveryTask, DeliveryTaskStatus,
     Subscription, SubscriptionStatus, TelegramChannel, TelegramUser, WorkspaceMember, WorkspaceRole,
-    Workspace, OperationalAlert, AlertNotification, AlertScanState, XPost)
+    OperationalAlert, XPost)
 from apps.api.tests.test_delivery_pagination import seed_history
 from apps.api.tests.test_workspace_resources import login
 from apps.api.tests.test_delivery_worker import build_worker, FakeDeliveryApi, prepare_task
@@ -211,7 +211,7 @@ def test_old_binding_response_cannot_revive_but_new_request_can(channel_setup, c
     message = {'from': {'id': 88001}, 'chat': {'id': 88001}}
     bot._handle_chat_shared(message, {'request_id': 89001, 'chat_id': chat_id})
     with s.factory() as db: assert db.get(TelegramChannel, s.channel).status == ChannelStatus.disabled
-    assert '重新发送 /connect' in api.calls[-1][1]['text']
+    assert '「绑定频道」' in api.calls[-1][1]['text']
     bot._handle_chat_shared(message, {'request_id': 89002, 'chat_id': chat_id})
     with s.factory() as db:
         assert db.get(TelegramChannel, s.channel).status == ChannelStatus.active

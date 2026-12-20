@@ -6,7 +6,6 @@ from threading import Event
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from fastapi import HTTPException
 from sqlalchemy import select, text
 
 from apps.api.app.db.models import TelegramUser, XUsageCache, XRequestDay
@@ -32,7 +31,8 @@ class FakeUsageApi:
 
 
 def setup(client, app, settings):
-    result = client.post('/api/v1/auth/demo').json()
+    from apps.api.tests.test_workspace_resources import login
+    result = login(client, settings, 18901)
     user_id = result['user']['id']
     with app.state.database.session_factory() as db:
         db.get(TelegramUser, user_id).is_platform_admin = True

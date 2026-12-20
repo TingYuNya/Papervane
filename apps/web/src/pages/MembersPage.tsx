@@ -42,7 +42,7 @@ const memberRowRoles: Record<WorkspaceRole, string> = {
 const roleCapabilities: ReadonlyArray<{ role: WorkspaceRole; label: string; summary: string }> = [
   { role: 'owner', label: '所有者', summary: '管理空间设置、成员角色与所有权交接' },
   { role: 'admin', label: '管理员', summary: '配置来源、规则与 X 凭证，并邀请成员' },
-  { role: 'operator', label: '操作员', summary: '查看配置并处理明确失败的投递' },
+  { role: 'operator', label: '操作员', summary: '可暂停规则、重试明确失败的投递，恢复规则需管理员处理' },
   { role: 'viewer', label: '只读', summary: '仅查看工作空间配置与投递记录' },
 ]
 
@@ -55,6 +55,7 @@ function memberDisplayName(member: WorkspaceMember): string {
 
 export function MembersPage({
   workspaceId,
+  demo = false,
   role,
   timezone,
   notify,
@@ -65,6 +66,7 @@ export function MembersPage({
   userId,
 }: {
   workspaceId: string
+  demo?: boolean
   role: WorkspaceRole
   timezone: string
   notify: (message: string) => void
@@ -105,13 +107,16 @@ export function MembersPage({
     if (!pendingRef.current) setRemoving(null)
   }, [])
 
-  const canManage = role === 'owner' && !ownershipMoved && !accessLost
-  const canInvite = (role === 'owner' || role === 'admin') && !accessLost
+  const canManage = !demo && role === 'owner' && !ownershipMoved && !accessLost
+  const canInvite = !demo && (role === 'owner' || role === 'admin') && !accessLost
   const writeDisabled = busy !== null || needsRefresh || !canManage
-  const managedMember =
-    canManage && managing
-      ? (data?.find((member) => member.id === managing && member.role !== 'owner') ?? null)
-      : null
+
+  function canEdit(member: WorkspaceMember): member is WorkspaceMember & { role: EditableRole } {
+    return canManage && member.user_id !== userId && !member.is_platform_admin
+      && (member.role === 'admin' || member.role === 'operator' || member.role === 'viewer')
+  }
+
+  const managedMember = data?.find((member) => member.id === managing && canEdit(member)) ?? null
   const memberSheetOpen = managedMember !== null && removing === null && transferring === null
 
   useUnsavedChanges(
@@ -179,7 +184,7 @@ export function MembersPage({
 
   async function changeRole(member: WorkspaceMember) {
     const nextRole = roleDrafts[member.id]
-    if (!nextRole || member.role === 'owner' || pendingRef.current || writeDisabled) return
+    if (!nextRole || !canEdit(member) || pendingRef.current || writeDisabled) return
     pendingRef.current = true
     setBusy(member.id)
     setActionError('')
@@ -201,12 +206,12 @@ export function MembersPage({
   }
 
   async function confirmRemoval() {
-    if (!removing || pendingRef.current || writeDisabled) return
+    if (!removing || !canEdit(removing) || pendingRef.current || writeDisabled) return
     pendingRef.current = true
     setBusy(removing.id)
     setActionError('')
     try {
-      await removeMember(workspaceId, removing.id)
+      await removeMember(workspaceId, removing.id, removing.role)
       setData((current) => current?.filter((item) => item.id !== removing.id) ?? [])
       setRemoving(null)
       setManaging(null)
@@ -221,12 +226,12 @@ export function MembersPage({
   }
 
   async function confirmTransfer() {
-    if (!transferring || pendingRef.current || writeDisabled) return
+    if (!transferring || !canEdit(transferring) || pendingRef.current || writeDisabled) return
     pendingRef.current = true
     setBusy(transferring.id)
     setActionError('')
     try {
-      const updated = await transferWorkspaceOwnership(workspaceId, transferring.id, '转移所有权')
+      const updated = await transferWorkspaceOwnership(workspaceId, transferring.id, '转移所有权', transferring.role)
       setData(
         (current) =>
           current?.map((item) =>
@@ -365,7 +370,8 @@ export function MembersPage({
                 <GroupedList as="ul" inset="none" className="members-list">
                   {filtered.map((member) => {
                     const displayName = memberDisplayName(member)
-                    const manageable = canManage && member.role !== 'owner'
+                    const manageable = canEdit(member)
+                    const platformOwner = member.is_platform_admin || (isPlatformOwner && member.user_id === userId)
                     const identity = (
                       <>
                         <Avatar name={displayName} size="md" className="member-avatar" />
@@ -377,8 +383,8 @@ export function MembersPage({
                           <small className="member-joined">加入于 {formatWorkspaceDate(member.created_at, timezone)}</small>
                         </span>
                         <span className="member-trailing">
-                          <span className="member-role" data-owner={member.role === 'owner' ? 'true' : undefined}>
-                            {memberRowRoles[member.role]}
+                          <span className="member-role" data-owner={platformOwner || member.role === 'owner' ? 'true' : undefined}>
+                            {platformOwner ? '平台所有者' : memberRowRoles[member.role]}
                           </span>
                           {manageable && (
                             <span className="member-chevron" aria-hidden="true">
@@ -431,7 +437,7 @@ export function MembersPage({
               </dl>
               <p className="members-role-note">平台所有者可管理全部空间。</p>
             </Disclosure>
-            {onJoined && (
+            {onJoined && !demo && !isPlatformOwner && (
               <Disclosure summary="通过邀请码加入其他空间" icon="key">
                 <InvitationEntry onJoined={onJoined} />
               </Disclosure>
@@ -555,7 +561,7 @@ export function MembersPage({
                   as="button"
                   icon="permissions"
                   title="交接空间所有权"
-                  subtitle="由对方接任所有者，你将变为管理员"
+                  subtitle={isPlatformOwner ? '由对方接任空间所有者，你仍保留平台管理权限' : '由对方接任所有者，你将变为管理员'}
                   disclosure
                   disabled={writeDisabled}
                   aria-label={`转移所有权给 ${managedMember.first_name}`}
@@ -591,7 +597,7 @@ export function MembersPage({
         title={transferring ? `交接所有权给 ${transferring.first_name}？` : ''}
         description={
           transferring
-            ? `Telegram ID ${transferring.telegram_id} 将成为空间所有者，你将变为管理员；成员与历史数据保留不变。`
+            ? `Telegram ID ${transferring.telegram_id}（当前为${roles[transferring.role]}）将成为空间所有者。${isPlatformOwner ? '你仍保留平台管理权限' : '你将变为管理员'}，成员与历史数据保留不变。`
             : undefined
         }
         tone="danger"
@@ -628,7 +634,7 @@ export function MembersPage({
         title={removing ? `移除 ${removing.first_name}？` : ''}
         description={
           removing
-            ? `Telegram ID ${removing.telegram_id} 将失去此工作空间的访问权限，已有频道、规则和投递记录保留。`
+            ? `Telegram ID ${removing.telegram_id}（当前为${roles[removing.role]}）将失去此工作空间的访问权限，已有频道、规则和投递记录保留。`
             : undefined
         }
         tone="danger"

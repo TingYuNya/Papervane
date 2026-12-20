@@ -6,6 +6,19 @@
 @layer reset, tokens, base, primitives, components, pages, overrides;
 
 @layer components {
+  .local-preview-notice {
+    background: #fff1c5;
+    color: #61420a;
+    padding: 10px 14px;
+    margin: 0 0 16px;
+    border: 1px solid #e7cd83;
+    border-radius: 12px;
+    text-align: center;
+    font-weight: 600;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+
   /* ── Desktop Shell: macOS 26 Tahoe Floating Liquid Glass Sidebar (> 760px) ── */
   .app-shell.is-desktop {
     display: grid;
@@ -797,6 +810,7 @@
     .app-shell .mobile-header .mobile-header-title {
       flex: 0 1 auto;
       min-width: 0;
+      max-width: 38%;
       margin: 0;
       font-size: 17px;
       font-weight: 600;
@@ -807,17 +821,22 @@
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
-      opacity: 0;
-      transform: translateY(3px);
       pointer-events: none;
       transition:
         opacity 200ms var(--ease-out),
         transform 220ms var(--ease-out);
     }
 
-    .app-shell .mobile-header.is-scrolled .mobile-header-title {
-      opacity: 1;
-      transform: translateY(0);
+    .app-shell .mobile-header-title > * {
+      display: block;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .app-shell .mobile-header-title small {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink-2);
     }
 
     .app-shell .mobile-avatar-orb {

@@ -29,6 +29,20 @@ async function compose(){fireEvent.click(await screen.findByRole('button',{name:
 function posts(fetch:ReturnType<typeof setup>){return fetch.mock.calls.filter(([path,init])=>String(path).endsWith('/subscriptions')&&init?.method==='POST')}
 afterEach(()=>{vi.unstubAllGlobals();vi.restoreAllMocks()})
 describe('rule management',()=>{
+  it('keeps original-only separate from quote and persists video independently of photos', async () => {
+    const fetch = setup()
+    mount()
+    await compose()
+    fireEvent.click(screen.getByRole('button', { name: '仅原帖' }))
+    fireEvent.click(screen.getByText('更多筛选').closest('summary')!)
+    fireEvent.click(screen.getByRole('checkbox', { name: '仅转发含视频的帖子' }))
+    fireEvent.click(screen.getByRole('button', { name: '创建并运行' }))
+    await waitFor(() => expect(posts(fetch)).toHaveLength(1))
+    expect(JSON.parse(String(posts(fetch)[0]![1]?.body))).toMatchObject({
+      include_originals: true, include_quotes: false, include_replies: false,
+      include_reposts: false, require_image: false, require_video: true, include_images: true,
+    })
+  })
   it('creates separate running rules and keeps image input independent of output media',async()=>{
     const fetch=setup();mount();await compose();fireEvent.click(screen.getByRole('checkbox',{name:'频道二'}));fireEvent.click(screen.getByRole('checkbox',{name:'仅转发含图片的帖子'}));fireEvent.click(screen.getByRole('checkbox',{name:'包含图片/视频'}));fireEvent.click(screen.getByRole('button',{name:'创建并运行'}));await screen.findByRole('button',{name:'完成'});expect(posts(fetch)).toHaveLength(2);for(const [,init]of posts(fetch))expect(JSON.parse(String(init?.body))).toMatchObject({require_image:true,include_images:false});expect(screen.getByRole('button',{name:'明确重试未创建目标'})).toBeDisabled();fireEvent.click(screen.getByRole('button',{name:'完成'}));expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
@@ -100,17 +114,22 @@ it('keeps unavailable resources visible with precise reasons and native disabled
   const presets = screen.getByRole('group',{name:'转发内容预设'})
   expect(within(presets).getByRole('button',{name:'全部帖子'})).toHaveFocus()
   await user.tab()
-  const originalsPreset = within(presets).getByRole('button',{name:'仅原创'})
+  const originalsPreset = within(presets).getByRole('button',{name:'原帖与引用'})
   expect(originalsPreset).toHaveFocus()
   expect(originalsPreset).toHaveAttribute('aria-pressed','true')
   await user.tab()
-  const mediaPreset = within(presets).getByRole('button',{name:'仅含图视频'})
+  expect(within(presets).getByRole('button',{name:'仅原帖'})).toHaveFocus()
+  await user.tab()
+  const mediaPreset = within(presets).getByRole('button',{name:'含照片'})
   expect(mediaPreset).toHaveFocus()
   const moreSummary = screen.getByText('更多筛选').closest('summary')!
   expect(moreSummary.closest('details')).not.toHaveAttribute('open')
+  await user.tab()
+  expect(moreSummary).toHaveFocus()
+  // jsdom does not synthesize a native summary click on Enter.
   await user.click(moreSummary)
   expect(moreSummary.closest('details')).toHaveAttribute('open')
-  mediaPreset.focus()
+  moreSummary.focus()
   await user.tab()
   expect(screen.getByRole('checkbox',{name:'原帖'})).toHaveFocus()
 })
@@ -188,9 +207,9 @@ it('renders rules header status and updates truthful natural-language summary vi
   expect(summary).toHaveTextContent('样本来源 的原帖和引用帖，连同图片和视频，会出现在「频道一」。')
   expect(summary).not.toHaveTextContent('1 分钟内')
   const presets = within(drawer).getByRole('group', { name: '转发内容预设' })
-  fireEvent.click(within(presets).getByRole('button', { name: '仅含图视频' }))
-  expect(within(presets).getByRole('button', { name: '仅含图视频' })).toHaveAttribute('aria-pressed', 'true')
-  expect(summary).toHaveTextContent('样本来源 的原帖和引用帖（仅含图片），连同图片和视频，会出现在「频道一」。')
+  fireEvent.click(within(presets).getByRole('button', { name: '含照片' }))
+  expect(within(presets).getByRole('button', { name: '含照片' })).toHaveAttribute('aria-pressed', 'true')
+  expect(summary).toHaveTextContent('样本来源 的原帖和引用帖（需照片），连同图片和视频，会出现在「频道一」。')
 })
 
 it('adds and auto-selects a new @handle source inline inside the rule sheet without leaving creation', async () => {

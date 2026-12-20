@@ -1,0 +1,21 @@
+name: papervane-archive
+
+services:
+  archive:
+    build:
+      context: .
+      dockerfile: infra/docker/python.Dockerfile
+      target: archive
+    env_file: .env.archive
+    user: "10001:10001"
+    init: true
+    shm_size: 256m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - archive-data:/var/cache/relaydesk-media/content
+    restart: unless-stopped
+
+volumes:
+  archive-data: {}

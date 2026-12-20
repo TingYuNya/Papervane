@@ -1,10 +1,12 @@
 import { LazyMotion, MotionConfig, domMax } from 'motion/react'
 import {
   Suspense,
+  startTransition,
   lazy,
   type RefObject,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -56,6 +58,7 @@ const MembersPage = lazy(() => import('./pages/MembersPage').then((m) => ({ defa
 const SourcesPage = lazy(() => import('./pages/SourcesPage').then((m) => ({ default: m.SourcesPage })))
 
 const MOBILE_SCROLL_THRESHOLD = 36
+const previewNotice = '本机演示 · 仅虚构数据，不会发送，关闭服务后清空'
 
 function noopSubscribe() {
   return () => {}
@@ -204,6 +207,29 @@ function platformOwner(session: AuthSession) {
   return session.user.is_platform_owner === true || (session.user.is_platform_owner === undefined && session.user.is_platform_admin)
 }
 
+function savedWorkspace(userId: string) {
+  try {
+    return window.sessionStorage.getItem(`relaydesk.workspace.${userId}`)
+  } catch {
+    return null
+  }
+}
+
+function rememberWorkspace(userId: string, workspaceId: string | null) {
+  try {
+    const key = `relaydesk.workspace.${userId}`
+    if (workspaceId) window.sessionStorage.setItem(key, workspaceId)
+    else window.sessionStorage.removeItem(key)
+  } catch {
+    // Use in-memory state when session storage is blocked.
+  }
+}
+
+function collectorMode(status: SystemStatus) {
+  if (status.x_collector_provider === 'auto') return '混合采集'
+  return status.x_credentials_required === false ? '免 API 采集' : '官方 API'
+}
+
 const roleLabels: Record<WorkspaceRole, string> = {
   owner: '空间所有者',
   admin: '空间管理员',
@@ -224,20 +250,22 @@ function avatarGlyph(session: AuthSession) {
 }
 
 function LoginScreen({ onAuthenticated }: { onAuthenticated: (session: AuthSession) => void }) {
+  const localPreview = import.meta.env.VITE_LOCAL_PREVIEW === 'true'
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState(() =>
-    new URLSearchParams(window.location.search).get('telegram_login') === 'failed'
+    !localPreview && new URLSearchParams(window.location.search).get('telegram_login') === 'failed'
       ? 'Telegram 登录未完成，请重新尝试'
       : '',
   )
-  const [initData, setInitData] = useState(window.Telegram?.WebApp?.initData ?? '')
-  const [sdkLoading, setSdkLoading] = useState(hasMiniAppContext() && !initData)
+  const [initData, setInitData] = useState(localPreview ? '' : window.Telegram?.WebApp?.initData ?? '')
+  const [sdkLoading, setSdkLoading] = useState(!localPreview && hasMiniAppContext() && !initData)
   const [browserEnabled, setBrowserEnabled] = useState<boolean | null>(null)
   const [methodsFailed, setMethodsFailed] = useState(false)
-  const miniApp = hasMiniAppContext()
-  const demoEnabled = import.meta.env.VITE_DEMO_AUTH === 'true'
+  const miniApp = !localPreview && hasMiniAppContext()
+  const demoEnabled = localPreview || import.meta.env.VITE_DEMO_AUTH === 'true'
 
   useEffect(() => {
+    if (localPreview) return
     fetchLoginMethods()
       .then((methods) => setBrowserEnabled(methods.telegram_browser === true))
       .catch(() => setMethodsFailed(true))
@@ -262,7 +290,7 @@ function LoginScreen({ onAuthenticated }: { onAuthenticated: (session: AuthSessi
     return () => {
       active = false
     }
-  }, [])
+  }, [localPreview])
 
   async function browserLogin() {
     setSubmitting(true)
@@ -270,7 +298,12 @@ function LoginScreen({ onAuthenticated }: { onAuthenticated: (session: AuthSessi
     try {
       rememberAlertLogin(window.location.pathname + window.location.search + window.location.hash)
       const result = await startTelegramBrowserLogin()
-      const url = new URL(result.authorization_url)
+      let url: URL
+      try {
+        url = new URL(result.authorization_url)
+      } catch {
+        throw new Error('登录地址无效，请重试')
+      }
       if (url.origin !== 'https://oauth.telegram.org' || url.pathname !== '/auth' || url.username || url.password) {
         throw new Error('登录地址无效，请重试')
       }
@@ -340,7 +373,7 @@ function LoginScreen({ onAuthenticated }: { onAuthenticated: (session: AuthSessi
                 disabled={submitting}
                 onClick={() => authenticate('demo')}
               >
-                {submitting ? '正在进入…' : '进入本地演示工作空间'}
+                {submitting ? '正在进入…' : localPreview ? '进入本机体验' : '进入本地演示工作空间'}
               </button>
             )}
             {!initData && !demoEnabled && browserEnabled === false && (
@@ -362,7 +395,7 @@ function LoginScreen({ onAuthenticated }: { onAuthenticated: (session: AuthSessi
               {error}
             </p>
           )}
-          <small className="login-foot">由 Telegram 验证身份，无需额外密码。</small>
+          <small className="login-foot">{localPreview ? previewNotice : '由 Telegram 验证身份，无需额外密码。'}</small>
         </div>
       </section>
     </main>
@@ -535,7 +568,7 @@ function AccountMenu({
               <span className={status ? 'dot-online' : 'dot-offline'} aria-hidden="true" />
               <span>{status ? '管理服务可用' : '管理服务未连接'}</span>
             </span>
-            {status?.x_credentials_required === false && <span className="topbar-mode-tag">免 API 采集</span>}
+            {status?.x_credentials_required === false && <span className="topbar-mode-tag">{collectorMode(status)}</span>}
           </div>
         </div>
       </section>
@@ -549,7 +582,7 @@ function Dashboard({ session: initialSession, onSessionExpired }: { session: Aut
   const location = useLocation()
   const alertTarget = parseAlertLink(location.pathname + location.search + location.hash)
   const [session, setSession] = useState(() => {
-    const selectedId = alertTarget?.workspace ?? window.sessionStorage.getItem(`relaydesk.workspace.${initialSession.user.id}`)
+    const selectedId = alertTarget?.workspace ?? savedWorkspace(initialSession.user.id)
     return {
       ...initialSession,
       current_workspace: initialSession.workspaces.find((workspace) => workspace.id === selectedId) ?? initialSession.current_workspace,
@@ -646,25 +679,45 @@ function Dashboard({ session: initialSession, onSessionExpired }: { session: Aut
   }, [toast, toastHovered, toastFocused, dismissToast])
 
   const [status, setStatus] = useState<SystemStatus | null>(null)
+  const [statusUnavailable, setStatusUnavailable] = useState(false)
   const [loggingOut, setLoggingOut] = useState(false)
 
   const hasAccess = Boolean(session.current_workspace) || platformOwner(session)
   useEffect(() => {
     if (!hasAccess) return
-    fetchSystemStatus().then(setStatus).catch(() => setStatus(null))
+    let active = true
+    fetchSystemStatus().then((value) => {
+      if (!active) return
+      setStatus(value)
+      setStatusUnavailable(false)
+    }).catch(() => {
+      if (!active) return
+      setStatus(null)
+      setStatusUnavailable(true)
+    })
+    return () => { active = false }
   }, [hasAccess])
 
-  useEffect(() => {
+  // A webview can return to the foreground immediately after the first paint.
+  // Subscribe before paint so that this first session check cannot be missed.
+  useLayoutEffect(() => {
+    let sequence = 0
     const checkSession = () => {
+      const requestId = ++sequence
       fetchCurrentSession()
         .then((current) => {
+          if (requestId !== sequence) return
+          if (current.user.id !== initialSession.user.id) {
+            onSessionExpired()
+            return
+          }
           setSession((previous) => ({
             ...current,
             current_workspace: current.workspaces.find((item) => item.id === previous.current_workspace?.id) ?? current.current_workspace,
           }))
         })
         .catch((reason) => {
-          if (reason instanceof ApiError && reason.status === 401) onSessionExpired()
+          if (requestId === sequence && reason instanceof ApiError && reason.status === 401) onSessionExpired()
         })
     }
     const handleVisibilityChange = () => {
@@ -673,10 +726,11 @@ function Dashboard({ session: initialSession, onSessionExpired }: { session: Aut
     const timer = window.setInterval(checkSession, 60_000)
     document.addEventListener('visibilitychange', handleVisibilityChange)
     return () => {
+      sequence++
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', handleVisibilityChange)
     }
-  }, [onSessionExpired])
+  }, [initialSession.user.id, onSessionExpired])
 
   const handleWelcomeGuideToggle = useCallback((isOpen: boolean) => {
     if (!isOpen) return
@@ -720,6 +774,10 @@ function Dashboard({ session: initialSession, onSessionExpired }: { session: Aut
   const workspace = session.current_workspace
   const refreshSession = async () => {
     const current = await fetchCurrentSession()
+    if (current.user.id !== initialSession.user.id) {
+      onSessionExpired()
+      return
+    }
     setSession((previous) => ({
       ...current,
       current_workspace: current.workspaces.find((item) => item.id === previous.current_workspace?.id) ?? current.current_workspace,
@@ -734,11 +792,7 @@ function Dashboard({ session: initialSession, onSessionExpired }: { session: Aut
         message: `${kind === 'created' ? '已创建' : '已加入'}「${target.name}」。`,
         allowFocus: true,
       }
-      try {
-        window.sessionStorage.setItem(`relaydesk.workspace.${current.user.id}`, target.id)
-      } catch {
-        /* The selected workspace remains in the current session. */
-      }
+      rememberWorkspace(current.user.id, target.id)
     }
     setSession(current)
     if (target) navigate('/')
@@ -762,6 +816,7 @@ function Dashboard({ session: initialSession, onSessionExpired }: { session: Aut
           </button>
         </div>
 
+        {import.meta.env.VITE_LOCAL_PREVIEW === 'true' && <p className="local-preview-notice">{previewNotice}</p>}
         <section className="access-welcome-card">
           <h1>{isOwner ? '开始管理工作空间' : '欢迎，开始你的第一条转发'}</h1>
           <p className="form-note">
@@ -818,26 +873,24 @@ function Dashboard({ session: initialSession, onSessionExpired }: { session: Aut
   const canManage = activeWorkspace.role === 'owner' || activeWorkspace.role === 'admin'
   const mobileRoute = getMobileRouteMeta(location.pathname, location.search)
   const visibleResources = sidebarResources.filter((item) => !item.ownerOnly || isOwner)
-  const syncStatusLabel = status
-    ? status.x_credentials_required === false
-      ? '免 API 采集 · 正常'
-      : '官方 API · 正常'
-    : '管理服务连接中'
+  const syncStatusLabel = import.meta.env.VITE_LOCAL_PREVIEW === 'true' ? '本机模拟 · 已隔离外部服务' : status
+    ? status.external_delivery === 'configuration_pending'
+      ? '转发配置未完成'
+      : `${collectorMode(status)} · 管理已连接`
+    : statusUnavailable ? '服务状态读取失败' : '管理服务连接中'
   const accountReturnFocusRef = !mobileNavigation && accountAnchor === 'workspace' ? workspaceButtonRef : avatarButtonRef
 
   const handleWorkspaceChange = (id: string) => {
     if (id === activeWorkspace.id || !confirmLeave(true)) return false
     const selectedWorkspace = session.workspaces.find((item) => item.id === id)
     if (!selectedWorkspace) return false
-    if (
-      location.pathname === '/alerts' ||
-      location.pathname.startsWith('/channels/') ||
-      (location.pathname === '/channels' && new URLSearchParams(location.search).has('channel'))
-    ) {
-      navigate('/channels')
-    }
-    window.sessionStorage.setItem(`relaydesk.workspace.${session.user.id}`, selectedWorkspace.id)
-    setSession({ ...session, current_workspace: selectedWorkspace })
+    const destination = location.pathname === '/alerts' || location.pathname.startsWith('/channels/')
+      ? '/channels' : location.pathname
+    rememberWorkspace(session.user.id, selectedWorkspace.id)
+    startTransition(() => {
+      navigate(destination, { replace: true })
+      setSession({ ...session, current_workspace: selectedWorkspace })
+    })
     dismissToast()
     return true
   }
@@ -936,7 +989,7 @@ function Dashboard({ session: initialSession, onSessionExpired }: { session: Aut
 
           <div className="sidebar-footer">
             <div className="sidebar-sync">
-              <span className={status ? 'sidebar-sync-dot online' : 'sidebar-sync-dot offline'} aria-hidden="true" />
+              <span className={status?.external_delivery === 'available' ? 'sidebar-sync-dot online' : 'sidebar-sync-dot offline'} aria-hidden="true" />
               <span className="sidebar-sync-label">{syncStatusLabel}</span>
             </div>
             <button
@@ -992,9 +1045,10 @@ function Dashboard({ session: initialSession, onSessionExpired }: { session: Aut
               )}
             </div>
 
-            <span className="mobile-header-title" aria-hidden="true">
-              {mobileRoute.title}
-            </span>
+            <div className="mobile-header-title">
+              <span aria-hidden="true">{mobileRoute.title}</span>
+              <small title={activeWorkspace.name}>{activeWorkspace.name}</small>
+            </div>
 
             <div className="mobile-header-right">
               <button
@@ -1022,13 +1076,14 @@ function Dashboard({ session: initialSession, onSessionExpired }: { session: Aut
         inert={accountOpen ? true : undefined}
       >
         <div className="content-wrap">
+          {import.meta.env.VITE_LOCAL_PREVIEW === 'true' && <p className="local-preview-notice">{previewNotice}</p>}
           <Suspense fallback={<ResourceLoading label="正在加载页面…" />}>
             <Routes key={`${workspace.id}:${workspace.role}`}>
               <Route path="/" element={<RulesPage timezone={timezone} workspaceId={workspace.id} role={workspace.role} notify={notify} onReady={completeArrival} />} />
               <Route path="/rules" element={<RulesPage timezone={timezone} workspaceId={workspace.id} role={workspace.role} notify={notify} />} />
               <Route path="/deliveries" element={<DeliveriesPage timezone={timezone} workspaceId={workspace.id} role={workspace.role} notify={notify} />} />
-              <Route path="/sources" element={<SourcesPage workspaceId={workspace.id} role={workspace.role} notify={notify} />} />
-              <Route path="/channels" element={<ChannelsPage timezone={timezone} workspaceId={workspace.id} role={workspace.role} notify={notify} />} />
+              <Route path="/sources" element={<SourcesPage workspaceId={workspace.id} role={workspace.role} demo={session.user.telegram_id < 0} notify={notify} />} />
+              <Route path="/channels" element={<ChannelsPage timezone={timezone} workspaceId={workspace.id} workspaceName={workspace.name} role={workspace.role} demo={session.user.telegram_id < 0} notify={notify} />} />
               <Route
                 path="/channels/:channelId"
                 element={<ChannelDetailsRoute workspaceId={workspace.id} timezone={timezone} role={workspace.role} />}
@@ -1039,6 +1094,7 @@ function Dashboard({ session: initialSession, onSessionExpired }: { session: Aut
                 element={
                   <MembersPage
                     userId={session.user.id}
+                    demo={session.user.telegram_id < 0}
                     workspaceId={workspace.id}
                     workspaceName={workspace.name}
                     role={workspace.role}
@@ -1055,6 +1111,7 @@ function Dashboard({ session: initialSession, onSessionExpired }: { session: Aut
                 element={
                   <SettingsPage
                     workspaceId={workspace.id}
+                    demo={session.user.telegram_id < 0}
                     workspaceName={workspace.name}
                     role={workspace.role}
                     isPlatformOwner={isOwner}
@@ -1063,7 +1120,7 @@ function Dashboard({ session: initialSession, onSessionExpired }: { session: Aut
                     onCreated={(current) => enterWorkspace(current, 'created')}
                     onSessionExpired={onSessionExpired}
                     onDeleted={() => {
-                      window.sessionStorage.removeItem(`relaydesk.workspace.${session.user.id}`)
+                      rememberWorkspace(session.user.id, null)
                       onSessionExpired()
                     }}
                   />
@@ -1072,7 +1129,19 @@ function Dashboard({ session: initialSession, onSessionExpired }: { session: Aut
               <Route
                 path="/alerts"
                 element={
-                  alertTarget && alertWorkspace ? (
+                  !location.search && !location.hash ? (
+                    <ResourceEmpty
+                      title="异常排查"
+                      description="先核对结果未知的消息，再查看发送失败记录和频道权限。"
+                      action={
+                        <nav className="form-actions" aria-label="排查入口">
+                          <Link className="btn btn-primary" to="/deliveries?status=uncertain">核对消息</Link>
+                          <Link className="btn btn-secondary" to="/deliveries?status=failed">发送失败</Link>
+                          <Link className="btn btn-secondary" to="/channels?status=attention">频道权限</Link>
+                        </nav>
+                      }
+                    />
+                  ) : alertTarget && alertWorkspace ? (
                     <AlertsPage
                       key={alertTarget.path}
                       workspaceId={alertTarget.workspace}
@@ -1080,7 +1149,7 @@ function Dashboard({ session: initialSession, onSessionExpired }: { session: Aut
                       eventId={alertTarget.event}
                       timezone={timezone}
                       onOpenWorkspace={() => {
-                        window.sessionStorage.setItem(`relaydesk.workspace.${session.user.id}`, alertWorkspace.id)
+                        rememberWorkspace(session.user.id, alertWorkspace.id)
                         setSession({ ...session, current_workspace: alertWorkspace })
                       }}
                     />
@@ -1105,6 +1174,7 @@ function Dashboard({ session: initialSession, onSessionExpired }: { session: Aut
                   )
                 }
               />
+              <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
           </Suspense>
         </div>

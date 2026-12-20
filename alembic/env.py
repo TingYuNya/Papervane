@@ -1,3 +1,4 @@
+import logging
 from logging.config import fileConfig
 
 from alembic import context
@@ -8,8 +9,9 @@ from apps.api.app.db.base import Base
 from apps.api.app.db import models  # noqa: F401
 
 config = context.config
-if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+if config.config_file_name is not None and not logging.getLogger().hasHandlers():
+    # An in-process upgrade must preserve the host's handlers and skip logs.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 if config.attributes.get("connection") is None:
     config.set_main_option("sqlalchemy.url", get_settings().database_url.replace("%", "%%"))

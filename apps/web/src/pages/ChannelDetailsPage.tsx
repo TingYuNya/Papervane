@@ -318,8 +318,7 @@ export function ChannelDetailsPage({
                   </span>
                   <div className="channel-reconnect-copy">
                     <p>
-                      在 Telegram 私聊 Bot 发送 <code className="channel-inline-code">/connect</code>
-                      ，选择此频道并重新验证你和 Bot 的管理员权限。
+                      在 Bot 私聊点「频道管理」→「绑定频道」，选择此频道并重新验证你和 Bot 的管理员权限。
                     </p>
                     <p className="channel-reconnect-note">重新连接后规则仍保持暂停，请核对后手动恢复。</p>
                   </div>
@@ -634,7 +633,7 @@ export function ChannelDetailsPage({
                   title="频道测试"
                   action={
                     <InfoPopover label="频道测试说明" title="频道测试">
-                      <p>使用历史帖子预览当前频道模板，再单独确认是否发送真实测试。打开入口不会发送消息。</p>
+                      <p>先选历史帖子和本空间的频道，再预览消息。{import.meta.env.VITE_LOCAL_PREVIEW === 'true' ? '本机体验不会发送。' : '只有勾选并确认后才会真实发送。'}</p>
                     </InfoPopover>
                   }
                 >
@@ -645,7 +644,7 @@ export function ChannelDetailsPage({
                       icon="deliveries"
                       iconTone="accent"
                       title="发送测试消息"
-                      subtitle="用历史帖子真实验证当前频道"
+                      subtitle="选择本空间的频道，用历史帖子预览"
                       aria-label="发送测试消息"
                       disclosure
                       disabled={busy || needsRead}
@@ -693,7 +692,7 @@ export function ChannelDetailsPage({
         open={showTest && canTestSend}
         onOpenChange={handleTestSheetOpenChange}
         title="发送测试消息"
-        description={data ? `目标频道：${data.channel.title}` : undefined}
+        description={data ? `默认选择「${data.channel.title}」，可改选本空间其他频道。` : undefined}
         size="lg"
         busy={testSendBlocked}
         finalFocus={testTriggerRef}
@@ -705,7 +704,7 @@ export function ChannelDetailsPage({
             role={role}
             timezone={timezone}
             unsavedTemplate={changed || busy || needsRead}
-            fixedChannelId={channelId}
+            initialChannelId={channelId}
             onBlockedChange={setTestSendBlocked}
           />
         )}

@@ -1,5 +1,4 @@
 from datetime import datetime, timedelta, timezone
-from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from threading import get_ident
 import asyncio
@@ -9,7 +8,7 @@ from sqlalchemy import select, delete
 from apps.api.app.db import PlatformMetricDay, WorkspaceMetricDay, TelegramUser, Workspace, DeliveryTask, Subscription
 from apps.api.tests.test_workspace_resources import login
 from apps.api.tests.test_post_pipeline import activate_pipeline, envelope, FakePostApi
-from apps.api.tests.test_delivery_worker import prepare_task, build_worker, FakeDeliveryApi, FakeMediaCache
+from apps.api.tests.test_delivery_worker import prepare_task, build_worker, FakeDeliveryApi
 from apps.bot.telegram_api import TelegramApiError
 from apps.collector.service import CollectorService
 from apps.metrics import MetricRecorder, metrics_snapshot, BUCKET_MS

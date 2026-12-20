@@ -1,12 +1,33 @@
-from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import func, select
+import json
+from hashlib import sha256
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from apps.alerts import operational_alerts
+from apps.platform_policy import PolicyUnavailable, lock_policy, policy_snapshot
 
-from ..auth.session import get_current_user, get_current_session, normalized_utc
-from ..db import AuditLog, DeliveryTask, DeliveryTaskStatus, Subscription, TelegramChannel, TelegramUser, Workspace, XSource, get_db
-
+from ..auth.origin import require_allowed_origin
+from ..auth.session import get_current_session, get_current_user, normalized_utc
+from ..db import (
+    AuditLog,
+    DeliveryTask,
+    DeliveryTaskStatus,
+    PlatformPolicy,
+    Subscription,
+    SubscriptionStatus,
+    TelegramChannel,
+    TelegramUser,
+    Workspace,
+    WorkspaceMember,
+    WorkspaceRole,
+    XSource,
+    get_db,
+)
 from .deliveries import ERROR_MESSAGES
 
 router = APIRouter(prefix="/api/v1/admin", tags=["platform administration"])
@@ -80,16 +101,6 @@ def alert_notifications(request: Request, user: TelegramUser = Depends(get_curre
     }
 
 
-from typing import Literal
-from fastapi import Query
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
-from sqlalchemy import update
-from sqlalchemy.exc import SQLAlchemyError
-from ..auth.origin import require_allowed_origin
-from ..db import PlatformPolicy, SubscriptionStatus
-from apps.platform_policy import PolicyUnavailable, active_count, lock_policy, policy_snapshot
-
-
 class PolicyUpdate(BaseModel):
     model_config = ConfigDict(extra='forbid')
     expected_version: int = Field(strict=True, ge=1, le=2147483646)
@@ -103,6 +114,8 @@ class PauseRequest(BaseModel):
     target_id: str = Field(min_length=1, max_length=36)
     confirmed: StrictBool
     expected_owner_user_id: str | None = Field(default=None, min_length=1, max_length=36)
+    expected_active_subscriptions: int | None = Field(default=None, ge=0, le=2147483647)
+    expected_pause_version: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
 
 
 def platform_user(db, user_id):
@@ -153,17 +166,67 @@ def control_targets(query: str = Query(default='', max_length=120), limit: int =
     platform_user(db, user.id)
     escaped = query.strip().replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
     pattern = '%' + escaped + '%'
+    channel_match = TelegramChannel.id == query.strip()
+    space_match = Workspace.id == query.strip()
     channels = db.execute(select(TelegramChannel, Workspace.name).join(Workspace).where(
-        TelegramChannel.title.ilike(pattern, escape='\\') | Workspace.name.ilike(pattern, escape='\\'))
-        .order_by(TelegramChannel.title, TelegramChannel.id).limit(limit+1)).all()
-    workspaces = list(db.scalars(select(Workspace).where(Workspace.name.ilike(pattern, escape='\\'))
-                                .order_by(Workspace.name, Workspace.id).limit(limit+1)))
-    def count(condition):
-        return db.scalar(select(func.count()).select_from(Subscription).where(Subscription.status == SubscriptionStatus.active, condition))
-    return dict(channels=[dict(id=c.id,title=c.title,workspace_id=c.workspace_id,workspace_name=name,
-                              active_subscriptions=count(Subscription.channel_id==c.id)) for c,name in channels[:limit]],
-                workspaces=[dict(id=w.id,name=w.name,active_subscriptions=count(Subscription.workspace_id==w.id)) for w in workspaces[:limit]],
-                truncated=len(channels)>limit or len(workspaces)>limit)
+        channel_match | TelegramChannel.title.ilike(pattern, escape='\\') | Workspace.name.ilike(pattern, escape='\\'))
+        .order_by(channel_match.desc(), TelegramChannel.title, TelegramChannel.id).limit(limit + 1)).all()
+    workspaces = list(db.scalars(select(Workspace).where(space_match | Workspace.name.ilike(pattern, escape='\\'))
+                                 .order_by(space_match.desc(), Workspace.name, Workspace.id).limit(limit + 1)))
+
+    def counts(field, ids):
+        return dict(db.execute(select(field, func.count()).where(
+            Subscription.status == SubscriptionStatus.active, field.in_(ids)
+        ).group_by(field)).all()) if ids else {}
+
+    by_channel = counts(Subscription.channel_id, [c.id for c, _ in channels[:limit]])
+    by_space = counts(Subscription.workspace_id, [w.id for w in workspaces[:limit]])
+    return dict(channels=[dict(id=c.id, title=c.title, workspace_id=c.workspace_id, workspace_name=name,
+                               active_subscriptions=by_channel.get(c.id, 0)) for c, name in channels[:limit]],
+                workspaces=[dict(id=w.id, name=w.name, active_subscriptions=by_space.get(w.id, 0))
+                            for w in workspaces[:limit]],
+                truncated=len(channels) > limit or len(workspaces) > limit)
+
+
+def _active_rules(target_type, target_id):
+    field = Subscription.channel_id if target_type == 'channel' else Subscription.workspace_id
+    return (field == target_id) & (Subscription.status == SubscriptionStatus.active)
+
+
+def _pause_state(db, target_type, target_id, *, lock=False):
+    channel = target_type == 'channel'
+    target = db.get(TelegramChannel if channel else Workspace, target_id, with_for_update=lock)
+    if target is None:
+        raise HTTPException(404, '控制目标不存在')
+    if channel:
+        item = {"id": target.id, "title": target.title, "workspace_id": target.workspace_id,
+                "workspace_name": target.workspace.name}
+    else:
+        owners = select(WorkspaceMember.user_id).where(
+            WorkspaceMember.workspace_id == target.id, WorkspaceMember.role == WorkspaceRole.owner
+        ).order_by(WorkspaceMember.user_id)
+        item = {"id": target.id, "name": target.name, "owner_user_ids": list(db.scalars(owners))}
+
+    # Generate a version only for the selected target. Equal counts can hide swaps or edits.
+    version = sha256(json.dumps(item, sort_keys=True).encode())
+    rows = select(Subscription.id, Subscription.updated_at).where(
+        _active_rules(target_type, target_id)
+    ).order_by(Subscription.id)
+    if lock:
+        rows = rows.with_for_update()
+    count = 0
+    for rule_id, stamp in db.execute(rows.execution_options(yield_per=500)):
+        version.update(json.dumps([rule_id, normalized_utc(stamp).isoformat()]).encode())
+        count += 1
+    return dict(item, active_subscriptions=count, pause_version=version.hexdigest())
+
+
+@router.get('/control-targets/{target_type}/{target_id}')
+def control_target(target_type: Literal['channel', 'workspace'], target_id: str, response: Response,
+                   user: TelegramUser = Depends(get_current_user), db: Session = Depends(get_db)):
+    platform_user(db, user.id)
+    response.headers['Cache-Control'] = 'no-store'
+    return _pause_state(db, target_type, target_id)
 
 
 @router.post('/pause-subscriptions', dependencies=[Depends(require_allowed_origin)])
@@ -178,23 +241,25 @@ def pause_subscriptions(payload: PauseRequest, request: Request, user: TelegramU
         if context.user.id != user_id:
             raise HTTPException(401, '会话已过期')
         platform_user(db, user_id)
-        target = db.get(TelegramChannel if payload.target_type == 'channel' else Workspace, payload.target_id)
-        if target is None:
-            raise HTTPException(404, '控制目标不存在')
+        target = _pause_state(db, payload.target_type, payload.target_id, lock=True)
         if payload.expected_owner_user_id:
-            from ..db import WorkspaceMember, WorkspaceRole
             if payload.target_type != 'workspace':
                 raise HTTPException(422, '所有者确认只适用于工作空间')
-            owner = db.scalar(select(WorkspaceMember.id).where(WorkspaceMember.workspace_id == target.id,
-                WorkspaceMember.user_id == payload.expected_owner_user_id, WorkspaceMember.role == WorkspaceRole.owner))
-            if owner is None:
+            if payload.expected_owner_user_id not in target['owner_user_ids']:
                 raise HTTPException(409, '该用户已不是此空间的所有者，请重新查询')
-        condition = Subscription.channel_id == target.id if payload.target_type == 'channel' else Subscription.workspace_id == target.id
-        affected = db.execute(update(Subscription).where(condition, Subscription.status == SubscriptionStatus.active)
+        if (payload.expected_active_subscriptions is not None
+                and target['active_subscriptions'] != payload.expected_active_subscriptions):
+            raise HTTPException(409, '启用规则数量已变化，请重新核对后再暂停')
+        if payload.expected_pause_version is not None and target['pause_version'] != payload.expected_pause_version:
+            raise HTTPException(409, '暂停目标或启用规则已变化，请重新核对后再暂停')
+        affected = db.execute(update(Subscription).where(_active_rules(payload.target_type, payload.target_id))
                               .values(status=SubscriptionStatus.paused)).rowcount
-        db.add(AuditLog(actor_user_id=user_id, workspace_id=target.workspace_id if payload.target_type == 'channel' else target.id,
+        if affected != target['active_subscriptions']:
+            db.rollback()
+            raise HTTPException(409, '启用规则已变化，请重新核对后再暂停')
+        db.add(AuditLog(actor_user_id=user_id, workspace_id=target.get('workspace_id', payload.target_id),
                         action=f'platform.subscriptions.pause.count_{affected}',
-                        target_type='telegram_channel' if payload.target_type == 'channel' else 'workspace', target_id=target.id))
+                        target_type='telegram_channel' if payload.target_type == 'channel' else 'workspace', target_id=payload.target_id))
         db.commit()
         return dict(paused_count=affected,target_type=payload.target_type,target_id=payload.target_id)
     except (PolicyUnavailable, SQLAlchemyError) as exc:

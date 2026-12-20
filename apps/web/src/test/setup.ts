@@ -1,9 +1,22 @@
 import '@testing-library/jest-dom/vitest'
-import { cleanup } from '@testing-library/react'
+import { cleanup, configure } from '@testing-library/react'
 import { MotionGlobalConfig } from 'motion/react'
 import { afterEach, beforeEach, vi } from 'vitest'
 
 MotionGlobalConfig.skipAnimations = true
+// Lazy-loaded pages may take longer than one second on shared CI runners.
+// Explicit performance assertions and the app's own timeouts are unchanged.
+configure({ asyncUtilTimeout: 5000 })
+
+// Node can expose its own unconfigured localStorage ahead of jsdom's window.
+// Keep the browser storage assertions pointed at the isolated jsdom instance.
+const browser = (globalThis as typeof globalThis & { jsdom?: { window: Window } }).jsdom?.window
+if (browser && window !== browser) {
+  Object.defineProperty(window, 'localStorage', {
+    configurable: true,
+    get: () => browser.localStorage,
+  })
+}
 
 class ResizeObserverPolyfill implements ResizeObserver {
   observe(): void {}

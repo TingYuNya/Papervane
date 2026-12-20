@@ -415,6 +415,91 @@ def test_polling_first_batch_all_before_baseline_advances_last_seen_without_floo
     assert provider.fetch_calls[-1][1]["start_time"] is None
 
 
+def test_edit_preserves_unpolled_posts_but_resume_excludes_pause(client, app, settings):
+    space, _, source, rule = activate_pipeline(client, app, settings, telegram_id=71345)
+    path = f"/api/v1/workspaces/{space}/subscriptions/{rule['id']}"
+    session = app.state.database.session_factory
+    with session.begin() as db:
+        db.get(Subscription, rule["id"]).updated_at = instant(9)
+        db.scalar(select(WorkspaceXSource)).created_at = instant(8)
+    assert client.patch(path, json={"include_replies": True}).status_code == 200
+    provider = FakePublicProvider()
+    provider.posts_by_user["44196397"] = [timed_post(source["id"], "101", instant(10))]
+    service = CollectorService(session, provider)
+    assert service.poll_sources() == 1
+    assert provider.fetch_calls[0][1]["start_time"] == "2026-10-20T09:00:00Z"
+    assert client.patch(path, json={"status": "paused"}).status_code == 200
+    paused = datetime.now(timezone.utc)
+    assert client.patch(path, json={"status": "active"}).status_code == 200
+    provider.posts_by_user["44196397"] = [timed_post(source["id"], "102", paused)]
+    service.poll_sources()
+    with session() as db:
+        tasks = list(db.scalars(select(DeliveryTask)))
+        assert [task.post.x_post_id for task in tasks] == ["101"]
+
+
+@pytest.fixture
+def four_sources(app, client, settings):
+    space, channel, first, rule = activate_pipeline(client, app, settings, telegram_id=71346)
+    session = app.state.database.session_factory
+    with session.begin() as db:
+        owner = db.get(Subscription, rule["id"]).created_by_user_id
+        for index in range(2, 5):
+            source = XSource(username=f"account{index}", x_user_id=str(index), display_name="test",
+                             status=XSourceStatus.active)
+            db.add(source)
+            db.flush()
+            db.add(WorkspaceXSource(workspace_id=space, x_source_id=source.id))
+            db.add(Subscription(channel_id=channel["id"], workspace_id=space, x_source_id=source.id,
+                                created_by_user_id=owner, status=SubscriptionStatus.active,
+                                created_at=datetime.now(timezone.utc) + timedelta(seconds=index)))
+    return session
+
+
+def test_excess_route_never_polled_and_daily_budget_rotates(four_sources):
+    class Budget(FakePublicProvider):
+        def fetch_user_posts(self, uid, **kwargs):
+            if len(self.fetch_calls) >= 2:
+                raise XApiError(None, "local_request_limit", "")
+            self.fetch_calls.append(uid)
+            return []
+
+    provider = Budget()
+    service = CollectorService(four_sources, provider)
+    with four_sources() as db:
+        desired = service._rules._desired(db)
+        assert {v[0] for v in desired.values()} == {"openai", "account2", "account3"}
+    served = []
+    for _ in range(3):
+        provider.fetch_calls.clear()
+        assert service.poll_sources() == 0 and not service._poll_completed
+        assert len(provider.fetch_calls) == 2
+        served.extend(provider.fetch_calls)
+        provider.fetch_calls.extend(["full"])
+        service.poll_sources()
+    assert sorted(served) == sorted(["44196397", "2", "3"] * 2)
+
+
+def test_slow_public_source_cannot_hold_up_next_reads(four_sources):
+    from threading import Event, Lock
+    entered, progressed, lock = Event(), Event(), Lock()
+    class Slow(FakePublicProvider):
+        def fetch_user_posts(self, uid, **kwargs):
+            with lock:
+                first = not entered.is_set()
+                entered.set()
+            if first:
+                if progressed.wait(4):
+                    self.fetch_calls.append(uid)
+            else:
+                self.fetch_calls.append(uid)
+                progressed.set()
+            return []
+    provider = Slow()
+    CollectorService(four_sources, provider, poll_concurrency=2).poll_sources()
+    assert sorted(provider.fetch_calls) == ["2", "3", "44196397"]
+
+
 def test_polling_isolates_source_errors_respects_429_backoff_and_source_delay(client, app, settings) -> None:
     workspace, channel, s1, r1 = activate_pipeline(client, app, settings, telegram_id=71320, username="acc_one")
     s2 = create_source(client, workspace, "acc_two")
@@ -669,14 +754,17 @@ def test_no_api_verify_ignores_credential_changes_and_handles_404_and_rss_numeri
     assert resp.json()["x_user_id"] == "44196397"
     assert resp.json()["display_name"] == "RSS OpenAI"
 
-    # 404 in no-API mode marks source invalid and returns 422
+    # A transient upstream 404 must not disable a shared source.
     not_found_provider = FakePublicProvider()
     not_found_provider.users["openai"] = XApiError(404, "not_found", "missing")
     monkeypatch.setattr(resources, "build_public_x_provider", lambda *_a, **_kw: not_found_provider)
     missing = client.post(f"/api/v1/workspaces/{workspace_id}/x-sources/{source['id']}/verify")
     assert missing.status_code == 422
     with app.state.database.session_factory() as db:
-        assert db.get(XSource, source["id"]).status == XSourceStatus.invalid
+        preserved = db.get(XSource, source["id"])
+        assert preserved.status == XSourceStatus.active
+        assert preserved.x_user_id == "44196397"
+        assert preserved.display_name == "RSS OpenAI"
 
 
 def test_auto_mode_enforces_credential_rotation_when_official_api_was_used(client, app, settings, monkeypatch) -> None:

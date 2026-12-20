@@ -5,9 +5,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..auth.origin import require_allowed_origin
-from ..auth.service import add_audit_log, ensure_personal_workspace, upsert_telegram_user
-from ..auth.session import SessionContext, create_web_session, get_current_session
+from ..auth.origin import local_demo_request, require_allowed_origin
+from ..auth.service import DemoIdentityError, add_audit_log, ensure_personal_workspace, is_formal_user, upsert_telegram_user
+from ..auth.session import SessionContext, create_web_session, get_current_session, workspace_scope
 from ..auth.telegram import TelegramInitDataError, TelegramMiniAppUser, validate_telegram_init_data
 from ..config import Settings
 from ..db import TelegramUser, Workspace, WorkspaceMember, WorkspaceRole, get_db
@@ -18,14 +18,17 @@ router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
 def workspace_responses(db: Session, user_id: str) -> list[WorkspaceResponse]:
     user = db.get(TelegramUser, user_id)
-    if user is not None and user.is_platform_admin:
+    if user is None:
+        return []
+    if user.is_platform_admin and user.telegram_id > 0:
         return [WorkspaceResponse(id=workspace.id, name=workspace.name, timezone=workspace.timezone,
                                   role=WorkspaceRole.owner)
-                for workspace in db.scalars(select(Workspace).order_by(Workspace.created_at, Workspace.id))]
+                for workspace in db.scalars(select(Workspace).where(workspace_scope(user))
+                                            .order_by(Workspace.created_at, Workspace.id))]
     rows = db.execute(
         select(Workspace, WorkspaceMember.role)
         .join(WorkspaceMember, WorkspaceMember.workspace_id == Workspace.id)
-        .where(WorkspaceMember.user_id == user_id)
+        .where(WorkspaceMember.user_id == user_id, workspace_scope(user))
         .order_by(Workspace.created_at, Workspace.id)
     ).all()
     return [WorkspaceResponse(id=workspace.id, name=workspace.name, timezone=workspace.timezone, role=role) for workspace, role in rows]
@@ -73,7 +76,13 @@ def complete_login(
     is_demo: bool = False,
 ) -> LoginResponse:
     settings: Settings = request.app.state.settings
-    user = upsert_telegram_user(db, telegram_user)
+    try:
+        user = upsert_telegram_user(db, telegram_user, is_demo=is_demo)
+    except DemoIdentityError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    if is_demo and user.is_platform_admin:
+        db.rollback()
+        raise HTTPException(403, "演示账号不能作为平台管理员使用")
     workspace = ensure_personal_workspace(db, user) if is_demo else None
     _, raw_token = create_web_session(db, user, settings, is_demo=is_demo)
     add_audit_log(
@@ -121,7 +130,7 @@ def telegram_mini_app_login(
 @router.post("/demo", response_model=LoginResponse, dependencies=[Depends(require_allowed_origin)])
 def demo_login(request: Request, response: Response, db: Session = Depends(get_db)) -> LoginResponse:
     settings: Settings = request.app.state.settings
-    if not settings.demo_auth_available:
+    if not local_demo_request(request):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
     demo_user = TelegramMiniAppUser(
         id=settings.demo_telegram_user_id,
@@ -207,6 +216,8 @@ def telegram_browser_callback(request: Request, db: Session = Depends(get_db)) -
         return response
     existing = db.scalar(select(TelegramUser).where(TelegramUser.telegram_id == user.id))
     if existing is not None:
+        if not is_formal_user(db, existing):
+            return response
         user.language_code = existing.language_code
     complete_login(request=request, response=response, db=db, telegram_user=user, audit_action="auth.telegram_browser.login")
     request.scope["metric_login_outcome"] = "success"

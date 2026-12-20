@@ -61,7 +61,7 @@ describe('channel lifecycle details', () => {
   it('does not retry unknown disconnect until detail refreshed',async()=>{
     setup(undefined,async()=>{throw new TypeError('network')});mount();fireEvent.click(await screen.findByRole('button',{name:'解除频道连接'}));fireEvent.click(screen.getByRole('checkbox'));fireEvent.click(screen.getByRole('button',{name:'确认解除连接'}));expect(await screen.findByRole('alert')).toHaveTextContent('解除结果尚未确认');expect(screen.getByRole('button',{name:'确认解除连接'})).toBeDisabled();fireEvent.click(screen.getByRole('button',{name:'取消'}));expect(screen.getByRole('button',{name:'解除频道连接'})).toBeDisabled()
   })
-  it('opens test preparation with a locked target and never sends automatically',async()=>{
+  it('defaults to this channel, allows another authorized target and never sends automatically',async()=>{
     const fetch=setup();mount()
     const trigger=await screen.findByRole('button',{name:'发送测试消息'})
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
@@ -69,7 +69,12 @@ describe('channel lifecycle details', () => {
     fireEvent.click(trigger)
     const dialog=await screen.findByRole('dialog',{name:'发送测试消息'})
     const select=await within(dialog).findByLabelText('目标频道')
-    expect(select).toBeDisabled();expect(select).toHaveValue('c1');expect(within(dialog).queryByRole('option',{name:'其他频道'})).not.toBeInTheDocument();expect(fetch.mock.calls.some(([,init])=>init?.method==='POST')).toBe(false)
+    expect(select).toBeEnabled()
+    expect(select).toHaveValue('c1')
+    fireEvent.change(select,{target:{value:'c2'}})
+    expect(select).toHaveValue('c2')
+    expect(within(dialog).getByText(/已改为「其他频道」/)).toBeVisible()
+    expect(fetch.mock.calls.some(([,init])=>init?.method==='POST')).toBe(false)
   })
 })
 

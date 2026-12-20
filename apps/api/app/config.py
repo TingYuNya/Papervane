@@ -2,14 +2,68 @@ from functools import lru_cache
 from decimal import Decimal
 import ipaddress
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 import re
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 _BLOCKED_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "instance-data"})
 _AWS_IPV6_METADATA_IP = ipaddress.ip_address("fd00:ec2::254")
+
+
+def _parse_url(value: str) -> SplitResult:
+    try:
+        parsed = urlsplit(value)
+        if parsed.port == 0:
+            raise ValueError
+        return parsed
+    except ValueError:
+        # urllib may put the original invalid host or port (possibly a secret) in the exception.
+        raise ValueError("请检查地址中的主机名和端口号") from None
+
+
+def _is_loopback(host: str | None) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return bool(host and "%" not in host and ipaddress.ip_address(host).is_loopback)
+    except ValueError:
+        return False
+
+
+def _canonical_host(host: str) -> str:
+    if not host or "%" in host:
+        raise ValueError("主机名无效")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        labels = host.split(".")
+        if (len(host) > 253
+                or re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)", labels[-1], re.I)
+                or not all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                           for label in labels)):
+            raise ValueError("主机名无效") from None
+        return host.lower()
+    return f"[{address}]" if address.version == 6 else str(address)
+
+
+def _http_origin(url: str) -> str:
+    if any(ord(ch) < 33 or ord(ch) >= 127 or ch == "\\" for ch in url):
+        raise ValueError("地址含有非法字符")
+    parsed = _parse_url(url)
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or parsed.netloc.endswith(":") or parsed.port == 0):
+        raise ValueError("地址无效，不能包含凭证")
+    host = _canonical_host(parsed.hostname)
+    if parsed.netloc.lower() != host + (f":{parsed.port}" if parsed.port else ""):
+        raise ValueError("请使用标准主机名和端口格式")
+    default = 443 if parsed.scheme == "https" else 80
+    suffix = f":{parsed.port}" if parsed.port and parsed.port != default else ""
+    return f"{parsed.scheme}://{host}{suffix}"
 
 
 def _validate_provider_host(hostname: str, *, allow_private: bool) -> None:
@@ -23,6 +77,7 @@ def _validate_provider_host(hostname: str, *, allow_private: bool) -> None:
     try:
         ip = ipaddress.ip_address(lower)
     except ValueError:
+        _canonical_host(lower)
         return
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
@@ -41,28 +96,34 @@ def _validate_provider_host(hostname: str, *, allow_private: bool) -> None:
 class Settings(BaseSettings):
     app_name: str = "Papervane API"
     app_env: str = "development"
-    api_host: str = "0.0.0.0"
-    api_port: int = 8000
+    api_host: str = "127.0.0.1"
+    api_port: int = Field(default=8000, ge=1, le=65535)
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
-    database_url: str = "sqlite:///./relaydesk.db"
-    redis_url: str = "redis://localhost:6379/0"
-    telegram_bot_token: str | None = None
+    database_url: str = Field(default="sqlite:///./relaydesk.db", repr=False)
+    redis_url: str = Field(default="redis://localhost:6379/0", repr=False)
+    telegram_bot_token: str | None = Field(default=None, repr=False)
     telegram_bot_username: str | None = None
+    telegram_required_channel_id: str = Field(default="", repr=False)
+    telegram_required_group_id: str = Field(default="", repr=False)
+    telegram_required_channel_url: str = Field(default="", repr=False)
+    telegram_required_group_url: str = Field(default="", repr=False)
     telegram_login_client_id: str | None = None
-    telegram_login_client_secret: str | None = None
+    telegram_login_client_secret: str | None = Field(default=None, repr=False)
     telegram_login_redirect_uri: str | None = None
     telegram_init_data_max_age_seconds: int = 3600
     telegram_poll_timeout_seconds: int = 25
     telegram_binding_request_ttl_seconds: int = 600
     telegram_permission_check_interval_seconds: int = 300
-    telegram_web_app_url: str | None = None
-    telegram_shared_workspace_owner_id: int | None = None
-    credential_encryption_key: str | None = None
-    x_api_bearer_token: str | None = None
+    telegram_web_app_url: str | None = Field(default=None, repr=False)
+    papervane_workspace_tokens: str = Field(default="", repr=False)
+    telegram_shared_workspace_owner_id: int | None = Field(default=None, gt=0, lt=2**63)
+    credential_encryption_key: str | None = Field(default=None, repr=False)
+    x_api_bearer_token: str | None = Field(default=None, repr=False)
     x_api_timeout_seconds: int = 20
+    collector_source_timeout_seconds: int = Field(default=75, ge=1, le=600)
     x_collector_provider: Literal["fxtwitter", "rss", "x_api", "auto"] = "fxtwitter"
-    fxtwitter_api_base_url: str = "https://api.fxtwitter.com"
-    x_rss_url_template: str | None = None
+    fxtwitter_api_base_url: str = Field(default="https://api.fxtwitter.com", repr=False)
+    x_rss_url_template: str | None = Field(default=None, repr=False)
     x_poll_interval_seconds: int = 60
     x_poll_source_delay_seconds: float = Field(default=0.5, ge=0.0, le=30.0, allow_inf_nan=False)
     x_usage_enabled: bool = False
@@ -81,6 +142,7 @@ class Settings(BaseSettings):
     delivery_worker_max_attempts: int = 5
     delivery_worker_retry_base_seconds: int = 30
     delivery_worker_telegram_timeout_seconds: int = 35
+    delivery_task_timeout_seconds: int = Field(default=180, ge=1, le=1800)
     media_cache_dir: str = ".cache/relaydesk-media"
     media_cache_ttl_seconds: int = 86400
     media_cache_max_bytes: int = 536870912
@@ -95,11 +157,43 @@ class Settings(BaseSettings):
     session_cookie_secure: bool = False
     session_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
     demo_auth_enabled: bool = False
-    demo_telegram_user_id: int = 900000001
+    demo_telegram_user_id: int = Field(default=900000001, gt=0, lt=2**62)
     demo_user_first_name: str = "本地演示用户"
     demo_user_username: str = "relaydesk_demo"
 
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env", env_file_encoding="utf-8", env_ignore_empty=True,
+        hide_input_in_errors=True, extra="ignore",
+    )
+
+    @field_validator("database_url")
+    @classmethod
+    def validate_database_url(cls, value: str) -> str:
+        try:
+            parsed = make_url(value)
+            if (parsed.get_backend_name() not in {"sqlite", "postgresql"}
+                    or parsed.port is not None and not 1 <= parsed.port <= 65535):
+                raise ValueError
+        except (ArgumentError, ValueError):
+            raise ValueError("DATABASE_URL 必须是有效的 SQLite 或 PostgreSQL 连接地址") from None
+        return value
+
+    @field_validator("redis_url")
+    @classmethod
+    def validate_redis_url(cls, value: str) -> str:
+        parsed = _parse_url(value)
+        if parsed.scheme == "unix" and parsed.path:
+            return value
+        if parsed.scheme not in {"redis", "rediss"} or not parsed.hostname or parsed.fragment:
+            raise ValueError("REDIS_URL 必须是有效的 Redis 连接地址")
+        return value
+
+    @field_validator("session_cookie_name")
+    @classmethod
+    def validate_session_cookie_name(cls, value: str) -> str:
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", value):
+            raise ValueError("SESSION_COOKIE_NAME 只能使用英文、数字、下划线、点和连字符")
+        return value
 
     @field_validator("telegram_bot_username")
     @classmethod
@@ -120,15 +214,19 @@ class Settings(BaseSettings):
     @classmethod
     def reject_wildcard_origin(cls, value: str) -> str:
         origins = [origin.strip() for origin in value.split(",") if origin.strip()]
-        if "*" in origins:
+        if "*" in value:
             raise ValueError("CORS_ORIGINS 不允许使用通配符")
         if not origins:
             raise ValueError("CORS_ORIGINS 至少需要一个明确 Origin")
+        canonical = {}
         for origin in origins:
-            parsed = urlsplit(origin)
-            if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
-                raise ValueError("CORS_ORIGINS 必须是明确的 http/https Origin，不得包含路径、查询或片段")
-        return value
+            try:
+                if urlsplit(origin).path not in {"", "/"} or "?" in origin or "#" in origin:
+                    raise ValueError
+                canonical[_http_origin(origin)] = None
+            except ValueError:
+                raise ValueError("CORS_ORIGINS 必须是有效的 http/https 来源，不得包含凭证、路径、查询或片段") from None
+        return ",".join(canonical)
 
     @field_validator(
         "session_ttl_seconds",
@@ -173,13 +271,7 @@ class Settings(BaseSettings):
         cleaned = value.strip()
         if not cleaned or any(ord(ch) < 33 or ord(ch) >= 127 or ch == "\\" for ch in cleaned):
             raise ValueError("FXTWITTER_API_BASE_URL 必须是仅含可见 ASCII 的合法 HTTPS URL")
-        parsed = urlsplit(cleaned)
-        try:
-            port = parsed.port
-        except ValueError as exc:
-            raise ValueError("FXTWITTER_API_BASE_URL 端口无效") from exc
-        if port is not None and not (1 <= port <= 65535):
-            raise ValueError("FXTWITTER_API_BASE_URL 端口无效")
+        parsed = _parse_url(cleaned)
         if (
             parsed.scheme != "https"
             or not parsed.hostname
@@ -220,13 +312,7 @@ class Settings(BaseSettings):
         if "{username}" in raw_scheme or "{username}" in raw_authority:
             raise ValueError("X_RSS_URL_TEMPLATE 中的 {username} 只能位于路径或查询参数中")
         sample = cleaned.replace("{username}", "relaydesk_user")
-        parsed = urlsplit(sample)
-        try:
-            port = parsed.port
-        except ValueError as exc:
-            raise ValueError("X_RSS_URL_TEMPLATE 端口无效") from exc
-        if port is not None and not (1 <= port <= 65535):
-            raise ValueError("X_RSS_URL_TEMPLATE 端口无效")
+        parsed = _parse_url(sample)
         if (
             parsed.scheme not in {"http", "https"}
             or not parsed.hostname
@@ -250,9 +336,10 @@ class Settings(BaseSettings):
     def validate_telegram_web_app_url(cls, value: str | None) -> str | None:
         if value is None or not value.strip():
             return None
-        parsed = urlsplit(value.strip())
-        if parsed.scheme != "https" or not parsed.netloc or parsed.fragment:
+        parsed = _parse_url(value.strip())
+        if parsed.scheme != "https" or not parsed.netloc or "#" in value:
             raise ValueError("TELEGRAM_WEB_APP_URL 必须是明确的 HTTPS URL")
+        _http_origin(value.strip())
         return value.strip()
 
     @field_validator("operational_alerts_recipient_ids")
@@ -273,8 +360,16 @@ class Settings(BaseSettings):
     def validate_cookie_security(self) -> "Settings":
         if self.session_cookie_samesite == "none" and not self.session_cookie_secure:
             raise ValueError("SameSite=None 必须同时启用 Secure Cookie")
-        if self.app_env != "development" and not self.session_cookie_secure:
+        if self.app_env == "tunnel":
+            if not self._loopback_origins:
+                raise ValueError("隧道模式 CORS_ORIGINS 仅允许回环地址")
+        elif self.app_env != "development" and not self.session_cookie_secure:
             raise ValueError("非开发环境必须启用 Secure Cookie")
+        elif self.app_env != "development" and any(
+            origin.startswith("http://") and not _is_loopback(urlsplit(origin).hostname)
+            for origin in self.allowed_origins
+        ):
+            raise ValueError("生产环境 CORS_ORIGINS 必须使用 HTTPS")
         return self
 
     @model_validator(mode="after")
@@ -283,9 +378,9 @@ class Settings(BaseSettings):
         if any(fields) and not all(fields):
             raise ValueError("Telegram Login 必须同时配置 Client ID、Secret 和回调地址")
         if all(fields):
-            parsed = urlsplit(self.telegram_login_redirect_uri)
-            origin = f"{parsed.scheme}://{parsed.netloc}"
-            if (parsed.scheme != "https" or parsed.username or parsed.password or parsed.query or parsed.fragment
+            parsed = _parse_url(self.telegram_login_redirect_uri)
+            origin = _http_origin(self.telegram_login_redirect_uri)
+            if (parsed.scheme != "https" or "?" in self.telegram_login_redirect_uri or "#" in self.telegram_login_redirect_uri
                     or parsed.path != "/api/v1/auth/telegram/browser/callback" or origin not in self.allowed_origins):
                 raise ValueError("Telegram Login 回调必须为 CORS_ORIGINS 内的 HTTPS 同源固定回调地址")
             if not self.telegram_login_client_id.isascii() or not self.telegram_login_client_id.isdecimal():
@@ -307,8 +402,19 @@ class Settings(BaseSettings):
         return self.x_collector_provider == "x_api"
 
     @property
+    def _loopback_origins(self) -> bool:
+        return bool(self.allowed_origins) and all(
+            _is_loopback(urlsplit(origin).hostname) for origin in self.allowed_origins
+        )
+
+    @property
     def demo_auth_available(self) -> bool:
-        return self.app_env == "development" and self.demo_auth_enabled
+        return (
+            self.app_env == "development"
+            and self.demo_auth_enabled
+            and _is_loopback(self.api_host)
+            and self._loopback_origins
+        )
 
 
 @lru_cache

@@ -7,10 +7,10 @@ install-api:
 	.venv/bin/pip install -r requirements-dev.txt
 
 install-web:
-	npm --prefix apps/web install
+	npm --prefix apps/web ci
 
 dev-api:
-	.venv/bin/uvicorn apps.api.app.main:app --reload --port 8000
+	.venv/bin/uvicorn apps.api.app.main:app --reload --host 127.0.0.1 --port 8000 --no-access-log --no-proxy-headers
 
 dev-web:
 	npm --prefix apps/web run dev

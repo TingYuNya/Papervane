@@ -256,7 +256,7 @@ export function DataDeletionPanel({ onDeleted }: { onDeleted: () => void }) {
         footer={footer}
       >
         <p className="privacy-boundary">
-          不会撤回已发到 Telegram 的消息，也不会立即清除既有备份；之后重新登录或使用 /start 会创建新账户。
+          删除账户不会撤回已发到 Telegram 的消息，也不会立即清除既有备份。之后重新登录或在 Bot 私聊点「开始」会创建新账户。
         </p>
 
         {busy && !preview && (

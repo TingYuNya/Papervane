@@ -1,12 +1,11 @@
-from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy import select
 
 from apps.api.app.db import (DeliveryTask, DeliveryTaskStatus, Subscription, SubscriptionStatus,
-    WorkspaceXSource, XSource, XPost, TelegramChannel, WorkspaceMember, WorkspaceRole)
+    WorkspaceXSource, XSource, XPost, WorkspaceMember, WorkspaceRole)
 from apps.api.tests.test_delivery_pagination import seed_history
-from apps.api.tests.test_workspace_resources import login, create_channel, create_rule
+from apps.api.tests.test_workspace_resources import login
 from apps.api.tests.test_post_pipeline import FakePostApi, envelope
 from apps.collector.service import CollectorService
 from apps.api.tests.test_delivery_worker import build_worker, FakeDeliveryApi

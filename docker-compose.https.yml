@@ -1,5 +1,27 @@
+x-https-environment: &https-environment
+  APP_ENV: production
+  CORS_ORIGINS: "https://${SITE_DOMAIN:?Set SITE_DOMAIN in .env.ip}"
+  SESSION_COOKIE_SECURE: "true"
+
 services:
+  api:
+    # Only Caddy and internal services reach this port. It is never published.
+    command: uvicorn apps.api.app.main:app --host 0.0.0.0 --port 8000 --no-access-log --proxy-headers --forwarded-allow-ips=*
+    environment: *https-environment
+  bootstrap:
+    environment: *https-environment
+  bot:
+    environment: *https-environment
+  collector:
+    environment: *https-environment
+  worker:
+    environment: *https-environment
+  notifications:
+    environment: *https-environment
   caddy:
+    profiles: [web]
+    environment:
+      SITE_DOMAIN: ${SITE_DOMAIN:?Set SITE_DOMAIN in .env.ip}
     image: caddy:2-alpine
     ports:
       - "80:80"

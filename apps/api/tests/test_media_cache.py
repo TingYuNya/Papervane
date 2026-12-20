@@ -180,6 +180,58 @@ def test_same_url_concurrent_prepares_download_once(tmp_path, transport):
     assert len(transport['calls']) == 1
 
 
+def test_cached_hit_while_slow_download_is_in_progress(tmp_path, transport):
+    waiting, release = threading.Event(), threading.Event()
+
+    class Slow(Response):
+        def read1(self, count):
+            waiting.set()
+            assert release.wait(3)
+            return super().read1(count)
+
+    transport['responses'] = [Response(), Slow()]
+    cache = MediaCache(tmp_path)
+    cache.prepare(URL, 'photo').file.close()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(cache.prepare, URL + 'slow', 'photo')
+        try:
+            assert waiting.wait(2)
+            with cache.prepare(URL, 'photo', deadline=time.monotonic() + 1).file as handle:
+                assert handle.read() == PNG
+            assert len(list(tmp_path.glob('*.tmp'))) == 1
+        finally:
+            release.set()
+        with future.result(timeout=2).file as handle:
+            assert handle.read() == PNG
+    assert not list(tmp_path.glob('*.tmp'))
+
+
+@pytest.mark.parametrize("mode", ["symlink", "hardlink", "fifo"])
+def test_cache_rejects_non_regular_or_linked_files_without_reading_targets(tmp_path, transport, mode):
+    import hashlib
+    key = hashlib.sha256(('photo\0' + URL).encode()).hexdigest()
+    target = tmp_path / 'private'
+    target.write_bytes(PNG)
+    path = tmp_path / f'rd-{key}.media'
+    if mode == 'symlink':
+        path.symlink_to(target)
+    elif mode == 'hardlink':
+        path.hardlink_to(target)
+    else:
+        os.mkfifo(path)
+    with pytest.raises(MediaPreparationError, match='media_cache_error'):
+        MediaCache(tmp_path).prepare(URL, 'photo')
+    assert target.read_bytes() == PNG
+    assert not transport['calls']
+
+
+@pytest.mark.parametrize("address", ["224.0.0.1", "ff02::1"])
+def test_multicast_is_not_public_media(monkeypatch, address):
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(2, 1, 6, "", (address, 443))])
+    with pytest.raises(MediaPreparationError, match="media_address_invalid"):
+        media._resolve("pbs.twimg.com", time.monotonic() + 2)
+
+
 def test_absolute_deadline_and_slow_body(tmp_path, transport):
     with pytest.raises(MediaPreparationError, match='media_timeout'):
         MediaCache(tmp_path).prepare(URL, 'photo', deadline=time.monotonic() - 1)

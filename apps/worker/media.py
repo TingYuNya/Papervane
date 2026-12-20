@@ -1,21 +1,26 @@
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # The isolated preview uses no real media files on Windows.
+    fcntl = None
 import hashlib
 import http.client
 import ipaddress
 import os
-from pathlib import Path
-import queue
 import re
 import socket
 import ssl
+import stat
 import threading
 import time
-from urllib.parse import urljoin, urlsplit
 import uuid
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 from apps.bot.telegram_api import TelegramUpload
+from apps.runtime_guard import OperationTimeout, check_deadline, remaining_timeout, run_bounded
 
 
 class MediaPreparationError(RuntimeError):
@@ -30,18 +35,21 @@ def _error(code: str, retryable: bool = False) -> MediaPreparationError:
 
 
 def _remaining(deadline: float) -> float:
+    check_deadline()
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise _error('media_timeout', True)
-    return remaining
+    return remaining_timeout(remaining)
 
 
 def _validate_url(url: str):
     try:
+        if not isinstance(url, str) or len(url) > 4096 or not url.isascii() or "\\" in url or "#" in url:
+            raise ValueError
         parsed = urlsplit(url)
         if (parsed.scheme != 'https' or parsed.hostname not in {'pbs.twimg.com', 'video.twimg.com'}
                 or parsed.username is not None or parsed.password is not None
-                or parsed.port not in (None, 443) or parsed.fragment
+                or parsed.port not in (None, 443) or parsed.netloc.endswith(":")
                 or any(ord(char) < 33 or ord(char) == 127 for char in url)):
             raise ValueError
         return parsed
@@ -50,23 +58,48 @@ def _validate_url(url: str):
 
 
 def _resolve(host: str, deadline: float) -> list[str]:
-    result: queue.Queue = queue.Queue(maxsize=1)
-    def resolve():
-        try:
-            result.put(socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM))
-        except OSError:
-            result.put(None)
-    threading.Thread(target=resolve, daemon=True).start()
     try:
-        records = result.get(timeout=_remaining(deadline))
-    except queue.Empty:
+        records = run_bounded(lambda: socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM),
+                              _remaining(deadline))
+    except OperationTimeout:
+        check_deadline()
         raise _error('media_timeout', True) from None
+    except OSError:
+        raise _error('media_network_error', True) from None
     if not records:
         raise _error('media_network_error', True)
     addresses = list(dict.fromkeys(record[4][0] for record in records))
-    if any(not ipaddress.ip_address(address).is_global for address in addresses):
-        raise _error('media_address_invalid')
+    for address in addresses:
+        ip = ipaddress.ip_address(address)
+        if not ip.is_global or ip.is_multicast or ip.is_reserved or '%' in address:
+            raise _error('media_address_invalid')
     return addresses
+
+
+def _regular_file(path: Path, *, create: bool = False):
+    flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            raise _error("media_cache_error")
+        return os.fdopen(fd, "r+b" if create else "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextmanager
+def _lock(path: Path, deadline: float):
+    with _regular_file(path, create=True) as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(min(0.05, _remaining(deadline)))
+        _remaining(deadline)
+        yield
 
 
 class _PinnedConnection(http.client.HTTPSConnection):
@@ -118,6 +151,9 @@ class MediaCache:
             raise ValueError('media cache limits must be positive')
 
     def prepare(self, url: str, media_type: str, *, deadline: float | None = None) -> TelegramUpload:
+        if fcntl is None:
+            # Real media workers require POSIX file locks. Never use an unlocked cache.
+            raise _error("media_cache_error")
         _validate_url(url)
         if media_type not in {'photo', 'video', 'animation'}:
             raise _error('media_type_invalid')
@@ -127,44 +163,63 @@ class MediaCache:
         deadline = min(deadline if deadline is not None else float("inf"),
                        time.monotonic() + self.download_timeout_seconds)
         _remaining(deadline)
+        # A bounded set of locks coalesces identical downloads. The directory
+        # lock covers only accounting and publication, never a network wait.
+        directory_lock = self.directory / "rd-cache.lock"
+        transfer_lock = self.directory / f"rd-transfer-{key[:2]}.lock"
         try:
-            self.directory.mkdir(parents=True, exist_ok=True)
-            with (self.directory / 'rd-cache.lock').open('a+b') as lock:
-                while True:
-                    try:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        time.sleep(min(0.05, _remaining(deadline)))
-                _remaining(deadline)
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if self.directory.is_symlink():
+                raise _error("media_cache_error")
+            with _lock(directory_lock, deadline):
                 self._clean()
-                if path.exists():
-                    try:
-                        return self._open(path, media_type, limit)
-                    except MediaPreparationError:
-                        path.unlink()
-                temporary = self.directory / f'rd-{uuid.uuid4().hex}.tmp'
-                try:
-                    with temporary.open('xb') as output:
-                        self._download(url, media_type, limit, deadline, output)
-                    self._clean(reserve=temporary.stat().st_size, keep=temporary)
+                hit = self._hit(path, media_type, limit)
+                if hit:
+                    return hit
+            with _lock(transfer_lock, deadline), ExitStack() as files:
+                with _lock(directory_lock, deadline):
+                    hit = self._hit(path, media_type, limit)
+                    if hit:
+                        return hit
+                    temporary = self.directory / f"rd-{uuid.uuid4().hex}.tmp"
+                    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    files.callback(temporary.unlink, missing_ok=True)
+                    output = files.enter_context(os.fdopen(fd, "wb"))
+                    fcntl.flock(output, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._download(url, media_type, limit, deadline, output)
+                output.flush()
+                with _lock(directory_lock, deadline):
+                    self._clean(reserve=os.fstat(output.fileno()).st_size, keep=temporary)
+                    _remaining(deadline)
                     temporary.replace(path)
                     return self._open(path, media_type, limit)
-                finally:
-                    temporary.unlink(missing_ok=True)
+        except OperationTimeout:
+            raise
         except OSError:
             raise _error('media_cache_error', True) from None
 
-    def _open(self, path, media_type, limit):
-        handle = path.open('rb')
+    def _hit(self, path, media_type, limit):
         try:
-            stat = os.fstat(handle.fileno())
-            if not 0 < stat.st_size <= limit:
+            return self._open(path, media_type, limit)
+        except FileNotFoundError:
+            return None
+        except MediaPreparationError as exc:
+            if exc.code not in {"media_size_invalid", "media_type_invalid"}:
+                raise
+            path.unlink()
+            return None
+
+    def _open(self, path, media_type, limit):
+        handle = _regular_file(path)
+        try:
+            metadata = os.fstat(handle.fileno())
+            if not 0 < metadata.st_size <= limit:
                 raise _error('media_size_invalid')
-            content_type, extension = _format(handle.read(4096), media_type, stat.st_size)
+            content_type, extension = _format(handle.read(4096), media_type, metadata.st_size)
             handle.seek(0)
-            os.utime(path, ns=(time.time_ns(), stat.st_mtime_ns))
-            return TelegramUpload(file=handle, filename=f'media.{extension}', content_type=content_type, size=stat.st_size)
+            os.utime(handle.fileno(), ns=(time.time_ns(), metadata.st_mtime_ns))
+            return TelegramUpload(file=handle, filename=f'media.{extension}', content_type=content_type,
+                                  size=metadata.st_size)
         except BaseException:
             handle.close()
             raise
@@ -173,17 +228,28 @@ class MediaCache:
         now = time.time()
         entries = []
         for path in self.directory.iterdir():
+            check_deadline()
             if path == keep:
                 continue
             if re.fullmatch(r'rd-[a-f0-9]{32}\.tmp', path.name):
-                # Downloads are serialized by the directory lock; no writer is active here.
-                path.unlink()
+                # A crashed writer releases its lock. Never unlink an active download.
+                try:
+                    metadata = path.lstat()
+                    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                        continue
+                    with _regular_file(path) as handle:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        path.unlink(missing_ok=True)
+                except (BlockingIOError, FileNotFoundError):
+                    continue
             elif re.fullmatch(r'rd-[a-f0-9]{64}\.media', path.name):
-                stat = path.stat()
-                if now - stat.st_mtime >= self.ttl_seconds:
+                metadata = path.lstat()
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                    continue
+                if now - metadata.st_mtime >= self.ttl_seconds:
                     path.unlink()
                 else:
-                    entries.append((stat.st_atime_ns, path, stat.st_size))
+                    entries.append((metadata.st_atime_ns, path, metadata.st_size))
         total = sum(item[2] for item in entries) + reserve
         for _, path, size in sorted(entries):
             if total <= self.max_bytes:
@@ -193,6 +259,7 @@ class MediaCache:
 
     def _download(self, url, media_type, limit, deadline, output):
         for redirect in range(4):
+            _remaining(deadline)
             parsed = _validate_url(url)
             addresses = _resolve(parsed.hostname, deadline)
             connection = _PinnedConnection(parsed.hostname, addresses[0], deadline)
@@ -209,6 +276,7 @@ class MediaCache:
             timer.start()
             response = None
             try:
+                _remaining(deadline)
                 connection.request('GET', parsed.path + ('?' + parsed.query if parsed.query else ''),
                                    headers={'Accept-Encoding': 'identity', 'User-Agent': 'RelayDesk/1'})
                 connected_socket.append(connection.sock)
@@ -225,6 +293,8 @@ class MediaCache:
                 if response.getheader('Content-Encoding', 'identity').lower() != 'identity':
                     raise _error('media_encoding_invalid')
                 length = response.getheader('Content-Length')
+                if length is not None and (response.getheader('Transfer-Encoding') or not length.isdecimal()):
+                    raise _error('media_length_invalid')
                 try:
                     expected = int(length) if length is not None else None
                 except ValueError:
@@ -246,6 +316,8 @@ class MediaCache:
                     prefix = (prefix + chunk)[:4096]
                     try:
                         output.write(chunk)
+                    except OperationTimeout:
+                        raise
                     except OSError:
                         raise _error('media_cache_error', True) from None
                 if not size or (expected is not None and size != expected):
@@ -254,7 +326,7 @@ class MediaCache:
                 if mime != detected:
                     raise _error('media_type_invalid')
                 return
-            except MediaPreparationError:
+            except (MediaPreparationError, OperationTimeout):
                 raise
             except http.client.IncompleteRead:
                 raise _error('media_length_invalid', True) from None

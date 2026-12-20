@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 
 interface ImportMetaEnv {
+  readonly VITE_LOCAL_PREVIEW?: string
   readonly VITE_DEMO_AUTH?: string
 }
 
