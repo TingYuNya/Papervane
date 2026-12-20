@@ -15,11 +15,11 @@
   <a href="https://github.com/TingYuNya/Papervane/issues">问题反馈</a>
 </p>
 
-##  项目简介
+## 项目简介
 
 Papervane 是一个面向个人、团队和自托管环境的 X（Twitter）到 Telegram 自动化转发服务。它将内容采集、规则筛选、媒体处理、队列投递和权限管理放在同一个工作台中。
 
-##  核心能力
+## 核心能力
 
 | 能力 | 说明 |
 | --- | --- |
@@ -31,7 +31,7 @@ Papervane 是一个面向个人、团队和自托管环境的 X（Twitter）到 
 |  | Telegram 集成 | 频道绑定、管理员验证、发信权限检查和定时巡检 |
 |  | 安全默认 | HttpOnly 会话、Origin 校验、审计日志、白名单媒体下载 |
 
-##  工作方式
+## 工作方式
 
 ```text
 X / RSS
@@ -48,7 +48,7 @@ collector ──► PostgreSQL ──► Redis Streams ──► worker ──�
 - `bot` 负责频道绑定和权限巡检
 - `web` 提供 React 管理面板
 
-##  快速开始
+## 快速开始
 
 ### 环境要求
 
@@ -99,7 +99,7 @@ docker compose up --build
 
 回环部署、自动 HTTPS 和备份说明见 `docker-compose.ip.yml`、`docker-compose.https.yml` 与 `infra/deploy/README.md`。
 
-##  常用配置
+## 常用配置
 
 完整配置见 `.env.example`。
 
@@ -113,7 +113,7 @@ docker compose up --build
 
 生产环境请启用 HTTPS、设置 `SESSION_COOKIE_SECURE=true`，并填写明确的 `CORS_ORIGINS`。
 
-##  Bot 命令
+## Bot 命令
 
 ```text
 /start           查看工作空间状态
@@ -124,7 +124,7 @@ docker compose up --build
 /help            查看帮助和面板入口
 ```
 
-##  API 入口
+## API 入口
 
 - 健康检查：`/health/live` · `/health/ready`
 - 系统状态：`/api/v1/system/status`
@@ -134,7 +134,7 @@ docker compose up --build
 
 所有工作空间资源都会执行成员身份和角色校验。
 
-##  测试
+## 测试
 
 ```bash
 make check
@@ -150,7 +150,7 @@ make typecheck
 make build
 ```
 
-##  安全边界
+## 安全边界
 
 - 会话 Cookie 使用 `HttpOnly`，服务端只保存随机 Token 的 SHA-256 哈希。
 - 写操作校验 `Origin` 并记录审计日志。
@@ -159,6 +159,6 @@ make build
 - 媒体下载校验域名、解析 IP、MIME、文件签名和大小，阻断内网探测。
 - 不要提交 `.env`、数据库文件、会话 Cookie 或真实凭证。
 
-##  许可证
+## 许可证
 
 本项目使用 [MIT License](./LICENSE)。
