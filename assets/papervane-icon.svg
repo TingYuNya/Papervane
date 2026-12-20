@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">Papervane</title>
+  <desc id="desc">A folded paper vane routing posts from a source to multiple destinations.</desc>
+  <defs>
+    <linearGradient id="glass" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2c2c30"/>
+      <stop offset="1" stop-color="#101012"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#d8d8dd"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="#000000"/>
+  <rect x="18" y="18" width="476" height="476" rx="100" fill="url(#glass)" stroke="#4a4a50" stroke-width="2"/>
+  <path d="M128 138 384 92 337 348 263 274 199 378 175 354 239 250Z" fill="url(#paper)"/>
+  <path d="m128 138 111 112 145-158-169 188Z" fill="#b7b7bd"/>
+  <path d="m239 250 24 24 74 74-22-111Z" fill="#8f8f96"/>
+  <circle cx="239" cy="250" r="17" fill="#1d1d1f" stroke="#ffffff" stroke-width="8"/>
+  <path d="M239 250 154 214M239 250l128-53M239 250l-35 104" fill="none" stroke="#1d1d1f" stroke-width="8" stroke-linecap="round"/>
+  <circle cx="145" cy="210" r="12" fill="#ffffff"/>
+  <circle cx="375" cy="193" r="12" fill="#ffffff"/>
+  <circle cx="199" cy="372" r="12" fill="#ffffff"/>
+</svg>
