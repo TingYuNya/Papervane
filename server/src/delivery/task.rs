@@ -43,9 +43,9 @@ pub struct Task {
     pub rule_active: bool,
     pub filters: Option<Filters>,
     /// 规则、频道、来源仍属于同一空间，且来源仍在关注并启用。
-    in_scope: bool,
+    pub in_scope: bool,
     /// 内容来源已核实。旧版遗留的未核实内容不发送。
-    content_visible: bool,
+    pub content_visible: bool,
     trial_pending: bool,
 
     pub source_username: String,

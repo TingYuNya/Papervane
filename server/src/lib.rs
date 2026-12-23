@@ -6,6 +6,7 @@
 //!   source（读 X）→ collector（去重入库、按规则排任务）→ store（单个数据文件）
 //!                                                      ↓
 //!   bot（私聊管理）→ store ←─────────────── delivery（逐条发到频道）
+//!   web（网页接口，可关闭）↗
 //! ```
 
 pub mod app;
@@ -16,10 +17,12 @@ pub mod config;
 pub mod delivery;
 pub mod demo;
 pub mod logging;
+pub mod manage;
 pub mod rules;
 pub mod source;
 pub mod store;
 pub mod telegram;
+pub mod web;
 
 use std::{future::Future, pin::Pin};
 

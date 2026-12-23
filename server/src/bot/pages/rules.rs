@@ -3,16 +3,15 @@
 use std::collections::HashSet;
 
 use anyhow::Result;
-use rusqlite::params;
 
 use super::super::{
     Bot, Session,
     ui::{Action, Button, Draft, Only, Page, RuleChange, btn, clean, paginate, short},
 };
 use crate::{
-    clock,
+    manage,
     rules::{self, refuse},
-    store::{Channel, Filters, Followed, Rule, audit, exists, new_id},
+    store::{Channel, Filters, Followed, Rule},
 };
 
 const CHANGED: &str = "规则已变化，请重新打开核对。";
@@ -203,69 +202,12 @@ impl Bot {
 
     pub(super) async fn save_rule(&self, session: &Session, draft: Draft) -> Result<Page> {
         session.must_manage()?;
-        if !draft.filters.any_type() {
-            return refuse("至少要选一种帖子类型。");
-        }
         self.require_publisher(session, &draft.channel_id).await?;
-        let filters = draft.filters;
-        let id = self.store.write(|db| {
-            let now = clock::now_text();
-            let space = &session.space.id;
-            let actor = Some(session.user.id.as_str());
-            if let Some(original) = &draft.original {
-                if Rule::get(db, space, &original.id)?.as_ref() != Some(original) {
-                    return refuse(CHANGED);
-                }
-                // 改内容不改变从何时开始转发，也不改变运行状态。
-                db.execute(
-                    "UPDATE subscriptions SET activated_at = coalesce(activated_at, updated_at),
-                        include_originals = ?2, include_quotes = ?3, include_replies = ?4, include_reposts = ?5,
-                        require_image = ?6, require_video = ?7, include_images = ?8, updated_at = ?9 WHERE id = ?1",
-                    params![
-                        original.id,
-                        filters.originals,
-                        filters.quotes,
-                        filters.replies,
-                        filters.reposts,
-                        filters.require_image,
-                        filters.require_video,
-                        filters.attach_media,
-                        now
-                    ],
-                )?;
-                audit(db, "subscription.update", actor, Some(space), ("subscription", &original.id))?;
-                return Ok(original.id.clone());
-            }
-            ensure_ready(db, space, &draft.source_id, &draft.channel_id)?;
-            let pair = "SELECT 1 FROM subscriptions WHERE channel_id = ?1 AND x_source_id = ?2";
-            if exists(db, pair, [&draft.channel_id, &draft.source_id])? {
-                return refuse("这个账号和频道已经有规则了。");
-            }
-            rules::reserve(db, &session.user)?;
-            let id = new_id();
-            db.execute(
-                "INSERT INTO subscriptions (id, workspace_id, created_by_user_id, channel_id, x_source_id,
-                    include_originals, include_quotes, include_replies, include_reposts, require_image,
-                    require_video, include_images, status, activated_at, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'active', ?13, ?13, ?13)",
-                params![
-                    id,
-                    space,
-                    session.user.id,
-                    draft.channel_id,
-                    draft.source_id,
-                    filters.originals,
-                    filters.quotes,
-                    filters.replies,
-                    filters.reposts,
-                    filters.require_image,
-                    filters.require_video,
-                    filters.attach_media,
-                    now
-                ],
-            )?;
-            audit(db, "subscription.create_active", actor, Some(space), ("subscription", &id))?;
-            Ok(id)
+        let actor = session.actor();
+        let id = self.store.write(|db| match &draft.original {
+            Some(rule) => manage::edit_rule(db, actor, &rule.id, Some(&rule.updated_at), &draft.filters)
+                .map(|()| rule.id.clone()),
+            None => manage::create_rule(db, actor, &draft.source_id, &draft.channel_id, &draft.filters),
         })?;
         let notice = if draft.original.is_some() {
             "✅ 已保存\n"
@@ -283,9 +225,7 @@ impl Bot {
         confirmed: bool,
     ) -> Result<Page> {
         if change == RuleChange::Pause {
-            if !session.role().operates() {
-                return refuse("你在这个空间只有查看权限。");
-            }
+            session.actor().must_operate()?;
         } else {
             session.must_manage()?;
         }
@@ -304,36 +244,11 @@ impl Bot {
         if change == RuleChange::Resume {
             self.require_publisher(session, &seen.channel_id).await?;
         }
-        self.store.write(|db| {
-            let space = &session.space.id;
-            if Rule::get(db, space, &seen.id)?.as_ref() != Some(&seen) {
-                return refuse(CHANGED);
-            }
-            let now = clock::now_text();
-            let actor = Some(session.user.id.as_str());
-            match change {
-                RuleChange::Pause => {
-                    db.execute(
-                        "UPDATE subscriptions SET status = 'paused', updated_at = ?2 WHERE id = ?1",
-                        [&seen.id, &now],
-                    )?;
-                }
-                RuleChange::Resume => {
-                    ensure_ready(db, space, &seen.source_id, &seen.channel_id)?;
-                    db.execute(
-                        "UPDATE subscriptions SET status = 'active', activated_at = ?2, updated_at = ?2 WHERE id = ?1",
-                        [&seen.id, &now],
-                    )?;
-                }
-                RuleChange::Delete => {
-                    rules::release(db, &seen.id)?;
-                    // 任务的 updated_at 是投递员的凭据，这里不动它，正在发送的回执才能照常落盘。
-                    db.execute("UPDATE delivery_tasks SET subscription_id = NULL WHERE subscription_id = ?1", [&seen.id])?;
-                    db.execute("DELETE FROM subscriptions WHERE id = ?1", [&seen.id])?;
-                }
-            }
-            let action = if change == RuleChange::Delete { "subscription.delete" } else { "subscription.update" };
-            audit(db, action, actor, Some(space), ("subscription", &seen.id))
+        let (actor, version) = (session.actor(), Some(seen.updated_at.as_str()));
+        self.store.write(|db| match change {
+            RuleChange::Pause => manage::set_rule_active(db, actor, &seen.id, version, false),
+            RuleChange::Resume => manage::set_rule_active(db, actor, &seen.id, version, true),
+            RuleChange::Delete => manage::delete_rule(db, actor, &seen.id, version),
         })?;
         if change == RuleChange::Delete {
             let list = btn("📋 规则列表", Action::Rules { page: 0, only: None });
@@ -341,16 +256,6 @@ impl Bot {
         }
         self.rule(session, &seen.id, &format!("✅ 已{verb}\n"))
     }
-}
-
-fn ensure_ready(db: &rusqlite::Connection, space: &str, source: &str, channel: &str) -> Result<()> {
-    if !Channel::get(db, space, channel)?.is_some_and(|channel| channel.ready()) {
-        return refuse("频道没有发布权限，请先重新绑定。");
-    }
-    if !Followed::get(db, space, source)?.is_some_and(|source| source.ready()) {
-        return refuse("X 账号尚未核实或已停用，请先检查账号。");
-    }
-    Ok(())
 }
 
 pub fn review(session: &Session, draft: Draft) -> Page {

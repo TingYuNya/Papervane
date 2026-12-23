@@ -23,6 +23,7 @@ use tokio::time::Instant;
 use crate::{
     clock,
     config::JoinGate,
+    manage::Actor,
     rules::{Refused, refuse},
     source::PostSource,
     store::{
@@ -86,12 +87,12 @@ impl Session {
         self.space.role
     }
 
+    fn actor(&self) -> Actor<'_> {
+        Actor { user: &self.user, space: &self.space.id, role: self.space.role }
+    }
+
     fn must_manage(&self) -> Result<()> {
-        if self.role().manages() {
-            Ok(())
-        } else {
-            refuse("只有空间所有者或管理员可以操作。")
-        }
+        self.actor().must_manage()
     }
 }
 

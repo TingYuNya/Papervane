@@ -1,12 +1,12 @@
 //! 排版：把一条帖子拆成符合 Telegram 限制的若干条消息。
 
-use std::sync::LazyLock;
+use std::{ops::Range, sync::LazyLock};
 
 use regex_lite::Regex;
 use serde_json::{Value, json};
 use unicode_segmentation::GraphemeCursor;
 
-use crate::telegram::Upload;
+use crate::{clock, source::content::without_media_links, store::StoredPost};
 
 const TEXT_LIMIT: usize = 4000;
 const CAPTION_LIMIT: usize = 1000;
@@ -22,6 +22,15 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// 从数据文件里的叫法转换。
+    pub fn from_stored(kind: &str) -> Self {
+        match kind {
+            "photo" => Self::Photo,
+            "video" => Self::Video,
+            _ => Self::Animation,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Photo => "photo",
@@ -29,12 +38,6 @@ impl Kind {
             Self::Animation => "animation",
         }
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct Attachment {
-    pub kind: Kind,
-    pub upload: Upload,
 }
 
 #[derive(Clone, Debug)]
@@ -47,14 +50,31 @@ pub struct Payload {
     pub bot_username: String,
     /// 正文优先：先发文字，再发附件。
     pub text_first: bool,
-    pub media: Vec<Attachment>,
+    pub media: Vec<Kind>,
+}
+
+impl Payload {
+    /// `author` 是显示名和用户名。目标频道等其余字段由调用方填写。
+    pub fn new(post: &StoredPost, author: (&str, &str), post_url: String) -> Self {
+        Self {
+            chat_id: 0,
+            text: without_media_links(&post.text, &post.short_urls),
+            author: format!("{} · X / {}", author.0, author.1),
+            published: format!("发布于 {} 北京时间", clock::beijing_minute(post.x_created_at)),
+            post_url,
+            bot_username: String::new(),
+            text_first: false,
+            media: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct Message {
     pub method: &'static str,
     pub params: Value,
-    pub uploads: Vec<Upload>,
+    /// 用到第几个到第几个附件。
+    pub media: Range<usize>,
     /// 应当收到几个消息编号。相册里每张各有一个。
     pub expected: usize,
 }
@@ -148,7 +168,7 @@ pub fn plan(payload: &Payload) -> Vec<Message> {
         None => footer.clone(),
     };
     // 动图不能进相册，会单独成条。这种混排时先发文字，说明才不会只挂在第一张上。
-    let mixed = batches.len() > 1 && payload.media.iter().any(|item| item.kind == Kind::Animation);
+    let mixed = batches.len() > 1 && payload.media.contains(&Kind::Animation);
     let on_media = !batches.is_empty()
         && chunks.len() <= 1
         && utf16_len(&caption) <= CAPTION_LIMIT
@@ -170,73 +190,64 @@ pub fn plan(payload: &Payload) -> Vec<Message> {
             if index == last {
                 params["entities"] = placed(chunk);
             }
-            messages.push(Message { method: "sendMessage", params, uploads: Vec::new(), expected: 1 });
+            messages.push(Message { method: "sendMessage", params, media: 0..0, expected: 1 });
         }
         caption.clear();
     }
 
+    let mut next = 0;
     for (index, batch) in batches.into_iter().enumerate() {
         let mut fields = json!({});
         if index == 0 && !caption.is_empty() {
             fields = json!({"caption": caption, "caption_entities": placed(&caption)});
         }
-        messages.push(media_message(payload.chat_id, batch, fields));
+        messages.push(media_message(payload.chat_id, batch, next, fields));
+        next += batch.len();
     }
     messages
 }
 
-fn media_message(chat_id: i64, batch: &[Attachment], mut fields: Value) -> Message {
+/// 第 `index` 个附件在请求里的名字。单发时直接用类型名，相册里逐个编号。
+pub fn field(message: &Message, index: usize, kind: Kind) -> String {
+    if message.method == "sendMediaGroup" { format!("file{index}") } else { kind.name().to_owned() }
+}
+
+fn media_message(chat_id: i64, batch: &[Kind], start: usize, mut fields: Value) -> Message {
+    let media = start..start + batch.len();
     if let [single] = batch {
         fields["chat_id"] = chat_id.into();
-        let upload = Upload { field: single.kind.name().into(), ..single.upload.clone() };
-        let method = match single.kind {
+        let method = match single {
             Kind::Photo => "sendPhoto",
             Kind::Video => "sendVideo",
             Kind::Animation => "sendAnimation",
         };
-        return Message { method, params: fields, uploads: vec![upload], expected: 1 };
+        return Message { method, params: fields, media, expected: 1 };
     }
-    let mut uploads = Vec::new();
     let mut items = Vec::new();
-    for (index, item) in batch.iter().enumerate() {
-        let field = format!("file{index}");
+    for (index, kind) in batch.iter().enumerate() {
         // 说明文字只写在第一张上，Telegram 才会把它显示为整个相册的说明。
         let mut entry = if index == 0 { fields.take() } else { json!({}) };
-        entry["type"] = item.kind.name().into();
-        entry["media"] = format!("attach://{field}").into();
+        entry["type"] = kind.name().into();
+        entry["media"] = format!("attach://file{index}").into();
         items.push(entry);
-        uploads.push(Upload { field, ..item.upload.clone() });
     }
     let params = json!({"chat_id": chat_id, "media": items});
-    Message { method: "sendMediaGroup", params, uploads, expected: batch.len() }
+    Message { method: "sendMediaGroup", params, media, expected: batch.len() }
 }
 
 /// 照片和视频每 10 个一组，动图单独发，先后次序不变。
-fn batches(media: &[Attachment]) -> Vec<&[Attachment]> {
+fn batches(media: &[Kind]) -> Vec<&[Kind]> {
     media
-        .chunk_by(|a, b| a.kind != Kind::Animation && b.kind != Kind::Animation)
+        .chunk_by(|a, b| *a != Kind::Animation && *b != Kind::Animation)
         .flat_map(|run| run.chunks(ALBUM_LIMIT))
         .collect()
 }
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use super::*;
 
-    pub fn attachment(kind: Kind) -> Attachment {
-        // 测试只看排版，不读内容，随便打开一个现成文件即可。
-        let file = std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
-        let upload = Upload {
-            field: String::new(),
-            file: file.into(),
-            name: "a.jpg".into(),
-            mime: "image/jpeg",
-            size: 1,
-        };
-        Attachment { kind, upload }
-    }
-
-    pub fn payload(text: &str, kinds: &[Kind]) -> Payload {
+    fn payload(text: &str, kinds: &[Kind]) -> Payload {
         Payload {
             chat_id: -1001,
             text: text.into(),
@@ -245,7 +256,7 @@ pub mod tests {
             post_url: "https://x.com/cat/status/1".into(),
             bot_username: "demo_bot".into(),
             text_first: false,
-            media: kinds.iter().copied().map(attachment).collect(),
+            media: kinds.to_vec(),
         }
     }
 

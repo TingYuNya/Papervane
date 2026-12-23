@@ -2,7 +2,10 @@
 //!
 //! 按钮背后的动作只存在服务器内存里，发给 Telegram 的只是随机编号，伪造的点击没有意义。
 
-use crate::store::{Filters, Rule};
+use crate::{
+    manage::Verdict,
+    store::{Filters, Rule},
+};
 
 /// 用户能触发的全部动作。带 `confirmed` 的会先出确认页。
 #[derive(Clone, Debug)]
@@ -62,13 +65,6 @@ pub enum RuleChange {
     Pause,
     Resume,
     Delete,
-}
-
-/// 人工核对结果不明的投递。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Verdict {
-    Sent,
-    Retry,
 }
 
 /// 日志翻页位置：上一页最后一条的更新时间和编号。

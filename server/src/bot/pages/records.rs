@@ -5,13 +5,14 @@ use rusqlite::{Connection, params};
 
 use super::super::{
     Bot, Session,
-    ui::{Action, Cursor, Page, Verdict, btn, clean},
+    ui::{Action, Cursor, Page, btn, clean},
 };
 use crate::{
     clock,
     delivery::{Task, error_text},
+    manage::{self, Verdict},
     rules::refuse,
-    store::{StoredPost, audit, list},
+    store::{StoredPost, list},
 };
 
 const PAGE_SIZE: usize = 6;
@@ -41,26 +42,6 @@ fn icon(status: &str) -> &'static str {
 
 fn load(db: &Connection, session: &Session, id: &str) -> Result<Option<Task>> {
     Ok(Task::load(db, id)?.filter(|task| task.workspace_id == session.space.id))
-}
-
-/// 不能重试的原因。空表示可以。
-fn retry_blocker(session: &Session, task: &Task, post: Option<&StoredPost>) -> Option<String> {
-    let allowed = match task.status.as_str() {
-        "failed" => session.role().operates(),
-        "uncertain" => session.role().manages(),
-        _ => false,
-    };
-    if !allowed {
-        return Some("当前状态或权限不能重试。".into());
-    }
-    if task.has_evidence() {
-        return Some("已收到过发送回执，重试会造成重复。缺少的部分请手动补发。".into());
-    }
-    match post.map(|post| task.eligibility(post)) {
-        Some(Ok(())) => None,
-        Some(Err(code)) => Some(format!("暂时不能重试：{}。", error_text(code))),
-        None => Some(CHANGED.into()),
-    }
 }
 
 impl Bot {
@@ -200,7 +181,7 @@ impl Bot {
         if task.status == "uncertain" && session.role().manages() {
             buttons.push(review("✅ 已完整收到", Verdict::Sent));
         }
-        if retry_blocker(session, &task, post.as_ref()).is_none() {
+        if manage::may_retry(session.role(), &task) && manage::retry_blocker(&task, post.as_ref()).is_none() {
             buttons.push(review("🔁 没收到，重试", Verdict::Retry));
         }
         let back = btn("📊 日志列表", Action::Records { status: None, trail: Vec::new() });
@@ -231,42 +212,7 @@ impl Bot {
             let Some(channel) = channel else { return refuse(CHANGED) };
             self.require_publisher(session, &channel).await?;
         }
-        self.store.write(|db| {
-            let Some(task) = load(db, session, &id)?.filter(|task| task.updated_at == seen) else {
-                return refuse(CHANGED);
-            };
-            let now = clock::now_text();
-            let action = match verdict {
-                Verdict::Sent => {
-                    session.must_manage()?;
-                    if task.status != "uncertain" {
-                        return refuse(CHANGED);
-                    }
-                    db.execute(
-                        "UPDATE delivery_tasks SET status = 'sent', review_action = 'confirm_sent',
-                         reviewed_by_user_id = ?2, reviewed_at = ?3, next_attempt_at = NULL, updated_at = ?3
-                         WHERE id = ?1",
-                        params![id, session.user.id, now],
-                    )?;
-                    "delivery.confirm_sent"
-                }
-                Verdict::Retry => {
-                    let post = StoredPost::get(db, &task.post_id)?;
-                    if let Some(reason) = retry_blocker(session, &task, post.as_ref()) {
-                        return refuse(&reason);
-                    }
-                    db.execute(
-                        "UPDATE delivery_tasks SET status = 'queued', attempt_count = 0, next_attempt_at = NULL,
-                         last_error_code = NULL, review_action = 'retry', reviewed_by_user_id = ?2, reviewed_at = ?3,
-                         updated_at = ?3 WHERE id = ?1",
-                        params![id, session.user.id, now],
-                    )?;
-                    "delivery.retry_requested"
-                }
-            };
-            let actor = Some(session.user.id.as_str());
-            audit(db, action, actor, Some(&session.space.id), ("delivery_task", &id))
-        })?;
+        self.store.write(|db| manage::review(db, session.actor(), &id, Some(&seen), verdict))?;
         self.store.work.notify_one();
         self.record(session, &id, if verdict == Verdict::Sent { "已标记为成功\n" } else { "已重新排队\n" })
     }

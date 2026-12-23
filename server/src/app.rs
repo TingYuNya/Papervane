@@ -13,8 +13,9 @@ use crate::{
     config::Config,
     delivery::{MediaCache, Settings, Worker},
     source::fxtwitter::FxTwitter,
-    store::{Store, grant_owner},
+    store::{Pulse, Store, grant_owner},
     telegram::{BotApi, Telegram, TelegramError},
+    web::{self, Lookups, Web},
 };
 
 /// 单条投递的总时限。部署脚本里的停机等待时间要比它长。
@@ -56,11 +57,47 @@ pub async fn run(config: Config) -> Result<()> {
     let worker = Worker::new(store.clone(), telegram.clone(), Arc::new(media), settings);
     worker.recover()?;
     let collector = Collector::new(store.clone(), source.clone(), config.poll_gap);
+    let web = config.web.map(|web| {
+        Arc::new(Web {
+            store: store.clone(),
+            source: source.clone(),
+            bot_token: config.bot_token.clone(),
+            bot_username: me.username.clone(),
+            lookups: Lookups::default(),
+            poll_seconds: config.poll_interval.as_secs() as i64,
+            config: web,
+        })
+    });
+    set_menu(telegram.as_ref(), web.as_deref()).await;
     let bot = Bot::new(store.clone(), telegram, source, me, config.join_gate);
+    let web = match web {
+        Some(web) => {
+            let listener = web::listen(&web).await?;
+            log::info!("网页已开启，本机端口 {}", web.config.listen.port());
+            Some(tokio::spawn(web::serve(web, listener, stop.clone())))
+        }
+        None => {
+            log::info!("网页未开启，请在机器人私聊里管理");
+            None
+        }
+    };
 
     serve(&store, &collector, &worker, &bot, config.poll_interval, stop).await;
+    if let Some(web) = web {
+        // 浏览器可能一直占着连接，最多等 5 秒。
+        let _ = tokio::time::timeout(Duration::from_secs(5), web).await;
+    }
     log::info!("已停止");
     Ok(())
+}
+
+/// 聊天框左下角的按钮：开了网页就打开网页，否则列出命令。
+async fn set_menu(telegram: &dyn Telegram, web: Option<&Web>) {
+    let button = match web.filter(|web| web.config.url.starts_with("https:")) {
+        Some(web) => json!({"type": "web_app", "text": "打开", "web_app": {"url": web.config.url}}),
+        None => json!({"type": "commands"}),
+    };
+    let _ = telegram.call("setChatMenuButton", json!({"menu_button": button}), Vec::new()).await;
 }
 
 /// 三个循环一起跑，直到收到停机信号。采集和菜单随时可以打断，投递要等手头这条有了结果。
@@ -76,7 +113,7 @@ pub async fn serve(
     let interruptible = async {
         tokio::select! {
             _ = interrupted.wait_for(|stop| *stop) => {}
-            () = collect_loop(collector, interval) => {}
+            () = collect_loop(collector, store, interval) => {}
             () = bot_loop(bot) => {}
         }
     };
@@ -150,10 +187,11 @@ async fn connect(telegram: &dyn Telegram, stop: &mut Stop) -> Result<Option<Iden
     }
 }
 
-async fn collect_loop(collector: &Collector, interval: Duration) {
+async fn collect_loop(collector: &Collector, store: &Store, interval: Duration) {
     loop {
-        if collector.run_once().await.is_err() {
-            log::error!("本轮采集没有完成，请检查数据文件和磁盘空间");
+        match collector.run_once().await {
+            Ok(_) => Pulse::beat(&store.pulse.collector),
+            Err(_) => log::error!("本轮采集没有完成，请检查数据文件和磁盘空间"),
         }
         tokio::time::sleep(interval).await;
     }
@@ -181,6 +219,7 @@ async fn bot_loop(bot: &Bot) {
 
 async fn deliver_loop(worker: &Worker, store: &Store, mut stop: Stop) {
     while !*stop.borrow() {
+        Pulse::beat(&store.pulse.worker);
         let due = worker.due(20).unwrap_or_else(|_| {
             log::error!("读取发送队列失败，请检查数据文件");
             Vec::new()

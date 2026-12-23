@@ -1,6 +1,6 @@
 //! 转发规则：筛选哪些帖子，以及每人最多几条线路。
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use rusqlite::{Connection, params};
 
 use crate::{
@@ -80,7 +80,7 @@ pub fn reserve(db: &Connection, user: &User) -> Result<()> {
     }
     let used = count(db, &user.id)?;
     if used >= ROUTE_LIMIT {
-        bail!(Refused("最多绑定 3 条线路，暂停仍占名额。请先删除一条规则，或联系平台管理员。".into()));
+        return refuse("最多绑定 3 条线路，暂停仍占名额。请先删除一条规则，或联系平台管理员。");
     }
     let sql = "SELECT reserved_by, next_allowed_at FROM forward_cooldowns WHERE subject = ?1";
     let state = find(db, sql, [slot(&user.id)], |row| {
@@ -93,7 +93,7 @@ pub fn reserve(db: &Connection, user: &User) -> Result<()> {
     if used < peak {
         let wait = (allowed_at - now).num_seconds() + 1;
         if allowed_at > now {
-            bail!(Refused(format!("每 5 分钟可换绑一次，请等 {wait} 秒再试。")));
+            return refuse(&format!("每 5 分钟可换绑一次，请等 {wait} 秒再试。"));
         }
         next = now + clock::seconds(SWAP_SECONDS);
     }
@@ -120,9 +120,25 @@ pub fn release(db: &Connection, rule_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// 拒绝的性质。网页据此选状态码，机器人只显示文字。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// 没登录或登录过期。
+    Unknown,
+    Denied,
+    Missing,
+    /// 状态已变或条件不满足。
+    Conflict,
+    Invalid,
+    /// 操作太频繁。
+    Busy,
+    /// 外部服务暂时不可用。
+    Unavailable,
+}
+
 /// 可以原样告诉用户的拒绝原因。其他错误只显示通用提示，细节不外传。
 #[derive(Debug)]
-pub struct Refused(pub String);
+pub struct Refused(pub String, pub Kind);
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -133,5 +149,9 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 pub fn refuse<T>(message: &str) -> Result<T> {
-    Err(Refused(message.to_owned()).into())
+    refuse_as(Kind::Conflict, message)
+}
+
+pub fn refuse_as<T>(kind: Kind, message: &str) -> Result<T> {
+    Err(Refused(message.to_owned(), kind).into())
 }

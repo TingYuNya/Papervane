@@ -8,7 +8,10 @@ mod models;
 
 use std::{
     path::Path,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicI64, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, ensure};
@@ -27,6 +30,20 @@ pub struct Store {
     conn: Mutex<Connection>,
     /// 有新任务或任务被唤醒时响一声，投递模块不必频繁空转。
     pub work: Notify,
+    pub pulse: Pulse,
+}
+
+/// 采集和投递最近一次正常转动的时刻，供状态页判断是否还活着。0 表示还没转过。
+#[derive(Default)]
+pub struct Pulse {
+    pub collector: AtomicI64,
+    pub worker: AtomicI64,
+}
+
+impl Pulse {
+    pub fn beat(clock: &AtomicI64) {
+        clock.store(clock::now().timestamp(), Ordering::Relaxed);
+    }
 }
 
 impl Store {
@@ -47,11 +64,12 @@ impl Store {
     }
 
     fn prepare(mut conn: Connection) -> Result<Self> {
+        conn.set_prepared_statement_cache_capacity(64);
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         // 页面缓存限制在约 1 MB，省内存。
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA cache_size=-1024; PRAGMA temp_store=FILE;")?;
         migrate(&mut conn)?;
-        Ok(Self { conn: Mutex::new(conn), work: Notify::new() })
+        Ok(Self { conn: Mutex::new(conn), work: Notify::new(), pulse: Pulse::default() })
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {

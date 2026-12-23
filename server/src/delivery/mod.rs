@@ -6,7 +6,7 @@ mod media;
 mod task;
 mod worker;
 
-pub use compose::Kind;
+pub use compose::{Kind, Message, Payload, plan};
 pub use media::{MediaCache, MediaError, MediaStore};
 pub use task::{Eligibility, Task, error_text};
 pub use worker::{Settings, Worker, mark_permission_lost};

@@ -20,16 +20,15 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
 use super::{
-    compose::{self, Attachment, Kind, Message, Payload},
+    compose::{self, Kind, Message, Payload},
     cooldown,
     media::{MediaError, MediaStore},
     task::Task,
 };
 use crate::{
     clock::{self, Stamp},
-    source::content::without_media_links,
     store::{Store, StoredPost, audit, list},
-    telegram::{Reason, Telegram, TelegramError},
+    telegram::{Reason, Telegram, TelegramError, Upload},
 };
 
 const ABANDONED: &str = "worker_reclaimed_processing_task";
@@ -48,6 +47,12 @@ pub struct Worker {
     telegram: Arc<dyn Telegram>,
     media: Arc<dyn MediaStore>,
     settings: Settings,
+}
+
+/// 下载好的附件。
+struct Attachment {
+    kind: Kind,
+    upload: Upload,
 }
 
 /// 已领到手的任务。`updated_at` 变了就说明有人改过，这次领取作废。
@@ -188,17 +193,12 @@ impl Worker {
             Err(error) => (Vec::new(), Some(format!("{}_fallback", error.code))),
         };
         let task = &claim.task;
-        let payload = Payload {
-            chat_id: task.chat_id,
-            text: without_media_links(&claim.post.text, &claim.post.short_urls),
-            author: format!("{} · X / {}", task.source_name, task.source_username),
-            published: format!("发布于 {} 北京时间", clock::beijing_minute(task.post_created_at)),
-            post_url: task.post_url(),
-            bot_username: self.settings.bot_username.clone(),
-            text_first: task.text_first,
-            media: attachments,
-        };
-        match self.send(claim, payload, in_flight, &mut warning).await {
+        let author = (task.source_name.as_str(), task.source_username.as_str());
+        let mut payload = Payload::new(&claim.post, author, task.post_url());
+        payload.chat_id = task.chat_id;
+        payload.bot_username = self.settings.bot_username.clone();
+        payload.text_first = task.text_first;
+        match self.send(claim, payload, attachments, in_flight, &mut warning).await {
             Ok(()) => Outcome::Sent(warning),
             Err(stop) => explain(stop),
         }
@@ -211,11 +211,7 @@ impl Worker {
         let mut ready = Vec::new();
         let mut failure = None;
         for item in &claim.post.media {
-            let kind = match item.kind.as_str() {
-                "photo" => Kind::Photo,
-                "video" => Kind::Video,
-                _ => Kind::Animation,
-            };
+            let kind = Kind::from_stored(&item.kind);
             let result = match &item.url {
                 None => Err(MediaError { code: "media_url_invalid", retryable: false }),
                 Some(_) if kind == Kind::Photo && oversized(item.width, item.height) => {
@@ -244,19 +240,27 @@ impl Worker {
     async fn send(
         &self,
         claim: &mut Claim,
-        payload: Payload,
+        mut payload: Payload,
+        mut files: Vec<Attachment>,
         in_flight: &AtomicBool,
         warning: &mut Option<String>,
     ) -> Result<(), Stop> {
+        payload.media = files.iter().map(|file| file.kind).collect();
         let mut pending: VecDeque<Message> = compose::plan(&payload).into();
         let mut receipts: Vec<Value> = Vec::new();
         let mut seen = HashSet::new();
         let (mut media_sent, mut media_rejected) = (false, false);
         while let Some(message) = pending.pop_front() {
             self.store.write(|db| confirm(db, claim)).map_err(Stop::from)??;
-            let is_media = !message.uploads.is_empty();
+            let is_media = !message.media.is_empty();
+            let uploads = files[message.media.clone()].iter().enumerate();
+            let uploads = uploads.map(|(place, file)| Upload {
+                field: compose::field(&message, place, file.kind),
+                ..file.upload.clone()
+            });
+            let uploads = uploads.collect();
             in_flight.store(true, Ordering::SeqCst);
-            let reply = self.telegram.call(message.method, message.params, message.uploads).await;
+            let reply = self.telegram.call(message.method, message.params, uploads).await;
             match reply {
                 Ok(result) => {
                     let part = receipt(message.method, message.expected, payload.chat_id, &result, &mut seen);
@@ -275,11 +279,10 @@ impl Worker {
                     // Telegram 明确不收这组附件，频道里没有它，可以放心换成文字。
                     media_rejected = true;
                     if receipts.is_empty() {
-                        pending = compose::plan(&Payload {
-                            media: remaining(&payload, &pending),
-                            ..payload.clone()
-                        })
-                        .into();
+                        // 后面还没试过的附件继续带上。
+                        files.drain(..message.media.end);
+                        payload.media = files.iter().map(|file| file.kind).collect();
+                        pending = compose::plan(&payload).into();
                     }
                 }
                 Err(error) => {
@@ -487,12 +490,6 @@ fn receipt(method: &str, expected: usize, chat_id: i64, result: &Value, seen: &m
     json!({"method": method, "expected": expected, "message_ids": ids, "complete": complete})
 }
 
-/// 第一组附件被拒时，后面还没试过的附件继续带上。
-fn remaining(payload: &Payload, pending: &VecDeque<Message>) -> Vec<Attachment> {
-    let left: usize = pending.iter().map(|message| message.uploads.len()).sum();
-    payload.media[payload.media.len() - left..].to_vec()
-}
-
 fn oversized(width: Option<i64>, height: Option<i64>) -> bool {
     let (Some(width), Some(height)) = (width, height) else { return false };
     width + height > 10_000 || width.max(height) > 20 * width.min(height)
@@ -536,7 +533,10 @@ pub fn mark_permission_lost(db: &Connection, channel_id: &str) -> Result<Vec<(i6
         return Ok(Vec::new());
     }
     let sql = "SELECT u.telegram_id FROM channel_authorizations a JOIN telegram_users u ON u.id = a.telegram_user_id
-               WHERE a.channel_id = ?1 AND a.verification_status = 'verified' AND u.telegram_id > 0";
+               JOIN telegram_channels c ON c.id = a.channel_id
+               WHERE a.channel_id = ?1 AND a.verification_status = 'verified' AND u.telegram_id > 0
+               AND (coalesce(c.alert_recipient_user_ids, 'null') = 'null'
+                    OR u.id IN (SELECT value FROM json_each(c.alert_recipient_user_ids)))";
     let people: Vec<i64> = list(db, sql, [channel_id], |row| row.get(0))?;
     db.execute(
         "UPDATE channel_authorizations SET verification_status = 'permission_lost', last_checked_at = ?2

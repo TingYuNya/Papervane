@@ -5,26 +5,31 @@
 use std::{
     collections::VecDeque,
     fs::File,
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 use crate::{
     Fut,
     bot::{Bot, Identity},
     clock,
     collector::Collector,
-    config::JoinGate,
+    config::{JoinGate, Secret, WebConfig},
     delivery::{MediaError, MediaStore, Settings, Worker},
     source::{Media, MediaKind, Page, PostSource, Query, RawPost, SourceError, XUser, id_number},
-    store::{Store, grant_owner, list},
+    store::{Pulse, Store, grant_owner, list},
     telegram::{Reply, Telegram, TelegramError, Upload},
+    web::{self, Lookups, Web},
 };
 
 pub const USER: i64 = 4242;
+/// 模拟用的令牌，不对应任何真实机器人。
+pub const DEMO_TOKEN: &str = "1:demo";
 pub const CHANNEL: i64 = -1001234567890;
 const BOT: i64 = 99_999;
 const AUTHOR: &str = "7001";
@@ -247,6 +252,26 @@ impl World {
         json!({"message": message})
     }
 
+    /// 同一份数据上的网页接口，端口由系统分配。
+    pub fn web(&self, directory: Option<PathBuf>) -> Web {
+        Web {
+            store: self.store.clone(),
+            source: self.source.clone(),
+            bot_token: Secret::new(DEMO_TOKEN),
+            bot_username: "demo_bot".into(),
+            poll_seconds: 60,
+            lookups: Lookups::default(),
+            config: WebConfig {
+                listen: ([127, 0, 0, 1], 0).into(),
+                url: "https://demo.example/".into(),
+                origin: "https://demo.example".into(),
+                directory,
+                session_seconds: 3600,
+                login_seconds: 600,
+            },
+        }
+    }
+
     pub async fn say(&self, text: &str) -> Result<()> {
         self.bot.handle(&self.message(json!({"text": text}))).await
     }
@@ -457,4 +482,42 @@ pub async fn play() -> Result<()> {
     show("你点开待核对的那条");
     println!("\n演示结束，全过程走通。");
     Ok(())
+}
+
+/// 网页演示：假数据配真接口，只在本机能打开。每分钟来一条新帖，直到按 Ctrl+C。
+pub async fn browse(directory: Option<PathBuf>) -> Result<()> {
+    let world = World::new(true, false)?;
+    world.set_up().await?;
+    for (text, photos) in [("今天的猫在晒太阳 ☀️", 2), ("午睡中，请勿打扰", 0), ("新玩具到货！", 1)]
+    {
+        world.publish(text, photos);
+        world.advance().await?;
+    }
+    world.script([Some(TelegramError::Unknown { status: None })]);
+    world.publish("这条发到一半断网了", 0);
+    world.advance().await?;
+
+    let mut web = world.web(directory);
+    web.config.listen = ([127, 0, 0, 1], 8000).into();
+    web.config.origin = "http://127.0.0.1:8000".into();
+    web.config.login_seconds = 86_400;
+    let listener = web::listen(&web).await?;
+    // 与 Telegram 打开小程序时附带登录数据的方式相同。
+    let login =
+        web::sign_login(DEMO_TOKEN, &json!({"id": USER, "first_name": "小林"}), clock::now().timestamp());
+    let login: String = url::form_urlencoded::byte_serialize(login.as_bytes()).collect();
+    println!("网页演示已开启，数据都是假的，关掉就消失。用浏览器打开：");
+    println!("{}/#tgWebAppData={login}&tgWebAppVersion=9.1&tgWebAppPlatform=ios", web.config.origin);
+
+    let (_stop, stopped) = watch::channel(false);
+    tokio::spawn(web::serve(Arc::new(web), listener, stopped));
+    let mut minute = tokio::time::interval(Duration::from_secs(60));
+    minute.tick().await;
+    loop {
+        Pulse::beat(&world.store.pulse.collector);
+        Pulse::beat(&world.store.pulse.worker);
+        minute.tick().await;
+        world.publish("又过了一分钟，猫还在睡", 0);
+        world.advance().await?;
+    }
 }

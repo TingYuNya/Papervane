@@ -10,6 +10,7 @@ Papervane：把公开 X 账号的新帖转发到 Telegram 频道
   run      启动服务
   check    检查配置和机器人连接，不会发帖
   demo     离线演示全过程，不联网，也不碰真实账号
+  demo web [网页目录]   在本机浏览器里试用网页，同样是假数据
   version  显示版本";
 
 fn main() -> ExitCode {
@@ -37,6 +38,9 @@ fn execute(command: &str) -> Result<ExitCode> {
             runtime.block_on(app::run(Config::load()?))?;
         }
         "check" => runtime.block_on(app::check(Config::load()?))?,
+        "demo" if std::env::args().nth(2).as_deref() == Some("web") => {
+            runtime.block_on(demo::browse(std::env::args_os().nth(3).map(Into::into)))?;
+        }
         "demo" => runtime.block_on(demo::play())?,
         "version" | "--version" => println!("papervane {}", env!("CARGO_PKG_VERSION")),
         "help" | "--help" | "-h" => println!("{USAGE}"),

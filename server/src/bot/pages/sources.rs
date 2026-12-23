@@ -1,7 +1,6 @@
 //! X 账号与频道。
 
 use anyhow::Result;
-use rusqlite::params;
 
 use super::super::{
     Bot, Session,
@@ -9,10 +8,10 @@ use super::super::{
 };
 use crate::{
     clock,
-    collector::apply_user,
+    manage::{self, Impact},
     rules::refuse,
     source::{SourceError, parse_username},
-    store::{Channel, Followed, audit, find, new_id},
+    store::{Channel, Followed, find},
 };
 
 const CHANGED: &str = "资料已变化，请重新打开核对。";
@@ -104,29 +103,8 @@ impl Bot {
             // 暂时查不到先存下，采集时会自动补核实。
             Err(_) => None,
         };
-        let id = self.store.write(|db| {
-            let now = clock::now_text();
-            db.execute(
-                "INSERT INTO x_sources (id, username, display_name, created_at, updated_at)
-                 VALUES (?1, ?2, ?2, ?3, ?3) ON CONFLICT (username) DO NOTHING",
-                params![new_id(), username, now],
-            )?;
-            let sql = "SELECT id FROM x_sources WHERE username = ?1";
-            let id: String = db.query_row(sql, [username], |row| row.get(0))?;
-            if let Some(user) = &verified
-                && apply_user(db, &id, user).is_err()
-            {
-                return refuse("这个用户名现在属于另一个 X 账号，或已被平台停用，请联系运营者。");
-            }
-            db.execute(
-                "INSERT INTO workspace_x_sources (id, workspace_id, x_source_id, created_by_user_id, created_at,
-                    updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5) ON CONFLICT (workspace_id, x_source_id) DO NOTHING",
-                params![new_id(), session.space.id, id, session.user.id, now],
-            )?;
-            let actor = Some(session.user.id.as_str());
-            audit(db, "x_source.create", actor, Some(&session.space.id), ("x_source", &id))?;
-            Ok(id)
-        })?;
+        let add = |db: &_| manage::add_source(db, session.actor(), username, verified.as_ref());
+        let id = self.store.write(|db| add(db))?;
         match verified {
             Some(_) => self.new_rule(session, Some(id), channel, 0),
             None => self.source(session, &id, "已添加。X 暂时连不上，稍后会自动核实。\n"),
@@ -191,22 +169,8 @@ impl Bot {
             return Ok(Page::new(format!("{verb} @{}？\n{note}", source.username))
                 .row([btn(format!("确认{verb}"), action), btn("不了", Action::Source(id))]));
         }
-        self.store.write(|db| {
-            let now = clock::now_text();
-            let changed = db.execute(
-                "UPDATE workspace_x_sources SET status = ?4, updated_at = ?5, last_seen_post_id = NULL
-                 WHERE workspace_id = ?1 AND x_source_id = ?2 AND updated_at = ?3",
-                params![session.space.id, id, seen, if source.enabled { "disabled" } else { "enabled" }, now],
-            )?;
-            if changed != 1 {
-                return refuse(CHANGED);
-            }
-            if source.enabled {
-                pause_source_rules(db, &session.space.id, &id)?;
-            }
-            let actor = Some(session.user.id.as_str());
-            audit(db, "x_source.update", actor, Some(&session.space.id), ("x_source", &id))
-        })?;
+        self.store
+            .write(|db| manage::set_source_enabled(db, session.actor(), &id, Some(&seen), !source.enabled))?;
         self.source(session, &id, &format!("已{verb}。\n"))
     }
 
@@ -225,27 +189,8 @@ impl Bot {
             let action = Action::Unfollow { id: id.clone(), seen, confirmed: true };
             return Ok(Page::new(text).row([btn("确认取消关注", action), btn("不了", Action::Source(id))]));
         }
-        let (paused, skipped) = self.store.write(|db| {
-            let removed = db.execute(
-                "DELETE FROM workspace_x_sources WHERE workspace_id = ?1 AND x_source_id = ?2 AND updated_at = ?3",
-                params![session.space.id, id, seen],
-            )?;
-            if removed != 1 {
-                return refuse(CHANGED);
-            }
-            let paused = pause_source_rules(db, &session.space.id, &id)?;
-            let skipped = db.execute(
-                "UPDATE delivery_tasks SET status = 'skipped', last_error_code = 'source_unfollowed',
-                 next_attempt_at = NULL, updated_at = ?3 WHERE workspace_id = ?1 AND status = 'queued'
-                 AND post_id IN (SELECT id FROM x_posts WHERE x_source_id = ?2)",
-                params![session.space.id, id, clock::now_text()],
-            )?;
-            let actor = Some(session.user.id.as_str());
-            audit(db, "x_source.unfollow", actor, Some(&session.space.id), ("x_source", &id))?;
-            Ok((paused, skipped))
-        })?;
-        let text =
-            format!("已取消关注 @{}。\n暂停 {paused} 条规则，取消 {skipped} 条排队。", source.username);
+        let impact = self.store.write(|db| manage::unfollow(db, session.actor(), &id, Some(&seen)))?;
+        let text = format!("已取消关注 @{}。\n{}", source.username, describe(impact));
         Ok(Page::new(text).row([btn("𝕏 账号列表", Action::Sources { page: 0 })]))
     }
 
@@ -315,16 +260,12 @@ impl Bot {
             let action = Action::Disconnect { id: id.clone(), seen, confirmed: true };
             return Ok(Page::new(text).row([btn("确认解除", action), btn("不了", Action::Channel(id))]));
         }
-        let (paused, skipped) = self.disconnect(session, &id, &seen)?;
-        let text = format!("已解除绑定。\n暂停 {paused} 条规则，取消 {skipped} 条排队。");
+        let impact = self.store.write(|db| manage::disconnect(db, session.actor(), &id, Some(&seen)))?;
+        let text = format!("已解除绑定。\n{}", describe(impact));
         Ok(Page::new(text).row([btn("📡 频道列表", Action::Channels { page: 0 })]))
     }
 }
 
-fn pause_source_rules(db: &rusqlite::Connection, workspace: &str, source: &str) -> Result<usize> {
-    Ok(db.execute(
-        "UPDATE subscriptions SET status = 'paused', updated_at = ?3
-         WHERE workspace_id = ?1 AND x_source_id = ?2 AND status = 'active'",
-        params![workspace, source, clock::now_text()],
-    )?)
+fn describe(impact: Impact) -> String {
+    format!("暂停 {} 条规则，取消 {} 条排队。", impact.paused, impact.skipped)
 }

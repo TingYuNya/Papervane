@@ -1,6 +1,12 @@
 //! 启动配置。先读环境变量，没有再读当前目录的 `.env`。
 
-use std::{collections::HashMap, fmt, path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -33,8 +39,25 @@ pub struct JoinGate {
     pub group_url: Option<String>,
 }
 
+/// 网页入口。没填网页地址就完全不启动，只用机器人私聊。
+#[derive(Clone, Debug)]
+pub struct WebConfig {
+    /// 程序在本机监听的地址，由反向代理转发过来。
+    pub listen: SocketAddr,
+    /// 用户浏览器里看到的网址。
+    pub url: String,
+    /// 协议加域名，写操作只接受从这里发起的请求。
+    pub origin: String,
+    /// 网页文件所在目录。空表示只提供接口。
+    pub directory: Option<PathBuf>,
+    pub session_seconds: i64,
+    /// Telegram 登录数据的有效期。
+    pub login_seconds: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub web: Option<WebConfig>,
     pub bot_token: Secret,
     /// 运营者的 Telegram 数字编号，自动成为平台管理员。
     pub owner_id: i64,
@@ -102,6 +125,7 @@ impl Config {
         .context("X_POLL_SOURCE_DELAY_SECONDS 需在 0 到 60 之间")?;
 
         Ok(Self {
+            web: web(&get, &number)?,
             bot_token: Secret::new(token),
             owner_id,
             data_dir: get("PAPERVANE_DATA_DIR").unwrap_or_else(|| "data".into()).into(),
@@ -116,6 +140,29 @@ impl Config {
             download_timeout: Duration::from_secs(number("MEDIA_DOWNLOAD_TIMEOUT_SECONDS", 60, 5, 170)?),
         })
     }
+}
+
+fn web(
+    get: &impl Fn(&str) -> Option<String>,
+    number: &impl Fn(&str, u64, u64, u64) -> Result<u64>,
+) -> Result<Option<WebConfig>> {
+    let Some(address) = get("TELEGRAM_WEB_APP_URL") else { return Ok(None) };
+    let url = url::Url::parse(&address).context("TELEGRAM_WEB_APP_URL 不是有效网址")?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
+    ensure!(
+        url.scheme() == "https" || (url.scheme() == "http" && local),
+        "TELEGRAM_WEB_APP_URL 必须是 https 网址"
+    );
+    let host = get("API_HOST").unwrap_or_else(|| "127.0.0.1".into());
+    let host = host.parse::<IpAddr>().context("API_HOST 需要填 IP 地址")?;
+    Ok(Some(WebConfig {
+        listen: SocketAddr::new(host, number("API_PORT", 8000, 1, 65_535)? as u16),
+        origin: url.origin().ascii_serialization(),
+        url: url.to_string(),
+        directory: get("PAPERVANE_WEB_DIR").map(PathBuf::from),
+        session_seconds: number("SESSION_TTL_SECONDS", 2_592_000, 300, 31_536_000)? as i64,
+        login_seconds: number("TELEGRAM_INIT_DATA_MAX_AGE_SECONDS", 3600, 60, 86_400)? as i64,
+    }))
 }
 
 fn join_gate(get: &impl Fn(&str) -> Option<String>) -> Result<Option<JoinGate>> {
@@ -177,7 +224,9 @@ mod tests {
     fn 默认值可用且令牌不外露() {
         let config = load(&[]).unwrap();
         assert_eq!(config.x_api_base, "https://api.fxtwitter.com");
-        assert!(config.join_gate.is_none());
+        assert!(config.join_gate.is_none() && config.web.is_none());
+        let web = load(&[("TELEGRAM_WEB_APP_URL", "https://a.example/app")]).unwrap().web.unwrap();
+        assert_eq!((web.origin.as_str(), web.listen.port()), ("https://a.example", 8000));
         assert!(!format!("{config:?}").contains("abcdef"));
     }
 
@@ -189,6 +238,7 @@ mod tests {
             ("FXTWITTER_API_BASE_URL", "http://example.com"),
             ("X_POLL_INTERVAL_SECONDS", "1"),
             ("TELEGRAM_REQUIRED_CHANNEL_ID", "-1001"),
+            ("TELEGRAM_WEB_APP_URL", "http://example.com"),
         ] {
             assert!(load(&[bad]).is_err(), "{bad:?}");
         }

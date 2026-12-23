@@ -10,9 +10,7 @@ use crate::{
     clock,
     delivery::mark_permission_lost,
     rules::refuse,
-    store::{
-        Channel, Followed, Role, Sender, audit, exists, find, list, new_id, user_by_telegram, workspaces,
-    },
+    store::{Followed, Role, Sender, audit, exists, find, list, new_id, user_by_telegram, workspaces},
 };
 
 const REQUEST_TTL_SECONDS: i64 = 600;
@@ -211,40 +209,6 @@ impl Bot {
             let _ = self.notice(telegram_id, &text).await;
         }
         Ok(())
-    }
-
-    pub(super) fn disconnect(&self, session: &Session, id: &str, seen: &str) -> Result<(usize, usize)> {
-        session.must_manage()?;
-        self.store.write(|db| {
-            match Channel::get(db, &session.space.id, id)? {
-                Some(channel) if channel.updated_at == seen && channel.status != "disabled" => {}
-                _ => return refuse("频道状态已变化，请重新打开核对。"),
-            }
-            let now = clock::now_text();
-            db.execute(
-                "UPDATE telegram_channels SET status = 'disabled', bot_can_post = 0, disconnected_at = ?2,
-                 updated_at = ?2 WHERE id = ?1",
-                [id, &now],
-            )?;
-            db.execute(
-                "UPDATE channel_authorizations SET verification_status = 'permission_lost', last_checked_at = ?2
-                 WHERE channel_id = ?1",
-                [id, &now],
-            )?;
-            let paused = db.execute(
-                "UPDATE subscriptions SET status = 'paused', updated_at = ?2
-                 WHERE channel_id = ?1 AND status = 'active'",
-                [id, &now],
-            )?;
-            let skipped = db.execute(
-                "UPDATE delivery_tasks SET status = 'skipped', last_error_code = 'channel_disconnected',
-                 next_attempt_at = NULL, updated_at = ?2 WHERE channel_id = ?1 AND status = 'queued'",
-                [id, &now],
-            )?;
-            let actor = Some(session.user.id.as_str());
-            audit(db, "channel.disconnect", actor, Some(&session.space.id), ("telegram_channel", id))?;
-            Ok((paused, skipped))
-        })
     }
 
     /// 会造成发帖的操作，先核实频道权限。
