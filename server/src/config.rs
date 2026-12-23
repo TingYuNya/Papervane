@@ -1,0 +1,207 @@
+//! 启动配置。先读环境变量，没有再读当前目录的 `.env`。
+
+use std::{collections::HashMap, fmt, path::PathBuf, time::Duration};
+
+use anyhow::{Context, Result, bail, ensure};
+
+/// 机器人令牌。打印时只显示占位符，避免误入日志。
+#[derive(Clone)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("（已隐藏）")
+    }
+}
+
+/// 陌生人首次使用前必须加入的频道和群聊。
+#[derive(Clone, Debug, PartialEq)]
+pub struct JoinGate {
+    pub channel_id: i64,
+    pub group_id: i64,
+    pub channel_url: Option<String>,
+    pub group_url: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub bot_token: Secret,
+    /// 运营者的 Telegram 数字编号，自动成为平台管理员。
+    pub owner_id: i64,
+    pub data_dir: PathBuf,
+    pub join_gate: Option<JoinGate>,
+    pub x_api_base: String,
+    pub poll_interval: Duration,
+    pub poll_gap: Duration,
+    pub max_attempts: i64,
+    pub retry_base_seconds: i64,
+    pub cache_ttl: Duration,
+    pub cache_max_bytes: u64,
+    pub download_timeout: Duration,
+}
+
+impl Config {
+    pub fn load() -> Result<Self> {
+        let file = match std::fs::read_to_string(".env") {
+            Ok(text) => parse_env(&text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(error) => return Err(error).context("无法读取 .env"),
+        };
+        Self::from_lookup(|key| std::env::var(key).ok().or_else(|| file.get(key).cloned()))
+    }
+
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let get = |key: &str| lookup(key).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        let number = |key: &str, default: u64, low: u64, high: u64| -> Result<u64> {
+            let Some(raw) = get(key) else { return Ok(default) };
+            let value = raw.parse().with_context(|| format!("{key} 需要填整数"))?;
+            ensure!((low..=high).contains(&value), "{key} 需在 {low} 到 {high} 之间");
+            Ok(value)
+        };
+
+        let token = get("TELEGRAM_BOT_TOKEN").context("请在 .env 填写 TELEGRAM_BOT_TOKEN（机器人令牌）")?;
+        let valid = token.split_once(':').is_some_and(|(id, key)| {
+            id.len() >= 5
+                && id.bytes().all(|b| b.is_ascii_digit())
+                && key.len() >= 20
+                && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        });
+        ensure!(valid, "TELEGRAM_BOT_TOKEN 格式不对，请从 BotFather 重新复制");
+
+        let owner_id = get("PAPERVANE_OWNER_TELEGRAM_ID")
+            .context("请在 .env 填写 PAPERVANE_OWNER_TELEGRAM_ID（你的 Telegram 数字编号）")?
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .context("PAPERVANE_OWNER_TELEGRAM_ID 需要填正整数")?;
+
+        let x_api_base = get("FXTWITTER_API_BASE_URL")
+            .unwrap_or_else(|| "https://api.fxtwitter.com".into())
+            .trim_end_matches('/')
+            .to_owned();
+        let parsed = url::Url::parse(&x_api_base).context("FXTWITTER_API_BASE_URL 不是有效网址")?;
+        ensure!(
+            parsed.scheme() == "https" && parsed.username().is_empty() && parsed.query().is_none(),
+            "FXTWITTER_API_BASE_URL 必须是 https 网址，且不能带账号或参数"
+        );
+
+        let gap = match get("X_POLL_SOURCE_DELAY_SECONDS") {
+            Some(raw) => raw.parse::<f64>().ok().filter(|v| (0.0..=60.0).contains(v)),
+            None => Some(0.5),
+        }
+        .context("X_POLL_SOURCE_DELAY_SECONDS 需在 0 到 60 之间")?;
+
+        Ok(Self {
+            bot_token: Secret::new(token),
+            owner_id,
+            data_dir: get("PAPERVANE_DATA_DIR").unwrap_or_else(|| "data".into()).into(),
+            join_gate: join_gate(&get)?,
+            x_api_base,
+            poll_interval: Duration::from_secs(number("X_POLL_INTERVAL_SECONDS", 60, 15, 3600)?),
+            poll_gap: Duration::from_secs_f64(gap),
+            max_attempts: number("DELIVERY_WORKER_MAX_ATTEMPTS", 5, 1, 20)? as i64,
+            retry_base_seconds: number("DELIVERY_WORKER_RETRY_BASE_SECONDS", 30, 1, 3600)? as i64,
+            cache_ttl: Duration::from_secs(number("MEDIA_CACHE_TTL_SECONDS", 86_400, 60, 2_592_000)?),
+            cache_max_bytes: number("MEDIA_CACHE_MAX_BYTES", 536_870_912, 1_000_000, 107_374_182_400)?,
+            download_timeout: Duration::from_secs(number("MEDIA_DOWNLOAD_TIMEOUT_SECONDS", 60, 5, 170)?),
+        })
+    }
+}
+
+fn join_gate(get: &impl Fn(&str) -> Option<String>) -> Result<Option<JoinGate>> {
+    let chat = |key: &str| -> Result<Option<i64>> {
+        let Some(raw) = get(key) else { return Ok(None) };
+        match raw.parse::<i64>() {
+            Ok(id) if id < 0 && id > -(1 << 52) => Ok(Some(id)),
+            _ => bail!("{key} 请填写 Telegram 频道或群聊的负数编号"),
+        }
+    };
+    let link = |key: &str| -> Result<Option<String>> {
+        let Some(raw) = get(key) else { return Ok(None) };
+        ensure!(raw.starts_with("https://t.me/+") && raw.len() > 18, "{key} 需以 https://t.me/+ 开头");
+        Ok(Some(raw))
+    };
+    match (chat("TELEGRAM_REQUIRED_CHANNEL_ID")?, chat("TELEGRAM_REQUIRED_GROUP_ID")?) {
+        (None, None) => Ok(None),
+        (Some(channel_id), Some(group_id)) if channel_id != group_id => Ok(Some(JoinGate {
+            channel_id,
+            group_id,
+            channel_url: link("TELEGRAM_REQUIRED_CHANNEL_URL")?,
+            group_url: link("TELEGRAM_REQUIRED_GROUP_URL")?,
+        })),
+        _ => bail!("必加频道和群聊要同时填写，并且是两个不同的会话"),
+    }
+}
+
+/// 只认「名称=值」，不执行任何内容。
+fn parse_env(text: &str) -> HashMap<String, String> {
+    text.trim_start_matches('\u{feff}')
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let (key, value) = line.strip_prefix("export ").unwrap_or(line).split_once('=')?;
+            if key.starts_with('#') {
+                return None;
+            }
+            let value = value.trim();
+            let quoted = ['"', '\''].iter().find_map(|q| value.strip_prefix(*q)?.strip_suffix(*q));
+            Some((key.trim().to_owned(), quoted.unwrap_or(value).to_owned()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(extra: &[(&str, &str)]) -> Result<Config> {
+        let mut values = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "12345:abcdefghijklmnopqrstuvwxyz"),
+            ("PAPERVANE_OWNER_TELEGRAM_ID", "42"),
+        ]);
+        values.extend(extra.iter().copied());
+        Config::from_lookup(|key| values.get(key).map(|v| v.to_string()))
+    }
+
+    #[test]
+    fn 默认值可用且令牌不外露() {
+        let config = load(&[]).unwrap();
+        assert_eq!(config.x_api_base, "https://api.fxtwitter.com");
+        assert!(config.join_gate.is_none());
+        assert!(!format!("{config:?}").contains("abcdef"));
+    }
+
+    #[test]
+    fn 拒绝有问题的配置() {
+        for bad in [
+            ("TELEGRAM_BOT_TOKEN", "bad"),
+            ("PAPERVANE_OWNER_TELEGRAM_ID", "-1"),
+            ("FXTWITTER_API_BASE_URL", "http://example.com"),
+            ("X_POLL_INTERVAL_SECONDS", "1"),
+            ("TELEGRAM_REQUIRED_CHANNEL_ID", "-1001"),
+        ] {
+            assert!(load(&[bad]).is_err(), "{bad:?}");
+        }
+        let gate = [("TELEGRAM_REQUIRED_CHANNEL_ID", "-1001"), ("TELEGRAM_REQUIRED_GROUP_ID", "-1002")];
+        assert!(load(&gate).unwrap().join_gate.is_some());
+    }
+
+    #[test]
+    fn 能读带引号和注释的文件() {
+        let values = parse_env("# 注释=1\nA = \"x y\"\nexport B='z'\nC=1=2\n");
+        assert_eq!(values["A"], "x y");
+        assert_eq!(values["B"], "z");
+        assert_eq!(values["C"], "1=2");
+        assert_eq!(values.len(), 3);
+    }
+}

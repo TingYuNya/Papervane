@@ -162,6 +162,8 @@ make build
 - 媒体下载校验域名、解析 IP、MIME、文件签名和大小，阻断内网探测。
 - 不要提交 `.env`、数据库文件、会话 Cookie 或真实凭证。
 
+正在开发更省内存的 Rust 单程序后端，验收前不替换现有服务，进度与离线演示见 [server](server/README.md)。
+
 ## 来源
 
 首次成员核验依据 [Telegram Bot API 的 getChatMember](https://core.telegram.org/bots/api#getchatmember) 和 [受限成员状态](https://core.telegram.org/bots/api#chatmemberrestricted) 实现。设计时参考了 [python-telegram-bot 社区讨论](https://github.com/python-telegram-bot/python-telegram-bot/discussions/2380)、[查询失败案例](https://github.com/tdlib/telegram-bot-api/issues/802)及[开源入群验证项目](https://github.com/viperadnan-git/force-subscribe-telegram-bot)。本项目独立实现，没有引入这些项目的代码或依赖。

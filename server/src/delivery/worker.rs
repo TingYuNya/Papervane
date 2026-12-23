@@ -1,0 +1,560 @@
+//! 投递员：一次处理一个任务。
+//!
+//! 安全顺序不能打乱：
+//! 1. 事务里核对并标为「处理中」，此后别处不会再领走它。
+//! 2. 每次联网前重新核对权限和归属，并占用发送名额。
+//! 3. 每收到一段回执立刻落盘，才发下一段。
+//! 4. 只要有一丝可能已经发出，就标为「待核对」，由人判断，绝不自动重发。
+
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::Result;
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+
+use super::{
+    compose::{self, Attachment, Kind, Message, Payload},
+    cooldown,
+    media::{MediaError, MediaStore},
+    task::Task,
+};
+use crate::{
+    clock::{self, Stamp},
+    source::content::without_media_links,
+    store::{Store, StoredPost, audit, list},
+    telegram::{Reason, Telegram, TelegramError},
+};
+
+const ABANDONED: &str = "worker_reclaimed_processing_task";
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub bot_username: String,
+    pub max_attempts: i64,
+    pub retry_base_seconds: i64,
+    /// 单个任务的总时限。
+    pub timeout: Duration,
+}
+
+pub struct Worker {
+    store: Arc<Store>,
+    telegram: Arc<dyn Telegram>,
+    media: Arc<dyn MediaStore>,
+    settings: Settings,
+}
+
+/// 已领到手的任务。`updated_at` 变了就说明有人改过，这次领取作废。
+struct Claim {
+    task: Task,
+    post: StoredPost,
+    slot_taken: bool,
+}
+
+enum Outcome {
+    Sent(Option<String>),
+    /// 确定没发出，稍后再试。
+    Retry {
+        code: String,
+        after: Option<i64>,
+    },
+    /// 名额被占，已放回队列。
+    Deferred,
+    Failed {
+        code: String,
+        permission_lost: bool,
+    },
+    Skipped(&'static str),
+    Uncertain(String),
+}
+
+/// 发送途中停下的原因。
+enum Stop {
+    Withdrawn(&'static str),
+    Deferred,
+    Telegram(TelegramError),
+    BadReceipt,
+    Internal,
+}
+
+impl From<anyhow::Error> for Stop {
+    fn from(_: anyhow::Error) -> Self {
+        Self::Internal
+    }
+}
+
+impl Worker {
+    pub fn new(
+        store: Arc<Store>,
+        telegram: Arc<dyn Telegram>,
+        media: Arc<dyn MediaStore>,
+        settings: Settings,
+    ) -> Self {
+        Self { store, telegram, media, settings }
+    }
+
+    /// 启动时调用。同一数据目录只允许一个进程，所以此刻「处理中」的都是上次中断留下的。
+    pub fn recover(&self) -> Result<usize> {
+        self.reclaim(clock::now())
+    }
+
+    /// 把某时刻之前就在「处理中」的任务转为待核对。绝不放回队列，对方可能已经收到。
+    fn reclaim(&self, before: Stamp) -> Result<usize> {
+        let count = self.store.write(|db| {
+            Ok(db.execute(
+                "UPDATE delivery_tasks SET status = 'uncertain', next_attempt_at = NULL, last_error_code = ?1,
+                 updated_at = ?2 WHERE status = 'processing' AND updated_at <= ?3",
+                [ABANDONED, &clock::now_text(), &clock::text(before)],
+            )?)
+        })?;
+        if count > 0 {
+            log::warn!("有 {count} 条任务在发送途中中断，已转为待核对");
+        }
+        Ok(count)
+    }
+
+    /// 当前到期的任务，早的在前。
+    pub fn due(&self, limit: usize) -> Result<Vec<String>> {
+        // 结果没能写进数据文件的任务会停在「处理中」，远超时限后按中断处理。
+        self.reclaim(clock::now() - self.settings.timeout * 3)?;
+        self.store.read(|db| {
+            let sql = "SELECT id FROM delivery_tasks WHERE status = 'queued'
+                       AND (next_attempt_at IS NULL OR next_attempt_at <= ?1) ORDER BY created_at, id LIMIT ?2";
+            list(db, sql, params![clock::now_text(), limit as i64], |row| row.get(0))
+        })
+    }
+
+    /// 处理一条。出错不影响后面的，领取失败时事务已回滚，任务仍在队列里。
+    pub async fn attempt(&self, id: &str) {
+        if self.process(id).await.is_err() {
+            log::error!("任务 {id} 保存进度失败，请检查数据文件和磁盘空间");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// 把当前到期的任务依次处理一遍。
+    pub async fn run_due(&self, limit: usize) -> Result<()> {
+        for id in self.due(limit)? {
+            self.attempt(&id).await;
+        }
+        Ok(())
+    }
+
+    /// 距离下一个定时任务还有多久。
+    pub fn next_due(&self) -> Result<Option<Stamp>> {
+        self.store.read(|db| {
+            let sql = "SELECT min(coalesce(next_attempt_at, created_at)) FROM delivery_tasks WHERE status = 'queued'";
+            let next: Option<String> = db.query_row(sql, [], |row| row.get(0))?;
+            Ok(next.as_deref().and_then(clock::parse))
+        })
+    }
+
+    async fn process(&self, id: &str) -> Result<()> {
+        let Some(mut claim) = self.store.write(|db| claim(db, id))? else { return Ok(()) };
+        // 请求一旦交给网络就竖起这面旗，直到有了明确答复。超时时据此判断能否排除「已发出」。
+        let in_flight = AtomicBool::new(false);
+        let work = self.deliver(&mut claim, &in_flight);
+        let outcome = match tokio::time::timeout(self.settings.timeout, work).await {
+            Ok(outcome) => outcome,
+            Err(_) if in_flight.load(Ordering::SeqCst) => {
+                Outcome::Uncertain("delivery_timeout_uncertain".into())
+            }
+            // 还没开始发，已下载的附件留在缓存里，下次接着来。
+            Err(_) => Outcome::Retry { code: "delivery_preflight_timeout".into(), after: None },
+        };
+        let notices = self.store.write(|db| self.finish(db, &claim, outcome))?;
+        for (telegram_id, text) in notices {
+            let params = json!({"chat_id": telegram_id, "text": text, "protect_content": true});
+            if self.telegram.call("sendMessage", params, Vec::new()).await.is_err() {
+                log::warn!("频道权限提醒未能送达");
+            }
+        }
+        Ok(())
+    }
+
+    async fn deliver(&self, claim: &mut Claim, in_flight: &AtomicBool) -> Outcome {
+        let (attachments, mut warning) = match self.prepare_media(claim).await {
+            Ok(ready) => ready,
+            Err(error) if error.retryable && claim.task.attempt < self.settings.max_attempts => {
+                return Outcome::Retry { code: error.code.into(), after: None };
+            }
+            // 附件实在拿不到就只发文字和原帖链接。
+            Err(error) => (Vec::new(), Some(format!("{}_fallback", error.code))),
+        };
+        let task = &claim.task;
+        let payload = Payload {
+            chat_id: task.chat_id,
+            text: without_media_links(&claim.post.text, &claim.post.short_urls),
+            author: format!("{} · X / {}", task.source_name, task.source_username),
+            published: format!("发布于 {} 北京时间", clock::beijing_minute(task.post_created_at)),
+            post_url: task.post_url(),
+            bot_username: self.settings.bot_username.clone(),
+            text_first: task.text_first,
+            media: attachments,
+        };
+        match self.send(claim, payload, in_flight, &mut warning).await {
+            Ok(()) => Outcome::Sent(warning),
+            Err(stop) => explain(stop),
+        }
+    }
+
+    async fn prepare_media(&self, claim: &Claim) -> Result<(Vec<Attachment>, Option<String>), MediaError> {
+        if !claim.task.attach_media {
+            return Ok((Vec::new(), None));
+        }
+        let mut ready = Vec::new();
+        let mut failure = None;
+        for item in &claim.post.media {
+            let kind = match item.kind.as_str() {
+                "photo" => Kind::Photo,
+                "video" => Kind::Video,
+                _ => Kind::Animation,
+            };
+            let result = match &item.url {
+                None => Err(MediaError { code: "media_url_invalid", retryable: false }),
+                Some(_) if kind == Kind::Photo && oversized(item.width, item.height) => {
+                    Err(MediaError { code: "media_size_invalid", retryable: false })
+                }
+                Some(url) => self.media.prepare(url, kind).await,
+            };
+            match result {
+                Ok(upload) => ready.push(Attachment { kind, upload }),
+                Err(error) => {
+                    log::warn!("任务 {} 有附件不可用，原因 {}", claim.task.id, error.code);
+                    if error.retryable && claim.task.attempt < self.settings.max_attempts {
+                        return Err(error);
+                    }
+                    failure = Some(error);
+                }
+            }
+        }
+        match failure {
+            Some(error) if ready.is_empty() => Err(error),
+            Some(_) => Ok((ready, Some("media_partial_fallback".into()))),
+            None => Ok((ready, None)),
+        }
+    }
+
+    async fn send(
+        &self,
+        claim: &mut Claim,
+        payload: Payload,
+        in_flight: &AtomicBool,
+        warning: &mut Option<String>,
+    ) -> Result<(), Stop> {
+        let mut pending: VecDeque<Message> = compose::plan(&payload).into();
+        let mut receipts: Vec<Value> = Vec::new();
+        let mut seen = HashSet::new();
+        let (mut media_sent, mut media_rejected) = (false, false);
+        while let Some(message) = pending.pop_front() {
+            self.store.write(|db| confirm(db, claim)).map_err(Stop::from)??;
+            let is_media = !message.uploads.is_empty();
+            in_flight.store(true, Ordering::SeqCst);
+            let reply = self.telegram.call(message.method, message.params, message.uploads).await;
+            match reply {
+                Ok(result) => {
+                    let part = receipt(message.method, message.expected, payload.chat_id, &result, &mut seen);
+                    let complete = part["complete"] == true;
+                    receipts.push(part);
+                    // 这里到落盘之间没有等待点，不会被超时打断。
+                    self.store.write(|db| record(db, claim, &receipts))?;
+                    if !complete {
+                        return Err(Stop::BadReceipt);
+                    }
+                    media_sent |= is_media;
+                }
+                Err(TelegramError::Rejected { code: 400 | 413, reason, .. })
+                    if is_media && reason != Reason::Permission =>
+                {
+                    // Telegram 明确不收这组附件，频道里没有它，可以放心换成文字。
+                    media_rejected = true;
+                    if receipts.is_empty() {
+                        pending = compose::plan(&Payload {
+                            media: remaining(&payload, &pending),
+                            ..payload.clone()
+                        })
+                        .into();
+                    }
+                }
+                Err(error) => {
+                    if !matches!(error, TelegramError::Unknown { .. }) {
+                        in_flight.store(false, Ordering::SeqCst);
+                    }
+                    return Err(Stop::Telegram(error));
+                }
+            }
+            in_flight.store(false, Ordering::SeqCst);
+        }
+        if media_rejected {
+            *warning = Some(
+                if media_sent { "media_partial_fallback" } else { "telegram_media_fallback" }.to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// 写下最终结果。返回需要私聊通知的人和内容。
+    fn finish(&self, db: &Connection, claim: &Claim, outcome: Outcome) -> Result<Vec<(i64, String)>> {
+        if matches!(outcome, Outcome::Deferred) {
+            return Ok(Vec::new());
+        }
+        let Some(task) = owned(db, claim)? else {
+            log::warn!("任务 {} 已被人工处理，本次结果不再覆盖", claim.task.id);
+            return Ok(Vec::new());
+        };
+        let evidence = task.has_evidence();
+        let mut notices = Vec::new();
+        let mut next: Option<Stamp> = None;
+        let mut sent_at = None;
+        let (status, code) = match outcome {
+            Outcome::Sent(warning) => {
+                sent_at = Some(clock::now_text());
+                ("sent", warning)
+            }
+            Outcome::Retry { code, after } => {
+                let backoff = self.settings.retry_base_seconds << (task.attempt - 1).clamp(0, 12);
+                let due = clock::now() + clock::seconds(after.unwrap_or(backoff.min(3600)));
+                if code == "telegram_429" {
+                    cooldown::hold_channel(db, &task.channel_id, due)?;
+                }
+                if evidence {
+                    ("uncertain", Some("delivery_result_uncertain".into()))
+                } else if task.attempt >= self.settings.max_attempts {
+                    ("failed", Some(code))
+                } else {
+                    next = Some(due);
+                    ("queued", Some(code))
+                }
+            }
+            Outcome::Uncertain(code) => ("uncertain", Some(code)),
+            Outcome::Skipped(_) if evidence => ("uncertain", Some("delivery_result_uncertain".into())),
+            Outcome::Skipped(code) => ("skipped", Some(code.to_owned())),
+            Outcome::Failed { code, permission_lost } => {
+                if permission_lost {
+                    notices = mark_permission_lost(db, &task.channel_id)?;
+                }
+                (if evidence { "uncertain" } else { "failed" }, Some(code))
+            }
+            Outcome::Deferred => unreachable!("上面已经返回"),
+        };
+        db.execute(
+            "UPDATE delivery_tasks SET status = ?2, last_error_code = ?3, next_attempt_at = ?4,
+             sent_at = coalesce(?5, sent_at), updated_at = ?6 WHERE id = ?1",
+            params![task.id, status, code, next.map(clock::text), sent_at, clock::now_text()],
+        )?;
+        // 确定没发出的，把 5 分钟名额还回去。结果不明的不还，按已发处理。
+        if claim.slot_taken && matches!(status, "queued" | "failed" | "skipped") {
+            cooldown::release(db, &claim.task)?;
+        }
+        if status != "sent" {
+            log::warn!("任务 {} 结果为 {status}，原因 {}", task.id, code.as_deref().unwrap_or("无"));
+        }
+        Ok(notices)
+    }
+}
+
+/// 领取任务。不能发的当场给出结论，返回空。
+fn claim(db: &Connection, id: &str) -> Result<Option<Claim>> {
+    let Some(mut task) = Task::load(db, id)?.filter(|task| task.status == "queued") else { return Ok(None) };
+    let now = clock::now();
+    if task.next_attempt_at.is_some_and(|at| at > now) {
+        return Ok(None);
+    }
+    let settle = |status: &str, code: &str| {
+        db.execute(
+            "UPDATE delivery_tasks SET status = ?2, last_error_code = ?3, next_attempt_at = NULL, updated_at = ?4
+             WHERE id = ?1",
+            params![id, status, code, clock::now_text()],
+        )
+    };
+    if task.has_evidence() {
+        settle("uncertain", "delivery_result_uncertain")?;
+        return Ok(None);
+    }
+    let Some(post) = StoredPost::get(db, &task.post_id)? else { return Ok(None) };
+    if let Err(code) = task.eligibility(&post) {
+        settle("skipped", code)?;
+        log::info!("任务 {id} 已跳过，原因 {code}");
+        return Ok(None);
+    }
+    if let Some(until) = cooldown::wait_until(db, &task, false)? {
+        postpone(db, &task, until)?;
+        return Ok(None);
+    }
+    task.attempt += 1;
+    task.updated_at = clock::now_text();
+    db.execute(
+        "UPDATE delivery_tasks SET status = 'processing', attempt_count = ?2, last_error_code = NULL,
+         next_attempt_at = NULL, updated_at = ?3 WHERE id = ?1",
+        params![id, task.attempt, task.updated_at],
+    )?;
+    Ok(Some(Claim { task, post, slot_taken: false }))
+}
+
+/// 放回队列等候。不算一次尝试。
+fn postpone(db: &Connection, task: &Task, until: Stamp) -> Result<()> {
+    let code = if task.channel_retry_at == Some(until) { "telegram_429" } else { "forward_cooldown" };
+    db.execute(
+        "UPDATE delivery_tasks SET status = 'queued', attempt_count = ?2, next_attempt_at = ?3,
+         last_error_code = ?4, updated_at = ?5 WHERE id = ?1",
+        params![task.id, task.attempt, clock::text(until), code, clock::now_text()],
+    )?;
+    Ok(())
+}
+
+/// 仍归本次领取所有才返回。人工核对或重试过的任务，迟到的结果不能覆盖。
+fn owned(db: &Connection, claim: &Claim) -> Result<Option<Task>> {
+    Ok(Task::load(db, &claim.task.id)?.filter(|task| {
+        task.status == "processing"
+            && task.attempt == claim.task.attempt
+            && task.updated_at == claim.task.updated_at
+    }))
+}
+
+/// 联网前最后一次核对。下载附件可能花了很久，期间规则、频道都可能变了。
+fn confirm(db: &Connection, claim: &mut Claim) -> Result<Result<(), Stop>> {
+    let withdrawn = Ok(Err(Stop::Withdrawn("delivery_scope_mismatch")));
+    let Some(task) = owned(db, claim)? else { return withdrawn };
+    let Some(post) = StoredPost::get(db, &task.post_id)? else { return withdrawn };
+    if task.chat_id != claim.task.chat_id
+        || task.disconnected_at != claim.task.disconnected_at
+        || post.restricted != claim.post.restricted
+    {
+        return withdrawn;
+    }
+    if let Err(code) = task.eligibility(&post) {
+        return Ok(Err(Stop::Withdrawn(code)));
+    }
+    // 同一帖的后续分段，以及被拒附件后的文字补发，共用已占的名额。
+    if task.message_id.is_some() || claim.slot_taken {
+        return Ok(Ok(()));
+    }
+    if let Some(until) = cooldown::wait_until(db, &task, true)? {
+        let mut task = task;
+        task.attempt -= 1;
+        postpone(db, &task, until)?;
+        return Ok(Err(Stop::Deferred));
+    }
+    claim.slot_taken = true;
+    Ok(Ok(()))
+}
+
+/// 回执落盘。
+fn record(db: &Connection, claim: &mut Claim, receipts: &[Value]) -> Result<()> {
+    let first =
+        receipts.iter().flat_map(|part| part["message_ids"].as_array()).flatten().find_map(Value::as_i64);
+    let now = clock::now_text();
+    let changed = db.execute(
+        "UPDATE delivery_tasks SET telegram_message_id = ?4, receipt_parts = ?5, updated_at = ?6
+         WHERE id = ?1 AND status = 'processing' AND attempt_count = ?2 AND updated_at = ?3",
+        params![
+            claim.task.id,
+            claim.task.attempt,
+            claim.task.updated_at,
+            first,
+            serde_json::to_string(receipts)?,
+            now
+        ],
+    )?;
+    anyhow::ensure!(changed == 1, "任务已不属于本次领取");
+    claim.task.updated_at = now;
+    Ok(())
+}
+
+/// 从答复里取消息编号。缺号、串频道、重复都算不完整，但认得出的编号照样留作证据。
+fn receipt(method: &str, expected: usize, chat_id: i64, result: &Value, seen: &mut HashSet<i64>) -> Value {
+    let album = method == "sendMediaGroup";
+    let entries = match result {
+        Value::Array(items) if album => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let ids: Vec<Option<i64>> = entries
+        .iter()
+        .take(10)
+        .map(|entry| {
+            entry["message_id"]
+                .as_i64()
+                .filter(|id| *id > 0 && entry["chat"]["id"] == chat_id && seen.insert(*id))
+        })
+        .collect();
+    let complete = result.is_array() == album && entries.len() == expected && ids.iter().all(Option::is_some);
+    json!({"method": method, "expected": expected, "message_ids": ids, "complete": complete})
+}
+
+/// 第一组附件被拒时，后面还没试过的附件继续带上。
+fn remaining(payload: &Payload, pending: &VecDeque<Message>) -> Vec<Attachment> {
+    let left: usize = pending.iter().map(|message| message.uploads.len()).sum();
+    payload.media[payload.media.len() - left..].to_vec()
+}
+
+fn oversized(width: Option<i64>, height: Option<i64>) -> bool {
+    let (Some(width), Some(height)) = (width, height) else { return false };
+    width + height > 10_000 || width.max(height) > 20 * width.min(height)
+}
+
+fn explain(stop: Stop) -> Outcome {
+    match stop {
+        Stop::Deferred => Outcome::Deferred,
+        Stop::Withdrawn(code) => Outcome::Skipped(code),
+        // 回执异常或保存失败时，消息多半已经发出。
+        Stop::BadReceipt | Stop::Internal => Outcome::Uncertain("delivery_result_uncertain".into()),
+        Stop::Telegram(TelegramError::NotSent) => {
+            Outcome::Retry { code: "telegram_unreachable".into(), after: None }
+        }
+        Stop::Telegram(TelegramError::Rejected { code: 429, retry_after, .. }) => {
+            Outcome::Retry { code: "telegram_429".into(), after: retry_after }
+        }
+        Stop::Telegram(TelegramError::Rejected { code, reason, .. }) => Outcome::Failed {
+            code: format!("telegram_{code}"),
+            permission_lost: reason == Reason::Permission,
+        },
+        Stop::Telegram(TelegramError::Unknown { status: Some(status @ 500..) }) => {
+            Outcome::Uncertain(format!("telegram_{status}"))
+        }
+        Stop::Telegram(TelegramError::Unknown { .. }) => {
+            Outcome::Uncertain("telegram_network_uncertain".into())
+        }
+    }
+}
+
+/// 机器人失去发布权限：停用频道和相关规则，返回要通知的人。重复调用只通知一次。
+pub fn mark_permission_lost(db: &Connection, channel_id: &str) -> Result<Vec<(i64, String)>> {
+    let now = clock::now_text();
+    let changed = db.execute(
+        "UPDATE telegram_channels SET bot_can_post = 0, status = 'permission_lost',
+         permission_lost_at = coalesce(permission_lost_at, ?2), updated_at = ?2
+         WHERE id = ?1 AND status = 'active'",
+        [channel_id, &now],
+    )?;
+    if changed == 0 {
+        return Ok(Vec::new());
+    }
+    let sql = "SELECT u.telegram_id FROM channel_authorizations a JOIN telegram_users u ON u.id = a.telegram_user_id
+               WHERE a.channel_id = ?1 AND a.verification_status = 'verified' AND u.telegram_id > 0";
+    let people: Vec<i64> = list(db, sql, [channel_id], |row| row.get(0))?;
+    db.execute(
+        "UPDATE channel_authorizations SET verification_status = 'permission_lost', last_checked_at = ?2
+         WHERE channel_id = ?1",
+        [channel_id, &now],
+    )?;
+    db.execute(
+        "UPDATE subscriptions SET status = 'paused', updated_at = ?2 WHERE channel_id = ?1 AND status = 'active'",
+        [channel_id, &now],
+    )?;
+    let (title, workspace): (String, String) = db.query_row(
+        "SELECT title, workspace_id FROM telegram_channels WHERE id = ?1",
+        [channel_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    audit(db, "channel.permission_lost", None, Some(&workspace), ("telegram_channel", channel_id))?;
+    let text = format!(
+        "机器人在「{title}」的发布权限已丢失，相关规则已暂停。\n请在频道管理里恢复「发布消息」权限，再到「频道」重新绑定。"
+    );
+    Ok(people.into_iter().map(|id| (id, text.clone())).collect())
+}

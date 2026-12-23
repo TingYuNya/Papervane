@@ -1,0 +1,49 @@
+[package]
+name = "papervane"
+version = "0.7.0-alpha.1"
+edition = "2024"
+rust-version = "1.91"
+description = "Papervane 后端：把公开 X 账号的新帖按规则转发到 Telegram 频道"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+log = { version = "0.4", features = ["std"] }
+rand = "0.9"
+regex-lite = "0.1"
+# 只开需要的功能。加密库选 ring，免去 cmake 等额外编译工具。
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "gzip", "stream", "multipart"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "macros", "time", "sync", "signal", "fs", "io-util"] }
+unicode-segmentation = "1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util", "net"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+await_holding_lock = "deny"
+
+# 发布版以体积和内存为先。
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+
+# 本机开发版去掉依赖的调试信息，少占磁盘。
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+debug = false
