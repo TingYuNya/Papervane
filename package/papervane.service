@@ -1,0 +1,32 @@
+[Unit]
+Description=Papervane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=papervane
+Group=papervane
+WorkingDirectory=/etc/papervane
+ExecStart=/opt/papervane/papervane run
+Restart=always
+RestartSec=5
+# 正在发送的那条最多等 30 秒，等它收好回执再停。
+TimeoutStopSec=40
+
+# 只允许写自己的数据目录。
+StateDirectory=papervane
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,74 @@
+/* 色板：清淡马卡龙。只有一套浅色，不随系统切深色，不含蓝色与紫色。 */
+:root {
+  color-scheme: only light;
+
+  --paper: #fffbf5;
+  --card: #ffffff;
+  --well: #f7f0e7;
+  --press: #faf4ec;
+  --line: rgb(122 96 78 / 0.13);
+  --dash: #e6d8c8;
+
+  /* 可可色墨水，替代黑色。次级文字只放在画布、卡片与凹槽上。 */
+  --ink: #5a4a42;
+  --ink-2: #7a675c;
+  --ink-3: #bba99b;
+
+  --sakura: #ffd9de;
+  --peach: #ffdcc6;
+  --egg: #ffecb8;
+  --matcha: #dceccb;
+  --mint: #cdeddf;
+
+  --sakura-2: #ffc0ca;
+  --peach-2: #ffc4ab;
+  --egg-2: #fadb85;
+  --matcha-2: #bfdda3;
+  --mint-2: #a3dbc3;
+
+  --primary: var(--peach-2);
+  --primary-press: #ffb698;
+  --pick: #fff1e9;
+  --on: #a9d9b5;
+  --danger: #a8424a;
+
+  /* 系统无衬线负责正文，圆体只用于固定的标题、按钮与标签。 */
+  --sans: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'HarmonyOS Sans SC', MiSans, 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
+  --round: 'Papervane Latin', 'Papervane Maru', ui-rounded, var(--sans);
+
+  --r-card: 24px;
+  --r-tile: 13px;
+  --r-ctl: 26px;
+  --gut: 20px;
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-ios: cubic-bezier(0.32, 0.72, 0, 1);
+  /* 接近临界阻尼的弹簧，轻微越界后落定。旧系统不认识 linear()，用下面的曲线代替。 */
+  --spring: linear(0, 0.009, 0.035 2.1%, 0.141 4.4%, 0.723 12.9%, 0.938 16.7%, 1.017, 1.051 20.5%, 1.061 22.8%, 1.056 25.7%, 1.015 35.6%, 1.001 43.9%, 0.998 55.4%, 1);
+
+  --sat: max(env(safe-area-inset-top, 0px), calc(var(--tg-safe-area-inset-top, 0px) + var(--tg-content-safe-area-inset-top, 0px)));
+  --sab: max(env(safe-area-inset-bottom, 0px), calc(var(--tg-safe-area-inset-bottom, 0px) + var(--tg-content-safe-area-inset-bottom, 0px)));
+  --sal: max(env(safe-area-inset-left, 0px), var(--tg-safe-area-inset-left, 0px));
+  --sar: max(env(safe-area-inset-right, 0px), var(--tg-safe-area-inset-right, 0px));
+  --kb: 0px;
+
+  --bar-h: 52px;
+  --tab-h: 62px;
+  --tab-gap: max(10px, calc(var(--sab) - 8px));
+}
+
+@supports not (transition-timing-function: linear(0, 1)) {
+  :root {
+    --spring: cubic-bezier(0.3, 1.3, 0.5, 1);
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --ink: #43352e;
+    --ink-2: #5c4a40;
+    --ink-3: #8d7a6c;
+    --line: rgb(90 70 56 / 0.4);
+    --dash: #b39f8c;
+  }
+}

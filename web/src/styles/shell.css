@@ -1,0 +1,317 @@
+/* 外壳：屏幕栈、顶栏与标签栏。 */
+.shell {
+  position: relative;
+  height: 100%;
+  overflow: clip;
+}
+/* 像应用一样，长按和拖动不选中界面文字，正文除外。 */
+.stack {
+  user-select: none;
+  -webkit-user-select: none;
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  isolation: isolate;
+}
+.layer {
+  position: absolute;
+  inset: 0;
+  background: var(--paper);
+}
+.layer[data-lifted='true'] {
+  box-shadow: -10px 0 34px rgb(122 96 78 / 0.14);
+}
+.layer[data-enter] .page {
+  animation: arrive 0.28s var(--ease-out);
+}
+@keyframes arrive {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+.screen {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.bar {
+  position: absolute;
+  z-index: 5;
+  inset: 0 0 auto;
+  display: grid;
+  grid-template-columns: 1fr minmax(0, auto) 1fr;
+  align-items: center;
+  gap: 8px;
+  height: calc(var(--sat) + var(--bar-h) + 8px);
+  padding: calc(var(--sat) + 4px) calc(var(--sar) + 16px) 4px calc(var(--sal) + 16px);
+  pointer-events: none;
+}
+/* 内容滑到顶栏下面时渐渐隐去，不画硬边线。 */
+.bar::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: 0 0 -14px;
+  background: linear-gradient(var(--paper) 55%, rgb(255 251 245 / 0));
+  opacity: 0;
+  transition: opacity 0.2s;
+}
+[data-scrolled] > .bar::before,
+[data-small] > .bar::before {
+  opacity: 1;
+}
+.bar-side {
+  display: flex;
+  min-width: 44px;
+}
+.bar-side:last-child {
+  justify-content: flex-end;
+}
+.bar-side > * {
+  pointer-events: auto;
+}
+.bar-title {
+  overflow: hidden;
+  font: 700 1.0625rem/1.4 var(--round);
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0;
+  transform: translateY(6px);
+  transition:
+    opacity 0.2s,
+    transform 0.28s var(--ease-out);
+}
+[data-scrolled] > .bar .bar-title,
+[data-small] > .bar .bar-title {
+  opacity: 1;
+  transform: none;
+}
+.scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.page {
+  display: grid;
+  gap: 20px;
+  grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+  max-width: 640px;
+  margin: 0 auto;
+  padding: calc(var(--sat) + 10px) calc(var(--sar) + var(--gut)) calc(var(--tab-h) + var(--tab-gap) + 32px) calc(var(--sal) + var(--gut));
+}
+[data-small] > .scroll > .page {
+  padding-top: calc(var(--sat) + var(--bar-h) + 18px);
+}
+.large {
+  display: flex;
+  align-items: center;
+  min-height: 48px;
+  margin-right: 60px;
+  font: 700 2.125rem/1.2 var(--round);
+  letter-spacing: -0.01em;
+}
+.pull {
+  --at: min(1, calc(var(--pull, 0) / 64));
+  position: absolute;
+  z-index: 4;
+  top: calc(var(--sat) + 4px);
+  left: 50%;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  margin-left: -20px;
+  border-radius: 50%;
+  background: var(--card);
+  box-shadow: 0 3px 12px rgb(150 110 80 / 0.16);
+  opacity: var(--at);
+  transform: translateY(calc(var(--pull, 0) * 0.8px - 40px)) rotate(calc(var(--pull, 0) * 4deg));
+  pointer-events: none;
+}
+.pull:not([data-on='true']) {
+  transition:
+    transform 0.28s var(--ease-out),
+    opacity 0.2s;
+}
+.pull[data-busy='true'] .icon {
+  animation: turn 0.8s linear infinite;
+}
+.foot {
+  position: absolute;
+  z-index: 6;
+  inset: auto 0 0;
+  display: grid;
+  justify-items: center;
+  padding: 26px calc(var(--sar) + var(--gut)) calc(max(var(--kb), var(--sab)) + 16px) calc(var(--sal) + var(--gut));
+  background: linear-gradient(rgb(255 251 245 / 0), var(--paper) 34%);
+  pointer-events: none;
+  animation: rise 0.36s var(--ease-out);
+}
+.foot > .btn {
+  max-width: 600px;
+  pointer-events: auto;
+}
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(24px);
+  }
+}
+/* 有底部主按钮时，标签栏让位。 */
+.shell:has(.layer:not([inert]) .foot) .tabs {
+  transform: translateY(calc(100% + var(--tab-gap) + 20px));
+  visibility: hidden;
+}
+
+.tabs {
+  position: absolute;
+  z-index: 20;
+  bottom: var(--tab-gap);
+  left: 50%;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  width: min(100% - 40px, 420px);
+  height: var(--tab-h);
+  margin-left: calc(min(100% - 40px, 420px) / -2);
+  padding: 4px;
+  border-radius: 31px;
+  transition:
+    transform 0.42s var(--ease-ios),
+    visibility 0.42s;
+}
+.tabs[data-hidden] {
+  transform: translateY(calc(100% + var(--tab-gap) + 20px));
+  visibility: hidden;
+}
+.lens {
+  position: absolute;
+  inset: 4px auto 4px 4px;
+  width: calc((100% - 8px) / 4);
+  border-radius: 27px;
+  background: rgb(255 220 198 / 0.75);
+  transform: translateX(calc(var(--i) * 100%));
+  transition: transform 0.46s var(--spring);
+}
+.tabs button {
+  position: relative;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 1px;
+  font: 700 0.6875rem/1.3 var(--round);
+  color: var(--ink-2);
+}
+.tabs button[aria-current] {
+  color: var(--ink);
+}
+.tab-icon {
+  position: relative;
+  transition: transform 0.36s var(--spring);
+}
+.tabs button:active .tab-icon {
+  transform: scale(0.84);
+  transition-duration: 0.08s;
+}
+.dot {
+  position: absolute;
+  top: -4px;
+  left: 15px;
+  min-width: 18px;
+  padding: 3px 5px;
+  border-radius: 9px;
+  background: var(--egg-2);
+  color: var(--ink);
+  font: 800 0.6875rem/1.1 var(--round);
+  text-align: center;
+}
+
+/* 手机横放：省高度。 */
+@media (max-height: 480px) and (max-width: 1023px) {
+  :root {
+    --tab-h: 50px;
+  }
+  .tabs button {
+    grid-auto-flow: column;
+    align-items: center;
+    gap: 7px;
+    font-size: 0.8125rem;
+  }
+}
+
+/* 宽屏：左侧导航，中间列表，右侧详情。 */
+@media (min-width: 1024px) {
+  .stack {
+    left: 216px;
+  }
+  .layer[data-pane='list'] {
+    right: auto;
+    width: min(44%, 460px);
+  }
+  .layer[data-pane='detail'] {
+    left: min(44%, 460px);
+    border-left: 1px solid var(--line);
+  }
+  .layer[data-pane='none'] {
+    display: none;
+  }
+  .layer[data-pane='detail']:not([data-enter]) .page {
+    animation: arrive 0.28s var(--ease-out);
+  }
+  .resting {
+    display: grid;
+    place-items: center;
+  }
+  .page {
+    padding-bottom: 48px;
+  }
+  .screen:has(.foot) .page {
+    padding-bottom: 120px;
+  }
+  .tabs,
+  .shell:has(.layer:not([inert]) .foot) .tabs {
+    top: 20px;
+    bottom: auto;
+    left: 16px;
+    grid-template-columns: 1fr;
+    grid-auto-rows: 54px;
+    width: 184px;
+    height: auto;
+    margin: 0;
+    transform: none;
+    visibility: visible;
+  }
+  .lens {
+    inset: 4px 4px auto;
+    width: auto;
+    height: 54px;
+    transform: translateY(calc(var(--i) * 100%));
+  }
+  .tabs button {
+    grid-auto-flow: column;
+    align-items: center;
+    justify-content: start;
+    gap: 13px;
+    padding: 0 20px;
+    font-size: 1rem;
+  }
+}
+@media (hover: hover) and (pointer: fine) {
+  a.row:hover,
+  button.row:hover:not(:disabled),
+  .record:hover {
+    background: var(--press);
+  }
+  .btn:hover:not(:disabled):not([data-kind='danger']) {
+    background: var(--primary-press);
+  }
+  .btn[data-kind='soft']:hover:not(:disabled) {
+    background: #f1e7db;
+  }
+}

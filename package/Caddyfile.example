@@ -1,0 +1,5 @@
+# 把域名换成自己的，放进 /etc/caddy/Caddyfile，再执行 systemctl reload caddy。
+# 域名要先解析到这台服务器，并放行 80 和 443 端口。证书由 Caddy 自动申请和续期。
+papervane.example.com {
+	reverse_proxy 127.0.0.1:8000
+}
