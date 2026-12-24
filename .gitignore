@@ -61,3 +61,7 @@ logs/
 /server/data/
 /data/
 !/server/src/store/schema.sql
+
+# 新网页
+/web/node_modules/
+/web/dist/

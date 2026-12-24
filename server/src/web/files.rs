@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use axum::{
     extract::State,
-    http::{Method, StatusCode, Uri, header},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
 
@@ -16,7 +16,7 @@ const POLICY: &str = "default-src 'self'; script-src 'self' https://telegram.org
     media-src 'self' https://video.twimg.com; object-src 'none'; base-uri 'none'; form-action 'self'; \
     frame-ancestors 'self' https://web.telegram.org";
 
-pub async fn serve(State(web): App, method: Method, uri: Uri) -> Response {
+pub async fn serve(State(web): App, method: Method, uri: Uri, headers: HeaderMap) -> Response {
     let missing = || Failure(StatusCode::NOT_FOUND, "没有这个地址".into()).into_response();
     let path = uri.path();
     let Some(directory) = &web.config.directory else { return missing() };
@@ -27,11 +27,30 @@ pub async fn serve(State(web): App, method: Method, uri: Uri) -> Response {
     // 页面内的地址都由首页处理，带扩展名的才是真正的文件。
     let page = relative.extension().is_none();
     let file = if page { PathBuf::from("index.html") } else { relative };
-    let Ok(body) = tokio::fs::read(directory.join(&file)).await else { return missing() };
+    // 构建时已经压好一份，直接发送，不占用运行时的内存和算力。
+    let accepts = headers.get(header::ACCEPT_ENCODING).and_then(|value| value.to_str().ok());
+    let mut packed = None;
+    if accepts.is_some_and(|value| value.contains("gzip")) {
+        let mut name = directory.join(&file).into_os_string();
+        name.push(".gz");
+        packed = tokio::fs::read(name).await.ok();
+    }
+    let compressed = packed.is_some();
+    let body = match packed {
+        Some(body) => body,
+        None => match tokio::fs::read(directory.join(&file)).await {
+            Ok(body) => body,
+            Err(_) => return missing(),
+        },
+    };
     // 打包工具给 assets 里的文件名加了内容指纹，可以永久缓存。
     let cache = if file.starts_with("assets") { "public, max-age=31536000, immutable" } else { "no-cache" };
     let mut response =
         ([(header::CONTENT_TYPE, mime(&file)), (header::CACHE_CONTROL, cache)], body).into_response();
+    response.headers_mut().insert(header::VARY, header::HeaderValue::from_static("accept-encoding"));
+    if compressed {
+        response.headers_mut().insert(header::CONTENT_ENCODING, header::HeaderValue::from_static("gzip"));
+    }
     if page {
         response
             .headers_mut()

@@ -13,7 +13,7 @@ use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Answer, App, Body, Failure, auth, auth::Caller, deliveries};
+use super::{Answer, App, Body, Failure, Web, auth, auth::Caller, deliveries};
 use crate::{
     clock::{self, Stamp},
     rules::{Kind, refuse_as},
@@ -52,12 +52,16 @@ pub async fn show(State(web): App, caller: Caller, Path(space): Path<String>) ->
     })
 }
 
+pub fn bot_url(web: &Web) -> String {
+    format!("https://t.me/{}", web.bot_username)
+}
+
 pub async fn ready(State(web): App) -> Answer {
     web.store.read(|db| Ok(db.query_row("SELECT 1", [], |_| Ok(()))?))?;
     Ok(Json(json!({"status": "ready", "service": "api", "checks": {"database": "ready"}})))
 }
 
-pub async fn system(State(_): App) -> Result<Json<Value>, Failure> {
+pub async fn system(State(web): App) -> Result<Json<Value>, Failure> {
     Ok(Json(json!({
         "service": "api",
         "status": "available",
@@ -65,8 +69,7 @@ pub async fn system(State(_): App) -> Result<Json<Value>, Failure> {
         "external_delivery": "available",
         "x_collector_provider": "fxtwitter",
         "x_credentials_required": false,
-        // 这一版还提供哪些附加功能。网页据此隐藏没有的入口。
-        "features": [],
+        "bot_url": bot_url(&web),
     })))
 }
 

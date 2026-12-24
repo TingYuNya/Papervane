@@ -1,0 +1,488 @@
+.entrance {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 12px;
+  min-height: 100%;
+  padding: calc(var(--sat) + 24px) 28px calc(var(--sab) + 24px);
+  text-align: center;
+}
+.entrance h1 {
+  margin-top: 18px;
+  font: 700 1.875rem/1.25 var(--round);
+}
+.entrance p {
+  max-width: 20em;
+  color: var(--ink-2);
+}
+.entrance-actions {
+  display: grid;
+  gap: 10px;
+  width: min(100%, 320px);
+  margin-top: 22px;
+}
+
+/* 首页 */
+.hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 152px;
+  padding: 18px 18px 18px 22px;
+  border-radius: 30px;
+  background: var(--egg);
+}
+.hero > div > p:first-child {
+  font-size: 0.9375rem;
+  color: #72592a;
+}
+.hero-count {
+  font-size: 3rem;
+  font-weight: 800;
+  line-height: 1.1;
+}
+.hero-count small {
+  margin-left: 5px;
+  font-size: 1.0625rem;
+  font-weight: 700;
+}
+.hero-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.hero-chips a {
+  display: grid;
+  place-items: center;
+  min-height: 44px;
+  margin-top: 8px;
+  padding: 0 15px;
+  border-radius: 22px;
+  background: var(--card);
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+.hero-chips a:active {
+  background: var(--press);
+}
+.routes {
+  display: grid;
+  gap: 12px;
+}
+.route {
+  position: relative;
+  border-radius: 26px;
+  background: var(--card);
+  box-shadow: 0 1px 0 rgb(90 74 66 / 0.04), 0 5px 16px rgb(180 140 100 / 0.07);
+}
+.route-link {
+  display: grid;
+  gap: 3px;
+  padding: 16px;
+  border-radius: inherit;
+  transition: background-color 0.16s;
+}
+.route-link:active {
+  background: var(--press);
+}
+.route > .switch {
+  position: absolute;
+  top: 17px;
+  right: 14px;
+}
+.route > .notice {
+  margin: 0 12px 12px;
+}
+.route-line {
+  display: flex;
+  align-items: center;
+  margin-bottom: 9px;
+}
+.route[data-off] .avatar {
+  opacity: 0.6;
+}
+.route-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  font-size: 1.0625rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.route-name .icon {
+  color: var(--ink-3);
+}
+.route-note {
+  font-size: 0.875rem;
+  color: var(--ink-2);
+}
+/* 小点一路走向频道，表示正在转发。 */
+.trail {
+  width: 48px;
+  height: 4px;
+  margin: 0 5px;
+  background: radial-gradient(circle, var(--dash) 1.7px, transparent 2px) 0 50% / 8px 4px repeat-x;
+}
+.trail[data-on] {
+  background-image: radial-gradient(circle, var(--peach-2) 1.9px, transparent 2.2px);
+  animation: walk 1.2s linear infinite;
+}
+@keyframes walk {
+  to {
+    background-position-x: 8px;
+  }
+}
+.route-line.big {
+  justify-content: center;
+}
+
+.steps-card {
+  display: grid;
+  gap: 18px;
+  padding: 22px 20px 20px;
+  border-radius: 30px;
+  background: var(--card);
+  box-shadow: 0 5px 16px rgb(180 140 100 / 0.07);
+}
+.steps-card h2 {
+  font: 700 1.3125rem/1.4 var(--round);
+}
+.steps-card li {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 56px;
+  color: var(--ink-2);
+}
+.steps-card li + li::before {
+  content: '';
+  position: absolute;
+  top: -8px;
+  left: 18px;
+  height: 16px;
+  border-left: 3px dotted var(--dash);
+}
+.steps-card li[data-state='now'] {
+  color: var(--ink);
+  font-weight: 700;
+}
+.step-mark {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--well);
+  font-size: 1.0625rem;
+  font-weight: 800;
+  transition: background-color 0.24s;
+}
+[data-state='now'] .step-mark {
+  background: var(--peach-2);
+}
+[data-state='done'] .step-mark {
+  background: var(--matcha);
+}
+
+/* 新建步骤 */
+.progress {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+}
+.progress::before {
+  content: '';
+  position: absolute;
+  top: 18px;
+  left: calc(100% / 6 + 26px);
+  right: calc(100% / 6 + 26px);
+  height: 4px;
+  background: radial-gradient(circle, var(--dash) 1.7px, transparent 2px) 0 50% / 9px 4px repeat-x;
+}
+.progress button {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  width: 100%;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.progress li[data-state='now'] button {
+  color: var(--ink);
+}
+.progress .step-mark {
+  box-shadow: 0 0 0 7px var(--paper);
+}
+.step {
+  display: grid;
+  gap: 18px;
+  padding-bottom: 24px;
+  animation: from-right 0.36s var(--ease-out);
+}
+.step[data-from='left'] {
+  animation-name: from-left;
+}
+@keyframes from-right {
+  from { opacity: 0; transform: translateX(36px); }
+}
+@keyframes from-left {
+  from { opacity: 0; transform: translateX(-36px); }
+}
+.step-title {
+  padding: 0 4px;
+  font: 700 1.625rem/1.35 var(--round);
+}
+.add-row {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  min-height: 76px;
+  padding: 13px 16px;
+  border: 2px dashed var(--dash);
+  border-radius: var(--r-card);
+  font-weight: 600;
+}
+.add-row span {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: var(--well);
+}
+.add-row:active {
+  background: var(--press);
+}
+
+.types {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  display: grid;
+  gap: 10px;
+}
+.types legend {
+  margin-bottom: 10px;
+}
+.types-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (min-width: 600px) and (max-width: 1023px) {
+  .types-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+.types-grid .option {
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 20px;
+}
+.block {
+  display: grid;
+  gap: 10px;
+}
+
+/* 记录 */
+.scope {
+  justify-self: start;
+  display: grid;
+  align-items: center;
+  min-height: 44px;
+  margin: -8px 0;
+}
+.day {
+  display: grid;
+  gap: 8px;
+}
+.day h2 {
+  padding: 0 4px;
+  font: 700 0.9375rem/1.4 var(--round);
+  color: var(--ink-2);
+}
+.record {
+  display: flex;
+  gap: 13px;
+  padding: 14px 16px;
+  transition: background-color 0.16s;
+}
+.record:active {
+  background: var(--press);
+}
+.record-text {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+.record-top {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.875rem;
+  color: var(--ink-2);
+}
+.record-from {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.record-body {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+/* 详情 */
+.headline {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  padding: 4px 0 2px;
+  text-align: center;
+}
+.headline h2 {
+  margin-top: 10px;
+  font: 700 1.5rem/1.35 var(--sans);
+  overflow-wrap: anywhere;
+}
+.headline p {
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.post {
+  display: grid;
+  gap: 14px;
+  padding: 18px;
+}
+.post-text {
+  font-size: 1.0625rem;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.review {
+  display: grid;
+  gap: 14px;
+  padding: 18px;
+}
+.review h2 {
+  font: 700 1.1875rem/1.4 var(--round);
+  text-align: center;
+}
+.pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 10px;
+}
+.thumbs {
+  display: grid;
+  gap: 6px;
+  overflow: hidden;
+  border-radius: 18px;
+}
+.thumbs:not([data-count='1']) {
+  grid-template-columns: 1fr 1fr;
+}
+.thumbs li {
+  position: relative;
+  display: grid;
+  place-items: center;
+  aspect-ratio: 4 / 3;
+  background: var(--mint);
+}
+.thumbs img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.bubbles {
+  display: grid;
+  gap: 8px;
+}
+.bubble {
+  display: grid;
+  gap: 10px;
+  padding: 10px;
+  border-radius: 22px 22px 22px 8px;
+  background: var(--card);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.bubble p {
+  padding: 2px 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.how {
+  display: grid;
+  gap: 4px;
+  counter-reset: how;
+}
+.how li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 46px;
+  counter-increment: how;
+}
+.how li::before {
+  content: counter(how);
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--peach);
+  font: 800 0.9375rem/1 var(--round);
+}
+.waiting {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-height: 40px;
+  color: var(--ink-2);
+}
+.profile {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 18px;
+}
+.profile h2 {
+  font: 700 1.25rem/1.35 var(--sans);
+  overflow-wrap: anywhere;
+}
+.profile p {
+  color: var(--ink-2);
+}
+.row.out {
+  display: block;
+  padding: 0;
+}
+.row.out .btn-in,
+.row.out .btn-in > .row {
+  display: flex;
+  text-align: left;
+}
+.colophon {
+  text-align: center;
+  font: 700 0.8125rem/1.4 var(--round);
+  color: var(--ink-2);
+}

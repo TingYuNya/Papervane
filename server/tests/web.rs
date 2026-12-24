@@ -48,7 +48,7 @@ impl Site {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (stop, stopped) = watch::channel(false);
         tokio::spawn(web::serve(web, listener, stopped));
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let http = reqwest::Client::builder().no_proxy().no_gzip().build().unwrap();
         Self { world, http, base, cookie: String::new(), space: String::new(), _stop: stop }
     }
 
@@ -342,6 +342,11 @@ async fn 网页文件只从指定目录提供() {
     assert!(page.headers.contains_key(header::CONTENT_SECURITY_POLICY));
     let script = site.send(Method::GET, "/assets/a.js", Value::Null).await;
     assert!(script.headers[header::CACHE_CONTROL].to_str().unwrap().contains("immutable"));
+    // 支持压缩的浏览器拿到预先压好的那份。
+    std::fs::write(directory.join("assets/a.js.gz"), "压缩").unwrap();
+    let request = site.http.get(format!("{}/assets/a.js", site.base)).header(header::ACCEPT_ENCODING, "gzip");
+    let packed = request.send().await.unwrap();
+    assert_eq!(packed.headers()[header::CONTENT_ENCODING], "gzip");
     for missing in ["/.env", "/assets/b.js", "/%2e%2e/a.js", "/api/v1/nope"] {
         assert_eq!(site.send(Method::GET, missing, Value::Null).await.status, 404, "{missing}");
     }

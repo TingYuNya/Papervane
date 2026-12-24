@@ -72,7 +72,7 @@ fn must_manage(db: &Connection, me: &Me, id: &str) -> Result<()> {
 }
 
 pub async fn connection(State(web): App, caller: Caller, Path(space): Path<String>) -> Answer {
-    web.view(&caller, &space, |_, _| Ok(json!({"bot_url": format!("https://t.me/{}", web.bot_username)})))
+    web.view(&caller, &space, |_, _| Ok(json!({"bot_url": workspace::bot_url(&web)})))
 }
 
 pub async fn all(State(web): App, caller: Caller, Path(space): Path<String>) -> Answer {
