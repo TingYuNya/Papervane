@@ -9,6 +9,7 @@ Papervane：把公开 X 账号的新帖转发到 Telegram 频道
 用法：papervane <命令>
   run      启动服务
   check    检查配置和机器人连接，不会发帖
+  import <文件>   搬入旧版导出的数据，要先停掉服务
   demo     离线演示全过程，不联网，也不碰真实账号
   demo web [网页目录]   在本机浏览器里试用网页，同样是假数据
   version  显示版本";
@@ -38,6 +39,10 @@ fn execute(command: &str) -> Result<ExitCode> {
             runtime.block_on(app::run(Config::load()?))?;
         }
         "check" => runtime.block_on(app::check(Config::load()?))?,
+        "import" => match std::env::args_os().nth(2) {
+            Some(file) => app::import(&Config::load()?, file.as_ref())?,
+            None => anyhow::bail!("请写上旧数据文件的位置"),
+        },
         "demo" if std::env::args().nth(2).as_deref() == Some("web") => {
             runtime.block_on(demo::browse(std::env::args_os().nth(3).map(Into::into)))?;
         }

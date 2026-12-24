@@ -65,3 +65,4 @@ logs/
 # 新网页
 /web/node_modules/
 /web/dist/
+/package/dist/

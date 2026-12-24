@@ -1,6 +1,6 @@
 //! 装配与运行：一个线程上同时跑采集、投递和机器人三个循环。
 
-use std::{fs::File, sync::Arc, time::Duration};
+use std::{fs::File, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use serde_json::json;
@@ -131,6 +131,20 @@ pub async fn check(config: Config) -> Result<()> {
 }
 
 /// 同一数据目录只允许一个进程，否则可能重复发帖。
+/// 搬入旧版数据。要在服务停着的时候做。
+pub fn import(config: &Config, old: &Path) -> Result<()> {
+    let _lock = lock(config)?;
+    let moved = Store::open(&config.data_dir.join("papervane.sqlite3"))?.import(old)?;
+    println!(
+        "搬好了：{} 条规则，{} 个账号，{} 个频道，{} 条记录。",
+        moved.rules, moved.sources, moved.channels, moved.deliveries
+    );
+    if moved.unsettled > 0 {
+        println!("有 {} 条当时正在发送，启动后会列为待核对，请到频道里看一眼。", moved.unsettled);
+    }
+    Ok(())
+}
+
 fn lock(config: &Config) -> Result<File> {
     std::fs::create_dir_all(&config.data_dir).context("无法创建数据目录")?;
     let file = File::create(config.data_dir.join("papervane.lock")).context("无法写入数据目录")?;
