@@ -167,7 +167,7 @@ impl PostSource for FakeSource {
                 None => query.start.is_none() || post.created_at >= query.start,
             };
             let posts = state.posts.iter().rev().filter(fresh).cloned().collect();
-            Ok(Page { posts, next: None, truncated: state.truncated })
+            Ok(Page { posts, truncated: state.truncated, ..Default::default() })
         })
     }
 }
@@ -366,6 +366,18 @@ impl World {
     pub fn fail_source(&self, failure: Option<SourceError>, truncated: bool) {
         let mut state = guard(&self.source.0);
         (state.failure, state.truncated) = (failure, truncated);
+    }
+
+    /// 模拟的 X，供测试接到别的来源组合里。
+    pub fn source(&self) -> Arc<FakeSource> {
+        self.source.clone()
+    }
+
+    /// 私聊里收到的、含有指定文字的消息。
+    pub fn private_messages(&self, containing: &str) -> Vec<String> {
+        let state = guard(&self.telegram.0);
+        let wanted = |call: &&Call| call.params["chat_id"] == USER && call.text().contains(containing);
+        state.calls.iter().filter(wanted).map(|call| call.text().to_owned()).collect()
     }
 
     /// 安排接下来几次频道发送的结果。

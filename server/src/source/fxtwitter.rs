@@ -4,13 +4,15 @@
 
 use std::collections::HashSet;
 
-use reqwest::Client;
+use reqwest::{Client, StatusCode, header::ACCEPT};
 use serde_json::Value;
 use url::Url;
 
 use super::{
     Article, Card, Link, Media, MediaKind, Page, Poll, PostSource, Query, RawPost, RefKind, SourceError,
-    XUser, content, http, id_number, valid_username,
+    XUser, content, http, id_number,
+    json::{array, clean, first, number_id, stamp, text, truthy},
+    valid_username,
 };
 use crate::{Fut, clock, clock::Stamp};
 
@@ -28,7 +30,36 @@ impl FxTwitter {
     }
 
     async fn json(&self, path: &str) -> Result<Value, SourceError> {
-        parse_payload(&http::get(&self.client, &format!("{}{path}", self.base)).await?)
+        let request = self.client.get(format!("{}{path}", self.base)).header(ACCEPT, "application/json");
+        let answer = http::fetch(request).await?;
+        match parse_payload(&answer.body) {
+            Err(SourceError::RateLimited(None)) => Err(SourceError::RateLimited(answer.retry_after)),
+            // 正文说得清就以正文为准。只有状态码时，404 和 403 可能来自中间的网关，不能算在账号头上。
+            Ok(_) | Err(SourceError::Invalid) if answer.status != StatusCode::OK => {
+                Err(match answer.status {
+                    StatusCode::TOO_MANY_REQUESTS => SourceError::RateLimited(answer.retry_after),
+                    _ => SourceError::Network,
+                })
+            }
+            result => result,
+        }
+    }
+
+    async fn profile(&self, username: &str) -> Result<XUser, SourceError> {
+        parse_user(&self.json(&format!("/2/profile/{username}")).await?, username)
+    }
+
+    /// 时间线说「没有这个账号」时再查一次资料。这个接口的时间线常把正常账号误报成不存在，资料则可靠得多。
+    async fn confirm_missing(&self, query: &Query) -> SourceError {
+        match self.profile(&query.username).await {
+            // 用户名换了主人，原来的账号确实找不到了。
+            Ok(user) if id_number(&query.user_id).is_some() && user.id != query.user_id => {
+                SourceError::NotFound
+            }
+            Ok(_) => SourceError::Network,
+            Err(error @ (SourceError::NotFound | SourceError::Denied)) => error,
+            Err(_) => SourceError::Network,
+        }
     }
 }
 
@@ -38,7 +69,13 @@ impl PostSource for FxTwitter {
             if !valid_username(username) {
                 return Err(SourceError::NotFound);
             }
-            parse_user(&self.json(&format!("/2/profile/{username}")).await?, username)
+            match self.profile(username).await {
+                // 换老接口再问一次，两边都说没有才算没有。
+                Err(SourceError::NotFound) => {
+                    parse_user(&self.json(&format!("/{username}")).await?, username)
+                }
+                result => result,
+            }
         })
     }
 
@@ -52,7 +89,11 @@ impl PostSource for FxTwitter {
                 path.push_str("&cursor=");
                 path.extend(url::form_urlencoded::byte_serialize(cursor.as_bytes()));
             }
-            parse_timeline(&self.json(&path).await?, query)
+            match self.json(&path).await {
+                Ok(payload) => parse_timeline(&payload, query),
+                Err(SourceError::NotFound) => Err(self.confirm_missing(query).await),
+                Err(error) => Err(error),
+            }
         })
     }
 }
@@ -608,7 +649,7 @@ fn article_media(entity: &Value) -> Value {
 }
 
 /// 选码率最高的 MP4。原生 GIF 排在任何 MP4 之后，流媒体清单不能直接发送。
-fn playable(entry: &Value, direct: Option<&Url>, allow_gif: bool) -> Option<Url> {
+pub(super) fn playable(entry: &Value, direct: Option<&Url>, allow_gif: bool) -> Option<Url> {
     let rank = |url: &Url, item: &Value| -> Option<i64> {
         let mime = text(first(item, &["content_type", "mime_type"])).to_lowercase();
         let container = text(&item["container"]).to_lowercase();
@@ -680,59 +721,9 @@ fn is_gif_url(url: &Url) -> bool {
                 .any(|(k, v)| k.eq_ignore_ascii_case("format") && v.eq_ignore_ascii_case("gif")))
 }
 
-// ---- 取值小工具 ----
-
-fn text(value: &Value) -> &str {
-    value.as_str().unwrap_or_default()
-}
-
-fn clean(value: &Value) -> String {
-    text(value).replace('\0', "")
-}
-
-fn array(value: &Value) -> &[Value] {
-    value.as_array().map_or(&[], Vec::as_slice)
-}
-
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(flag) => *flag,
-        Value::Number(number) => number.as_f64() != Some(0.0),
-        Value::String(text) => !text.is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        Value::Object(fields) => !fields.is_empty(),
-    }
-}
-
-/// 第一个有内容的字段。都没有时返回空值。
-fn first<'a>(value: &'a Value, keys: &[&str]) -> &'a Value {
-    keys.iter().map(|key| &value[key]).find(|v| truthy(v)).unwrap_or(&Value::Null)
-}
-
-fn number_id(value: &Value) -> Option<String> {
-    let id = match value {
-        Value::String(text) => text.trim().to_owned(),
-        Value::Number(number) => number.as_u64()?.to_string(),
-        _ => return None,
-    };
-    id_number(&id).map(|_| id)
-}
-
 fn actor_name(actor: &Value) -> Option<String> {
     let name = if actor.is_object() { first(actor, &["screen_name", "username"]) } else { actor };
     Some(text(name).trim()).filter(|name| valid_username(name)).map(str::to_owned)
-}
-
-fn stamp(value: &Value) -> Option<Stamp> {
-    match value {
-        Value::Number(number) => {
-            let seconds = number.as_f64().filter(|v| (0.0..=4_102_444_800.0).contains(v))?;
-            Stamp::from_timestamp(seconds as i64, 0)
-        }
-        Value::String(text) => clock::parse_foreign(text),
-        _ => None,
-    }
 }
 
 fn created_at(item: &Value) -> Option<Stamp> {

@@ -24,8 +24,9 @@
 | --- | --- |
 | `config` `clock` `logging` | 配置、时间、日志。日志不含正文、网址和令牌 |
 | `store` | 单个数据文件，兼作发送队列。表结构与旧版同名同列，`import` 负责搬入旧版数据 |
-| `source` | 读取 X 公开内容，整理成可转发的正文 |
+| `source` | 读取 X 公开内容，出错时换备用来源，整理成可转发的正文 |
 | `collector` | 定时采集、补漏、去重，按规则排队 |
+| `alerts` | 读取 X 持续出错时私聊提醒管理员 |
 | `rules` | 帖子筛选、3 条线路名额 |
 | `delivery` | 排版、附件、发送间隔、投递与回执 |
 | `telegram` | 机器人接口，分清「没发出」「被拒收」「结果不明」 |
@@ -50,6 +51,28 @@
 
 要开网页，再填 `TELEGRAM_WEB_APP_URL`（用户打开的 https 网址）。程序只在本机 `API_HOST`:`API_PORT` 监听，默认 `127.0.0.1:8000`，由反向代理转发。`PAPERVANE_WEB_DIR` 填网页文件目录，不填则只提供接口。
 
+### 备用来源（可选）
+
+默认只用免费的 FxTwitter。它出错时，按下面的次序换用填好的备用来源，都不填就和原来一样。
+
+| 次序 | 变量 | 说明 |
+| --- | --- | --- |
+| 1 | 无需填写 | FxTwitter，免费 |
+| 2 | `X_API_BEARER_TOKEN` | X 官方接口，**按读到的条数计费**，只在 FxTwitter 出错时使用 |
+| 3 | `X_RSS_URL_TEMPLATE` | 自建的 RSSHub、Nitter 或 XCancel 网址，用户名处写 `{username}`。多个用空格隔开，最多 4 个 |
+
+- 官方接口读得完整，会推进读取位置。RSS 只有近期内容，可能漏掉回复，所以只先把帖子送出去，等前两个来源恢复后再补齐，不会重复发送。
+- 公共的 nitter.net 和 xcancel.com 已停止服务，RSS 需要自己搭建。
+- `X_COLLECTOR_PROVIDER` 填 `fxtwitter` 时忽略备用来源。
+- 时间线说「没有这个账号」时会再查账号资料。资料还在就当作接口故障，很快重试，反复查不到才提示账号可能已改名或注销。
+
+### 故障提醒
+
+读取 X 持续出错约 15 分钟以上，机器人会私聊提醒运营者，恢复后再说一声。密钥失效会在当轮提醒。两次提醒至少隔 30 分钟。
+
+- `OPERATIONAL_ALERTS_RECIPIENT_IDS`：改为提醒这些人，填 Telegram 数字编号，用英文逗号隔开。每个人都要先给机器人发过 `/start`。
+- `OPERATIONAL_ALERTS_ENABLED` 填 `false` 关闭提醒。
+
 ## 检查
 
 ```
@@ -64,8 +87,8 @@ cargo test --test live_x -- --ignored   # 联网只读，核对 X 公开接口�
 - 连不上 Telegram 且确定没发出时，会等待后重试，旧版直接跳过。发送前准备超时也一样。
 - 遇到无法正常呈现的帖子，发文字和原帖链接，不再截图。
 - 网页接口沿用旧版的路径和字段。目前包含登录、空间、概览、频道、X 账号、规则、效果预览和转发记录。
-- 暂不含：浏览器扫码登录、备用 RSS 与 X 付费接口、试发、团队邀请与开通码、管理员私钥、平台管理与告警、个人数据删除、定期巡检频道权限。
+- 暂不含：浏览器扫码登录、X 实时推送流、试发、团队邀请与开通码、管理员私钥、平台管理与完整的运营告警、个人数据删除、定期巡检频道权限。
 
 ## 来源
 
-行为依据本仓库的 Python 实现移植。公开内容由 [FxEmbed](https://github.com/FxEmbed/FxEmbed) 的公共接口提供。
+行为依据本仓库的 Python 实现移植。多来源回退与故障提醒的思路参考了 [V Push](https://github.com/icekale/vpush)（MIT）和 [RSS to Telegram Bot](https://github.com/Rongronggg9/RSS-to-Telegram-Bot)（AGPL-3.0），没有使用它们的代码。公开内容由 [FxEmbed](https://github.com/FxEmbed/FxEmbed) 的公共接口提供。

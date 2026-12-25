@@ -1,8 +1,15 @@
-//! 读取 X 公开内容。`fxtwitter` 负责取数据，`content` 负责整理成可转发的正文。
+//! 读取 X 公开内容。
+//!
+//! `fxtwitter`、`xapi`、`rss` 各负责一种来源，`chain` 决定先用谁、出错时换谁，
+//! `content` 把取回的帖子整理成可转发的正文。
 
+pub mod chain;
 pub mod content;
 pub mod fxtwitter;
 mod http;
+mod json;
+pub mod rss;
+pub mod xapi;
 
 use crate::{Fut, clock::Stamp};
 
@@ -141,14 +148,21 @@ pub struct Page {
     pub next: Option<String>,
     /// 来源没给完，也没给续读凭据。中间可能缺帖。
     pub truncated: bool,
+    /// 来自只有近期内容的备用来源。帖子照发，但不能据此认定没有遗漏。
+    pub partial: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceError {
+    /// 反复核对后仍查不到这个账号。单次误报不算。
     NotFound,
+    /// 账号受保护或已被停用。
     Denied,
+    /// 来源拒绝我们访问：密钥无效、权限不足或余额用完。与账号无关。
+    Unauthorized,
     /// 附带来源要求等待的秒数。
     RateLimited(Option<i64>),
+    /// 连不上，或来源自己出了故障。
     Network,
     Invalid,
 }
@@ -162,6 +176,11 @@ pub trait PostSource: Send + Sync {
 pub fn id_number(value: &str) -> Option<u128> {
     let valid = (1..=32).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit());
     if valid { value.parse().ok() } else { None }
+}
+
+/// 只从 RSS 认得的账号没有数字编号，先用「rss:用户名」代替。
+pub fn feed_identity(id: &str) -> bool {
+    id.starts_with("rss:")
 }
 
 pub fn valid_username(value: &str) -> bool {

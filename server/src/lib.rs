@@ -9,6 +9,7 @@
 //!   web（网页接口，可关闭）↗
 //! ```
 
+pub mod alerts;
 pub mod app;
 pub mod bot;
 pub mod clock;

@@ -10,6 +10,8 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::source::rss::check_template;
+
 /// 机器人令牌。打印时只显示占位符，避免误入日志。
 #[derive(Clone)]
 pub struct Secret(String);
@@ -64,6 +66,12 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub join_gate: Option<JoinGate>,
     pub x_api_base: String,
+    /// X 官方接口密钥。填了才启用，按量计费。
+    pub x_api_token: Option<Secret>,
+    /// 自建 RSS 的网址模板，按次序备用。
+    pub x_feeds: Vec<Secret>,
+    /// 读取故障时提醒谁。空表示不提醒。
+    pub alert_recipients: Vec<i64>,
     pub poll_interval: Duration,
     pub poll_gap: Duration,
     pub max_attempts: i64,
@@ -118,6 +126,20 @@ impl Config {
             "FXTWITTER_API_BASE_URL 必须是 https 网址，且不能带账号或参数"
         );
 
+        // 旧配置里写明只用 FxTwitter 的，尊重原来的选择。
+        let only_default = get("X_COLLECTOR_PROVIDER").is_some_and(|v| v.eq_ignore_ascii_case("fxtwitter"));
+        let x_api_token = get("X_API_BEARER_TOKEN").filter(|_| !only_default);
+        ensure!(
+            x_api_token.as_ref().is_none_or(|token| token.bytes().all(|b| b.is_ascii_graphic())),
+            "X_API_BEARER_TOKEN 格式不对，请从 X 开发者后台重新复制"
+        );
+        let feeds = get("X_RSS_URL_TEMPLATE").filter(|_| !only_default).unwrap_or_default();
+        let feeds: Vec<&str> = feeds.split_whitespace().collect();
+        ensure!(
+            feeds.len() <= 4 && feeds.iter().all(|feed| check_template(feed).is_some()),
+            "X_RSS_URL_TEMPLATE 需是带 {{username}} 的网址，多个用空格隔开，最多 4 个"
+        );
+
         let gap = match get("X_POLL_SOURCE_DELAY_SECONDS") {
             Some(raw) => raw.parse::<f64>().ok().filter(|v| (0.0..=60.0).contains(v)),
             None => Some(0.5),
@@ -131,6 +153,9 @@ impl Config {
             data_dir: get("PAPERVANE_DATA_DIR").unwrap_or_else(|| "data".into()).into(),
             join_gate: join_gate(&get)?,
             x_api_base,
+            x_api_token: x_api_token.map(Secret::new),
+            x_feeds: feeds.into_iter().map(Secret::new).collect(),
+            alert_recipients: alert_recipients(&get, owner_id)?,
             poll_interval: Duration::from_secs(number("X_POLL_INTERVAL_SECONDS", 60, 15, 3600)?),
             poll_gap: Duration::from_secs_f64(gap),
             max_attempts: number("DELIVERY_WORKER_MAX_ATTEMPTS", 5, 1, 20)? as i64,
@@ -140,6 +165,18 @@ impl Config {
             download_timeout: Duration::from_secs(number("MEDIA_DOWNLOAD_TIMEOUT_SECONDS", 60, 5, 170)?),
         })
     }
+}
+
+/// 默认提醒运营者。填了收件人就只发给他们。
+fn alert_recipients(get: &impl Fn(&str) -> Option<String>, owner_id: i64) -> Result<Vec<i64>> {
+    let switch = get("OPERATIONAL_ALERTS_ENABLED").unwrap_or_default().to_lowercase();
+    if matches!(switch.as_str(), "false" | "0" | "no" | "off") {
+        return Ok(Vec::new());
+    }
+    let Some(raw) = get("OPERATIONAL_ALERTS_RECIPIENT_IDS") else { return Ok(vec![owner_id]) };
+    let ids: Option<Vec<i64>> =
+        raw.split(',').map(|id| id.trim().parse().ok().filter(|id| *id > 0)).collect();
+    ids.context("OPERATIONAL_ALERTS_RECIPIENT_IDS 需填 Telegram 数字编号，多个用英文逗号隔开")
 }
 
 fn web(
@@ -244,6 +281,38 @@ mod tests {
         }
         let gate = [("TELEGRAM_REQUIRED_CHANNEL_ID", "-1001"), ("TELEGRAM_REQUIRED_GROUP_ID", "-1002")];
         assert!(load(&gate).unwrap().join_gate.is_some());
+    }
+
+    #[test]
+    fn 备用来源和提醒不填就保持原样() {
+        let config = load(&[]).unwrap();
+        assert!(config.x_api_token.is_none() && config.x_feeds.is_empty());
+        assert_eq!(config.alert_recipients, [42]);
+
+        let backup = [
+            ("X_API_BEARER_TOKEN", "abcdef%3D"),
+            (
+                "X_RSS_URL_TEMPLATE",
+                "http://127.0.0.1:1200/twitter/user/{username} https://a.example/{username}/rss",
+            ),
+        ];
+        let config = load(&backup).unwrap();
+        assert_eq!((config.x_api_token.is_some(), config.x_feeds.len()), (true, 2));
+        assert!(!format!("{config:?}").contains("abcdef") && !format!("{config:?}").contains("1200"));
+
+        let fixed = load(&[backup[0], backup[1], ("X_COLLECTOR_PROVIDER", "fxtwitter")]).unwrap();
+        assert!(fixed.x_api_token.is_none() && fixed.x_feeds.is_empty());
+
+        assert!(load(&[("OPERATIONAL_ALERTS_ENABLED", "false")]).unwrap().alert_recipients.is_empty());
+        let named = load(&[("OPERATIONAL_ALERTS_RECIPIENT_IDS", "7, 8")]).unwrap();
+        assert_eq!(named.alert_recipients, [7, 8]);
+        for bad in [
+            ("X_RSS_URL_TEMPLATE", "https://a.example/rss"),
+            ("X_API_BEARER_TOKEN", "有 空格"),
+            ("OPERATIONAL_ALERTS_RECIPIENT_IDS", "小林"),
+        ] {
+            assert!(load(&[bad]).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

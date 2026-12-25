@@ -20,6 +20,8 @@ regex-lite = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "gzip", "stream", "multipart"] }
 # 登录验签用。rustls 本来就带着它，不额外增加体积。
 ring = "0.17"
+# 读 RSS 用。纯 Rust，默认拒绝 DTD，避免恶意实体。
+roxmltree = { version = "0.21", default-features = false, features = ["std"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

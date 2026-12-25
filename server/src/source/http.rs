@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use reqwest::{Client, StatusCode, header, redirect::Policy};
+use reqwest::{Client, RequestBuilder, StatusCode, header, redirect::Policy};
 
 use super::SourceError;
 use crate::clock;
@@ -20,17 +20,18 @@ pub fn client() -> reqwest::Result<Client> {
         .build()
 }
 
-pub async fn get(client: &Client, url: &str) -> Result<Vec<u8>, SourceError> {
+pub struct Answer {
+    pub status: StatusCode,
+    /// 对方要求等待的秒数。
+    pub retry_after: Option<i64>,
+    pub body: Vec<u8>,
+}
+
+/// 状态码的含义各家不同，由调用方判断。出错时不记录原文，网址里可能有密钥。
+pub async fn fetch(request: RequestBuilder) -> Result<Answer, SourceError> {
     let network = |_| SourceError::Network;
-    let mut response =
-        client.get(url).header(header::ACCEPT, "application/json").send().await.map_err(network)?;
-    match response.status() {
-        StatusCode::OK => {}
-        StatusCode::NOT_FOUND => return Err(SourceError::NotFound),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(SourceError::Denied),
-        StatusCode::TOO_MANY_REQUESTS => return Err(SourceError::RateLimited(retry_after(&response))),
-        _ => return Err(SourceError::Network),
-    }
+    let mut response = request.send().await.map_err(network)?;
+    let (status, retry_after) = (response.status(), retry_after(&response));
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(network)? {
         if body.len() + chunk.len() > MAX_BYTES {
@@ -38,14 +39,16 @@ pub async fn get(client: &Client, url: &str) -> Result<Vec<u8>, SourceError> {
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(body)
+    Ok(Answer { status, retry_after, body })
 }
 
 fn retry_after(response: &reqwest::Response) -> Option<i64> {
-    let raw = response.headers().get(header::RETRY_AFTER)?.to_str().ok()?;
-    let seconds = match raw.trim().parse::<i64>() {
-        Ok(seconds) => seconds,
-        Err(_) => (clock::parse_foreign(raw)? - clock::now()).num_seconds(),
-    };
-    (1..=86_400).contains(&seconds).then_some(seconds)
+    let header = |name: &str| response.headers().get(name)?.to_str().ok().map(str::trim);
+    let wait = header(header::RETRY_AFTER.as_str()).and_then(|raw| match raw.parse::<i64>() {
+        Ok(seconds) => Some(seconds),
+        Err(_) => Some((clock::parse_foreign(raw)? - clock::now()).num_seconds()),
+    });
+    // X 官方接口用另一个字段给出解除限制的时刻。
+    let reset = || Some(header("x-rate-limit-reset")?.parse::<i64>().ok()? - clock::now().timestamp());
+    wait.or_else(reset).filter(|seconds| (1..=86_400).contains(seconds))
 }

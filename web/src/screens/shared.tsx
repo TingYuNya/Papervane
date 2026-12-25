@@ -27,6 +27,12 @@ export function sourceTrouble(source: Source): string {
       return '正在补读旧帖'
     case 'rate_limited':
       return '读取过于频繁，稍后继续'
+    case 'backup_source':
+      return '正用备用来源，可能有遗漏'
+    case 'account_missing':
+      return '查不到这个账号，可能已改名'
+    case 'account_denied':
+      return '账号受保护或已停用'
     default:
       return '暂时读不到，会自动重试'
   }

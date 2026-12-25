@@ -1,7 +1,7 @@
 //! 联网核对 X 公开接口的返回格式。只读，默认不跑：
 //! `cargo test --test live_x -- --ignored`
 
-use papervane::source::{PostSource, Query, content, fxtwitter::FxTwitter};
+use papervane::source::{PostSource, Query, SourceError, content, fxtwitter::FxTwitter};
 
 #[tokio::test]
 #[ignore = "需要联网"]
@@ -35,4 +35,26 @@ async fn 公开接口仍能读懂() {
     }
     println!("共 {posts} 条，附件 {media} 个");
     assert!(posts > 0 && media > 0);
+}
+
+#[tokio::test]
+#[ignore = "需要联网"]
+async fn 真实账号不会被误判为不存在() {
+    papervane::install_tls();
+    let source = FxTwitter::new("https://api.fxtwitter.com").unwrap();
+    for name in ["github", "BBCWorld", "Reuters", "NASA"] {
+        let user = source.lookup(name).await.unwrap();
+        let query = Query {
+            user_id: user.id,
+            username: user.username,
+            since_id: None,
+            start: Some(papervane::clock::now() - chrono::Duration::days(3)),
+            cursor: None,
+        };
+        let result = source.timeline(&query).await;
+        println!("{name}：{:?}", result.as_ref().map(|page| page.posts.len()));
+        assert_ne!(result.err(), Some(SourceError::NotFound), "{name}");
+    }
+    let nobody = source.lookup("zzq_nobody_93x").await;
+    assert_eq!(nobody.unwrap_err(), SourceError::NotFound);
 }

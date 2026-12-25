@@ -7,12 +7,18 @@ use serde_json::json;
 use tokio::sync::watch;
 
 use crate::{
+    alerts::Alerts,
     bot::{self, Bot, Identity},
     clock,
     collector::Collector,
     config::Config,
     delivery::{MediaCache, Settings, Worker},
-    source::fxtwitter::FxTwitter,
+    source::{
+        chain::{Backend, SourceChain},
+        fxtwitter::FxTwitter,
+        rss::Rss,
+        xapi::{self, XApi},
+    },
     store::{Pulse, Store, grant_owner},
     telegram::{BotApi, Telegram, TelegramError},
     web::{self, Lookups, Web},
@@ -41,7 +47,9 @@ pub async fn run(config: Config) -> Result<()> {
     let Some(me) = connect(telegram.as_ref(), &mut stop).await? else { return Ok(()) };
     log::info!("已连接机器人 @{}", me.username);
 
-    let source = Arc::new(FxTwitter::new(&config.x_api_base)?);
+    let source = Arc::new(sources(&config)?);
+    log::info!("读取 X 的来源：{}", source.names().join(" → "));
+    let alerts = Alerts::new(source.clone(), telegram.clone(), config.alert_recipients.clone());
     let media = MediaCache::new(
         config.data_dir.join("media"),
         config.cache_ttl,
@@ -82,13 +90,38 @@ pub async fn run(config: Config) -> Result<()> {
         }
     };
 
-    serve(&store, &collector, &worker, &bot, config.poll_interval, stop).await;
+    let alerts = (!config.alert_recipients.is_empty()).then_some(alerts);
+    serve(&store, &collector, &worker, &bot, alerts, config.poll_interval, stop).await;
     if let Some(web) = web {
         // 浏览器可能一直占着连接，最多等 5 秒。
         let _ = tokio::time::timeout(Duration::from_secs(5), web).await;
     }
     log::info!("已停止");
     Ok(())
+}
+
+/// 按次序排好来源：免费的 FxTwitter 在前，其余填了才有。
+fn sources(config: &Config) -> Result<SourceChain> {
+    let mut backends = vec![Backend {
+        name: "FxTwitter".into(),
+        source: Arc::new(FxTwitter::new(&config.x_api_base)?),
+        authoritative: true,
+    }];
+    if let Some(token) = &config.x_api_token {
+        backends.push(Backend {
+            name: "X 官方接口（按量计费）".into(),
+            source: Arc::new(XApi::new(token.clone(), xapi::BASE)?),
+            authoritative: true,
+        });
+    }
+    for (index, feed) in config.x_feeds.iter().enumerate() {
+        backends.push(Backend {
+            name: format!("备用 RSS {}", index + 1),
+            source: Arc::new(Rss::new(feed.clone())?),
+            authoritative: false,
+        });
+    }
+    Ok(SourceChain::new(backends))
 }
 
 /// 聊天框左下角的按钮：开了网页就打开网页，否则列出命令。
@@ -106,6 +139,7 @@ pub async fn serve(
     collector: &Collector,
     worker: &Worker,
     bot: &Bot,
+    alerts: Option<Alerts>,
     interval: Duration,
     stop: Stop,
 ) {
@@ -113,7 +147,7 @@ pub async fn serve(
     let interruptible = async {
         tokio::select! {
             _ = interrupted.wait_for(|stop| *stop) => {}
-            () = collect_loop(collector, store, interval) => {}
+            () = collect_loop(collector, store, alerts, interval) => {}
             () = bot_loop(bot) => {}
         }
     };
@@ -122,15 +156,18 @@ pub async fn serve(
 
 /// 只检查配置和连接，不采集也不发帖。
 pub async fn check(config: Config) -> Result<()> {
+    let sources = sources(&config)?;
     let telegram = BotApi::new(config.bot_token)?;
     match bot::identify(&telegram).await {
-        Ok(me) => println!("配置正确，机器人是 @{}", me.username),
+        Ok(me) => {
+            println!("配置正确，机器人是 @{}", me.username);
+            println!("读取 X 的来源：{}", sources.names().join(" → "));
+        }
         Err(error) => bail!(explain(error)),
     }
     Ok(())
 }
 
-/// 同一数据目录只允许一个进程，否则可能重复发帖。
 /// 搬入旧版数据。要在服务停着的时候做。
 pub fn import(config: &Config, old: &Path) -> Result<()> {
     let _lock = lock(config)?;
@@ -145,6 +182,7 @@ pub fn import(config: &Config, old: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 同一数据目录只允许一个进程，否则可能重复发帖。
 fn lock(config: &Config) -> Result<File> {
     std::fs::create_dir_all(&config.data_dir).context("无法创建数据目录")?;
     let file = File::create(config.data_dir.join("papervane.lock")).context("无法写入数据目录")?;
@@ -201,11 +239,14 @@ async fn connect(telegram: &dyn Telegram, stop: &mut Stop) -> Result<Option<Iden
     }
 }
 
-async fn collect_loop(collector: &Collector, store: &Store, interval: Duration) {
+async fn collect_loop(collector: &Collector, store: &Store, mut alerts: Option<Alerts>, interval: Duration) {
     loop {
         match collector.run_once().await {
             Ok(_) => Pulse::beat(&store.pulse.collector),
             Err(_) => log::error!("本轮采集没有完成，请检查数据文件和磁盘空间"),
+        }
+        if let Some(alerts) = &mut alerts {
+            alerts.check(collector).await;
         }
         tokio::time::sleep(interval).await;
     }

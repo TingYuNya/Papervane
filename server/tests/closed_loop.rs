@@ -360,6 +360,7 @@ async fn 三个循环一起运行且停机时发完手头这条() {
         &world.collector,
         &world.worker,
         &world.bot,
+        None,
         Duration::from_millis(50),
         signal,
     );
