@@ -29,6 +29,8 @@ pub struct Backend {
 #[derive(Default)]
 struct Health {
     failures: u32,
+    /// 时间线和账号资料是不同的请求，后者成功不能清除前者的故障。
+    timeline_failed: bool,
     since: Option<Instant>,
     latest: Option<Instant>,
     /// 密钥或余额问题，等再久也不会自己好。
@@ -42,6 +44,8 @@ struct Miss {
     since: Instant,
     latest: Instant,
     rest_until: Instant,
+    /// 明确拒绝后，只有原来源再次读到这个账号，才能解除限制。
+    denied: bool,
     /// 期间由哪个来源代读。
     covered_by: Option<usize>,
 }
@@ -50,6 +54,14 @@ struct Miss {
 struct State {
     health: Vec<Health>,
     misses: HashMap<(usize, String), Miss>,
+}
+
+impl State {
+    fn prune(&mut self, now: Instant) {
+        self.misses.retain(|(index, _), miss| {
+            now - miss.latest <= STALE || self.health[*index].rest_until.is_some_and(|until| until > now)
+        });
+    }
 }
 
 /// 需要让管理员知道的来源状况。
@@ -80,6 +92,44 @@ impl SourceChain {
         self.backends.iter().map(|backend| backend.name.as_str()).collect()
     }
 
+    /// 仅汇总既有请求的结果，不为状态页额外请求来源或展示账号、地址。
+    pub fn health_summary(&self) -> Vec<String> {
+        let (state, now) = (self.state(), Instant::now());
+        self.backends
+            .iter()
+            .zip(&state.health)
+            .map(|(backend, health)| {
+                let status = if health.locked_out {
+                    "拒绝访问，请检查密钥、权限或余额"
+                } else if health.rest_until.is_some_and(|until| until > now) {
+                    "已限流，等待重试"
+                } else if health.latest.is_none() {
+                    "尚未读取"
+                } else if health.latest.is_some_and(|last| now - last > STALE) {
+                    "近期未读取"
+                } else if health.failures == 0 {
+                    "正常"
+                } else if health.down(now) {
+                    "持续故障"
+                } else {
+                    "读取失败，等待重试"
+                };
+                format!("{} · {status}", backend.name)
+            })
+            .collect()
+    }
+
+    pub(crate) fn recovered(&self, name: &str) -> bool {
+        self.backends
+            .iter()
+            .zip(&self.state().health)
+            .any(|(backend, health)| backend.name == name && health.latest.is_some() && health.failures == 0)
+    }
+
+    pub(crate) fn waiting_for_primary(&self, username: &str) -> bool {
+        self.state().misses.contains_key(&(0, username.to_owned()))
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -88,13 +138,33 @@ impl SourceChain {
         self.backends.len() > 1
     }
 
+    /// 别的账号触发的来源限流，不代表已经有权通过其他来源读取这个账号。
+    fn required_source(&self, username: &str) -> Result<Option<usize>, SourceError> {
+        if !self.has_backup() {
+            return Ok(None);
+        }
+        let (mut state, now) = (self.state(), Instant::now());
+        for index in 0..self.backends.len() {
+            if let Some(miss) = state.misses.get_mut(&(index, username.to_owned()))
+                && miss.denied
+            {
+                miss.latest = now;
+                if state.health[index].remaining(now).is_some() {
+                    return Err(SourceError::Denied);
+                }
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
     /// 眼下可以用的来源。全在休息时仍试一次主来源，除非它明确要求等待。
     fn candidates(&self, username: &str) -> Result<Vec<usize>, SourceError> {
         if !self.has_backup() {
             return Ok(vec![0]);
         }
         let (state, now) = (self.state(), Instant::now());
-        let waiting = |index: usize| state.health[index].rest_until.filter(|until| *until > now);
+        let waiting = |index: usize| state.health[index].remaining(now);
         let ready: Vec<usize> = (0..self.backends.len())
             .filter(|index| waiting(*index).is_none())
             .filter(|index| {
@@ -104,18 +174,26 @@ impl SourceChain {
         match (ready.is_empty(), waiting(0)) {
             (false, _) => Ok(ready),
             (true, None) => Ok(vec![0]),
-            (true, Some(until)) => Err(SourceError::RateLimited(Some((until - now).as_secs().max(1) as i64))),
+            (true, Some(seconds)) => Err(SourceError::RateLimited(Some(seconds))),
         }
     }
 
     fn succeeded(&self, index: usize, username: Option<&str>) {
         let mut state = self.state();
-        state.health[index] = Health::default();
+        if username.is_none() && state.health[index].timeline_failed {
+            return;
+        }
+        let now = Instant::now();
+        // 已在途的其他请求成功，也不能提前解除服务刚给出的限流。
+        if state.health[index].remaining(now).is_none() {
+            state.health[index] = Health { latest: Some(now), ..Default::default() };
+        }
         let Some(username) = username else { return };
         state.misses.remove(&(index, username.to_owned()));
         for earlier in 0..index {
             if let Some(miss) = state.misses.get_mut(&(earlier, username.to_owned())) {
                 miss.covered_by = Some(index);
+                miss.latest = now;
             }
         }
     }
@@ -129,32 +207,45 @@ impl SourceChain {
                 *health = Health::default();
             }
             health.failures += 1;
+            health.timeline_failed |= username.is_some();
             health.since.get_or_insert(now);
             health.latest = Some(now);
             health.locked_out = *error == SourceError::Unauthorized;
             let rest = match error {
                 SourceError::Unauthorized => Some(MAX_REST),
-                SourceError::RateLimited(after) => Some(after.map_or(60, |s| s as u64).min(MAX_REST)),
+                SourceError::RateLimited(after) => Some(after.unwrap_or(60).clamp(1, 86_400) as u64),
                 _ => None,
             };
-            health.rest_until = rest.map(|seconds| now + Duration::from_secs(seconds));
+            health.rest_until = health
+                .rest_until
+                .filter(|until| *until > now)
+                .max(rest.map(|seconds| now + Duration::from_secs(seconds)));
         }
         let Some(username) = username.filter(|_| self.has_backup()) else { return };
-        state.misses.retain(|_, miss| now - miss.latest <= STALE);
+        state.prune(now);
+        // 曾成功代读不代表这轮还读得到。只在后续来源确实成功时恢复代读标记。
+        if let Some(primary) = state.misses.get_mut(&(0, username.to_owned())) {
+            primary.covered_by = None;
+        }
         let miss = state.misses.entry((index, username.to_owned())).or_insert(Miss {
             strikes: 0,
             since: now,
             latest: now,
             rest_until: now,
+            denied: false,
             covered_by: None,
         });
+        miss.latest = now;
+        if *error == SourceError::Denied {
+            miss.denied = true;
+            return;
+        }
         // 第一次失败下轮照常再试，之后越隔越久。
         let rest = match miss.strikes {
             0 => 0,
             strikes => (30 << strikes.min(5)).min(MAX_REST),
         };
         miss.strikes += 1;
-        miss.latest = now;
         miss.rest_until = now + Duration::from_secs(rest);
     }
 
@@ -169,16 +260,14 @@ impl SourceChain {
     }
 
     pub fn faults(&self) -> Vec<Fault> {
-        let (state, now) = (self.state(), Instant::now());
+        let (mut state, now) = (self.state(), Instant::now());
+        state.prune(now);
         let mut faults = Vec::new();
         for (backend, health) in self.backends.iter().zip(&state.health) {
             let backend = backend.name.clone();
             if health.locked_out {
                 faults.push(Fault::LockedOut { backend });
-            } else if health.failures >= 4
-                && health.since.is_some_and(|since| now - since >= OUTAGE)
-                && health.latest.is_some_and(|latest| now - latest <= STALE)
-            {
+            } else if health.down(now) {
                 faults.push(Fault::Down { backend });
             }
         }
@@ -196,10 +285,21 @@ impl SourceChain {
     }
 
     /// 从上次那个来源接着翻页。续读凭据只有原来源认得，中途失败就让采集员从头换来源重读。
-    async fn resume(&self, query: &Query, cursor: &str) -> Result<Page, SourceError> {
+    async fn resume(
+        &self,
+        query: &Query,
+        cursor: &str,
+        required: Option<usize>,
+    ) -> Result<Page, SourceError> {
         let parsed = cursor.split_once(':').and_then(|(index, rest)| Some((index.parse().ok()?, rest)));
         let (index, rest): (usize, _) =
             parsed.filter(|(index, _)| *index < self.backends.len()).ok_or(SourceError::Invalid)?;
+        if required.is_some_and(|allowed| allowed != index) {
+            return Err(SourceError::Denied);
+        }
+        if let Some(seconds) = self.state().health[index].remaining(Instant::now()) {
+            return Err(SourceError::RateLimited(Some(seconds)));
+        }
         let query = Query { cursor: Some(rest.to_owned()), ..query.clone() };
         match self.backends[index].source.timeline(&query).await {
             Ok(page) => {
@@ -208,7 +308,7 @@ impl SourceChain {
             }
             Err(error) => {
                 self.failed(index, Some(&query.username), &error);
-                if !self.has_backup() {
+                if !self.has_backup() || matches!(error, SourceError::Denied | SourceError::RateLimited(_)) {
                     return Err(error);
                 }
                 if let Some(miss) = self.state().misses.get_mut(&(index, query.username.clone())) {
@@ -230,10 +330,14 @@ impl PostSource for SourceChain {
     fn lookup<'a>(&'a self, username: &'a str) -> Fut<'a, Result<XUser, SourceError>> {
         Box::pin(async move {
             let mut errors = Vec::new();
+            let required = self.required_source(username)?;
             let now = Instant::now();
             for (index, backend) in self.backends.iter().enumerate() {
+                if required.is_some_and(|allowed| allowed != index) {
+                    continue;
+                }
                 let resting = self.state().health[index].rest_until.is_some_and(|until| until > now);
-                if resting && self.has_backup() && index + 1 < self.backends.len() {
+                if resting && self.has_backup() {
                     errors.push((index, SourceError::Network));
                     continue;
                 }
@@ -243,7 +347,7 @@ impl PostSource for SourceChain {
                         return Ok(user);
                     }
                     Err(error) => {
-                        self.failed(index, None, &error);
+                        self.failed(index, (error == SourceError::Denied).then_some(username), &error);
                         // 受保护的账号不换来源绕过去。
                         if error == SourceError::Denied {
                             return Err(error);
@@ -258,11 +362,16 @@ impl PostSource for SourceChain {
 
     fn timeline<'a>(&'a self, query: &'a Query) -> Fut<'a, Result<Page, SourceError>> {
         Box::pin(async move {
+            let required = self.required_source(&query.username)?;
             if let Some(cursor) = &query.cursor {
-                return self.resume(query, cursor).await;
+                return self.resume(query, cursor, required).await;
             }
             let mut errors = Vec::new();
-            for index in self.candidates(&query.username)? {
+            let candidates = match required {
+                Some(index) => vec![index],
+                None => self.candidates(&query.username)?,
+            };
+            for index in candidates {
                 // 官方接口只认数字编号，还没查到编号的账号跳过它。
                 match self.backends[index].source.timeline(query).await {
                     Ok(page) => {
@@ -281,6 +390,18 @@ impl PostSource for SourceChain {
             }
             Err(self.verdict(errors))
         })
+    }
+}
+
+impl Health {
+    fn remaining(&self, now: Instant) -> Option<i64> {
+        self.rest_until.filter(|until| *until > now).map(|until| (until - now).as_secs_f64().ceil() as i64)
+    }
+
+    fn down(&self, now: Instant) -> bool {
+        self.failures >= 4
+            && self.since.is_some_and(|since| now - since >= OUTAGE)
+            && self.latest.is_some_and(|latest| now - latest <= STALE)
     }
 }
 
@@ -362,6 +483,154 @@ mod tests {
         tokio::time::advance(Duration::from_secs(MAX_REST)).await;
         chain.timeline(&query()).await.unwrap();
         assert_eq!((second.asked(), chain.faults()), (30, vec![]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn 故障切换备用也失败后不能再称转发照常() {
+        let (first, second) = (Arc::new(Scripted::default()), Arc::new(Scripted::default()));
+        let chain = chain(&[&first, &second]);
+        first.set(Some(SourceError::Network));
+        chain.timeline(&query()).await.unwrap();
+        tokio::time::advance(OUTAGE).await;
+        second.set(Some(SourceError::Network));
+        chain.timeline(&query()).await.unwrap_err();
+        assert!(!chain.faults().iter().any(|fault| matches!(fault, Fault::Covered { .. })));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn 健康摘要只反映实际请求且不包含账号名() {
+        let (first, second) = (Arc::new(Scripted::default()), Arc::new(Scripted::default()));
+        let chain = chain(&[&first, &second]);
+        assert_eq!(chain.health_summary(), ["来源0 · 尚未读取", "来源1 · 尚未读取"]);
+        first.set(Some(SourceError::Network));
+        second.set(Some(SourceError::Unauthorized));
+        chain.timeline(&query()).await.unwrap_err();
+        let summary = chain.health_summary().join(" ");
+        assert!(summary.contains("读取失败") && summary.contains("拒绝访问") && !summary.contains("cat"));
+        tokio::time::advance(Duration::from_secs(MAX_REST)).await;
+        second.set(None);
+        chain.timeline(&query()).await.unwrap();
+        assert_eq!(chain.health_summary()[1], "来源1 · 正常");
+        assert_eq!((first.asked(), second.asked()), (2, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn 共享限流不能让已被拒绝的账号绕到备用() {
+        let (first, second) = (Arc::new(Scripted::default()), Arc::new(Scripted::default()));
+        let chain = chain(&[&first, &second]);
+        first.set(Some(SourceError::Denied));
+        assert_eq!(chain.timeline(&query()).await.unwrap_err(), SourceError::Denied);
+        first.set(Some(SourceError::RateLimited(Some(1200))));
+        let dog = Query { username: "dog".into(), user_id: "8".into(), ..query() };
+        chain.timeline(&dog).await.unwrap();
+        tokio::time::advance(Duration::from_secs(301)).await;
+        assert_eq!(chain.timeline(&query()).await.unwrap_err(), SourceError::Denied);
+        assert_eq!(chain.lookup("cat").await.unwrap_err(), SourceError::Denied);
+        assert_eq!((first.asked(), second.asked()), (2, 1));
+        tokio::time::advance(Duration::from_secs(899)).await;
+        first.set(None);
+        chain.timeline(&query()).await.unwrap();
+        assert_eq!((first.asked(), second.asked()), (3, 1));
+        assert!(!chain.waiting_for_primary("cat"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn 共享限流不能用续页绕过且到期仍可用原凭据() {
+        let first = Arc::new(Scripted { next: Some("abc".into()), ..Default::default() });
+        let second = Arc::new(Scripted::default());
+        let chain = chain(&[&first, &second]);
+        let cat = Query { cursor: chain.timeline(&query()).await.unwrap().next, ..query() };
+        first.set(Some(SourceError::RateLimited(Some(1200))));
+        let dog = Query { username: "dog".into(), user_id: "8".into(), ..query() };
+        chain.timeline(&dog).await.unwrap();
+        first.set(None);
+        tokio::time::advance(Duration::from_millis(301_100)).await;
+        assert_eq!(chain.timeline(&cat).await.unwrap_err(), SourceError::RateLimited(Some(899)));
+        assert!(chain.health_summary()[0].contains("限流"));
+        assert_eq!((first.asked(), second.asked()), (2, 1));
+        tokio::time::advance(Duration::from_secs(899)).await;
+        chain.timeline(&cat).await.unwrap();
+        assert_eq!(first.asked.lock().unwrap()[2].as_deref(), Some("abc"));
+        assert_eq!(chain.health_summary()[0], "来源0 · 正常");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn 共享限流长于过期时间时备用恢复不等于主源恢复() {
+        let (first, second) = (Arc::new(Scripted::default()), Arc::new(Scripted::default()));
+        let chain = chain(&[&first, &second]);
+        let covered = Fault::Covered { username: "cat".into(), backend: "来源1".into() };
+        first.set(Some(SourceError::RateLimited(Some(7200))));
+        chain.timeline(&query()).await.unwrap();
+        tokio::time::advance(OUTAGE).await;
+        assert_eq!(chain.faults(), std::slice::from_ref(&covered));
+        tokio::time::advance(Duration::from_secs(31 * 60)).await;
+        second.set(Some(SourceError::Network));
+        chain.timeline(&query()).await.unwrap_err();
+        assert!(chain.faults().is_empty());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        second.set(None);
+        chain.timeline(&query()).await.unwrap();
+        assert!(chain.waiting_for_primary("cat"));
+        assert_eq!(chain.faults(), [covered]);
+        assert_eq!(first.asked(), 1);
+        tokio::time::advance(Duration::from_secs(73 * 60)).await;
+        first.set(None);
+        chain.timeline(&query()).await.unwrap();
+        assert!(chain.faults().is_empty() && !chain.waiting_for_primary("cat"));
+        assert!(chain.state().misses.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn 共享限流到期后清理已无人读取的记录() {
+        let (first, second) = (Arc::new(Scripted::default()), Arc::new(Scripted::default()));
+        let chain = chain(&[&first, &second]);
+        first.set(Some(SourceError::RateLimited(Some(7200))));
+        chain.timeline(&query()).await.unwrap();
+        tokio::time::advance(Duration::from_secs(7201)).await;
+        assert!(chain.faults().is_empty());
+        assert!(chain.state().misses.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn 拒绝访问不能因来源退避而转向备用() {
+        let (first, second) = (Arc::new(Scripted::default()), Arc::new(Scripted::default()));
+        let chain = chain(&[&first, &second]);
+        first.set(Some(SourceError::Denied));
+        for _ in 0..4 {
+            assert_eq!(chain.timeline(&query()).await.unwrap_err(), SourceError::Denied);
+        }
+        assert_eq!(second.asked(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn 最后一个备用的限流同样适用于资料核实() {
+        let (first, second) = (Arc::new(Scripted::default()), Arc::new(Scripted::default()));
+        let chain = chain(&[&first, &second]);
+        first.set(Some(SourceError::Network));
+        second.set(Some(SourceError::RateLimited(Some(1200))));
+        chain.timeline(&query()).await.unwrap_err();
+        second.set(None);
+        tokio::time::advance(Duration::from_secs(1199)).await;
+        assert!(chain.lookup("cat").await.is_err());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        chain.lookup("cat").await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn 账号资料可用不能证明时间线已恢复() {
+        let first = Arc::new(Scripted::default());
+        let chain = chain(&[&first]);
+        first.set(Some(SourceError::Network));
+        for _ in 0..4 {
+            chain.timeline(&query()).await.unwrap_err();
+        }
+        tokio::time::advance(OUTAGE).await;
+        first.set(None);
+        chain.lookup("cat").await.unwrap();
+        assert!(!chain.recovered("来源0"));
+        assert_eq!(chain.health_summary(), ["来源0 · 持续故障"]);
+        chain.timeline(&query()).await.unwrap();
+        assert!(chain.recovered("来源0"));
     }
 
     #[tokio::test(start_paused = true)]

@@ -72,6 +72,17 @@ pub struct BotApi {
 }
 
 impl BotApi {
+    /// 仅供隔离示例调用，不从运行配置读取覆盖地址。禁止代理或跳转到外部服务。
+    pub fn loopback(token: Secret, addr: std::net::SocketAddr) -> anyhow::Result<Self> {
+        anyhow::ensure!(addr.ip().is_loopback() && addr.port() != 0, "测试台必须在本机运行");
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(2))
+            .build()?;
+        Ok(Self { client, base: format!("http://{addr}"), token })
+    }
+
     pub fn new(token: Secret) -> reqwest::Result<Self> {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(10))

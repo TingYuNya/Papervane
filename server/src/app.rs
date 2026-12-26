@@ -62,9 +62,19 @@ pub async fn run(config: Config) -> Result<()> {
         retry_base_seconds: config.retry_base_seconds,
         timeout: DELIVERY_TIMEOUT,
     };
-    let worker = Worker::new(store.clone(), telegram.clone(), Arc::new(media), settings);
+    let translator = config.translate_url.map(crate::translation::Translator::new).transpose()?;
+    let translation_enabled = translator.is_some();
+    let worker = Arc::new(
+        Worker::new(store.clone(), telegram.clone(), Arc::new(media), settings)
+            .with_content_services(translator, config.capture),
+    );
     worker.recover()?;
     let collector = Collector::new(store.clone(), source.clone(), config.poll_gap);
+    let collector = if config.poll_floor {
+        collector.with_adaptive_interval_floor(config.poll_interval)
+    } else {
+        collector.with_adaptive_interval(config.poll_interval)
+    };
     let web = config.web.map(|web| {
         Arc::new(Web {
             store: store.clone(),
@@ -77,7 +87,11 @@ pub async fn run(config: Config) -> Result<()> {
         })
     });
     set_menu(telegram.as_ref(), web.as_deref()).await;
-    let bot = Bot::new(store.clone(), telegram, source, me, config.join_gate);
+    let bot_id = me.id;
+    let bot = Bot::new(store.clone(), telegram.clone(), source.clone(), me, config.join_gate)
+        .with_trial_worker(worker.clone())
+        .with_health(source, config.poll_interval)
+        .with_translation(translation_enabled);
     let web = match web {
         Some(web) => {
             let listener = web::listen(&web).await?;
@@ -91,7 +105,10 @@ pub async fn run(config: Config) -> Result<()> {
     };
 
     let alerts = (!config.alert_recipients.is_empty()).then_some(alerts);
-    serve(&store, &collector, &worker, &bot, alerts, config.poll_interval, stop).await;
+    tokio::join!(
+        crate::patrol::run(store.clone(), telegram, bot_id, stop.clone()),
+        serve(&store, &collector, &worker, &bot, alerts, collector.tick_interval(), stop)
+    );
     if let Some(web) = web {
         // 浏览器可能一直占着连接，最多等 5 秒。
         let _ = tokio::time::timeout(Duration::from_secs(5), web).await;
@@ -152,6 +169,7 @@ pub async fn serve(
         }
     };
     tokio::join!(interruptible, deliver_loop(worker, store, stop));
+    worker.drain_trials().await;
 }
 
 /// 只检查配置和连接，不采集也不发帖。
@@ -252,7 +270,8 @@ async fn collect_loop(collector: &Collector, store: &Store, mut alerts: Option<A
     }
 }
 
-async fn bot_loop(bot: &Bot) {
+/// 正式服务和本机模拟共用同一套长轮询、限流等待和断线恢复逻辑。
+pub async fn bot_loop(bot: &Bot) {
     let mut wait = 1;
     loop {
         match bot.poll().await {
@@ -284,6 +303,8 @@ async fn deliver_loop(worker: &Worker, store: &Store, mut stop: Stop) {
                 return;
             }
             worker.attempt(id).await;
+            // 最多 20 条一批，慢媒体可能让整批耗时超过状态页的五分钟阈值。
+            Pulse::beat(&store.pulse.worker);
         }
         if !due.is_empty() {
             continue;
@@ -314,4 +335,41 @@ async fn shutdown_signal() {
 #[cfg(not(unix))]
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[tokio::test(start_paused = true)]
+    async fn 同一批投递仍在前进时状态页不报超时() -> Result<()> {
+        let world = crate::demo::World::new(true, false)?;
+        world.set_up().await?;
+        for title in ["第一条", "第二条"] {
+            world.publish(title, 0);
+        }
+        assert_eq!(world.collector.run_once().await?, 2);
+        world.slow_down(Duration::from_secs(1));
+        let (stop, rx) = watch::channel(false);
+        let watch_progress = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // 模拟大批次开始于五分钟前。第一条发完、第二条未发完时已经有新进展。
+            world.store.pulse.worker.store(clock::now().timestamp() - 301, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            assert_eq!(world.channel_calls().len(), 1);
+            world.say("🩺 状态").await?;
+            assert!(world.last_reply().contains("运行状态"));
+            assert!(!world.last_reply().contains("投递　⚠️ 已超时"));
+            stop.send(true)?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let ((), answer) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(deliver_loop(&world.worker, &world.store, rx), watch_progress)
+        })
+        .await?;
+        answer?;
+        assert_eq!(world.channel_calls().len(), 2);
+        Ok(())
+    }
 }

@@ -40,7 +40,8 @@ fn repost_key(source_id: &str, original_id: &str) -> Option<String> {
 /// 返回新建的任务数。身份有冲突的帖子不入库，返回空。
 pub fn persist(db: &Connection, origin: &Origin, raw: &RawPost, content: &Content) -> Result<Option<usize>> {
     let Some(created_at) = raw.created_at else { return Ok(None) };
-    if id_number(&raw.id).is_none() || (content.text.is_empty() && content.media.is_empty()) {
+    let capture = needs_capture(raw, content);
+    if id_number(&raw.id).is_none() || (content.text.is_empty() && content.media.is_empty() && !capture) {
         return Ok(None);
     }
     let original_id = raw.original_id();
@@ -99,7 +100,7 @@ pub fn persist(db: &Connection, origin: &Origin, raw: &RawPost, content: &Conten
         },
     };
     enrich(&mut post, raw, content);
-    save(db, &post)?;
+    save(db, &post, capture)?;
     Ok(Some(create_tasks(db, origin, &post)?))
 }
 
@@ -227,18 +228,32 @@ fn merge_media(post: &mut StoredPost, item: &Media) {
     }
 }
 
-fn save(db: &Connection, post: &StoredPost) -> Result<()> {
+/// 只信任来源的结构化字段，不能由帖子正文中的一句话打开浏览器。
+fn needs_capture(raw: &RawPost, content: &Content) -> bool {
+    !content.restricted
+        && !raw.restricted
+        && !raw.has(RefKind::Repost)
+        && content.media.is_empty()
+        && (raw.unsupported
+            || raw.poll.as_ref().is_some_and(|poll| poll.options.is_empty())
+            || raw.article.as_ref().is_some_and(|article| article.body.trim().is_empty())
+            || raw.card.as_ref().is_some_and(|card| {
+                card.title.is_empty() && card.description.is_empty() && card.url.is_none()
+            }))
+}
+
+fn save(db: &Connection, post: &StoredPost, capture: bool) -> Result<()> {
     let now = clock::now_text();
     db.execute(
         "INSERT INTO x_posts (id, x_post_id, x_source_id, author_x_user_id, conversation_id, repost_original_id,
             content_restricted, content_verified, text, media_short_urls, x_created_at, is_reply, is_quote,
-            is_repost, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            is_repost, created_at, capture_required)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT (id) DO UPDATE SET x_post_id = excluded.x_post_id, conversation_id = excluded.conversation_id,
             repost_original_id = excluded.repost_original_id, content_restricted = excluded.content_restricted,
             content_verified = excluded.content_verified, text = excluded.text,
             media_short_urls = excluded.media_short_urls, x_created_at = excluded.x_created_at,
-            is_reply = excluded.is_reply, is_quote = excluded.is_quote",
+            is_reply = excluded.is_reply, is_quote = excluded.is_quote, capture_required = excluded.capture_required",
         params![
             post.id,
             post.x_post_id,
@@ -255,6 +270,7 @@ fn save(db: &Connection, post: &StoredPost) -> Result<()> {
             post.is_quote,
             post.is_repost,
             now,
+            capture && !post.restricted && post.media.is_empty(),
         ],
     )?;
     let keep: Vec<&str> = post.media.iter().map(|row| row.id.as_str()).collect();
@@ -318,11 +334,15 @@ fn create_tasks(db: &Connection, origin: &Origin, post: &StoredPost) -> Result<u
     })?;
     let mut created = 0;
     for target in targets {
-        let sendable = !post.text.is_empty() || (target.filters.attach_media && !post.media.is_empty());
+        let sendable = !post.text.is_empty()
+            || (target.filters.attach_media
+                && (!post.media.is_empty()
+                    || exists(db, "SELECT 1 FROM x_posts WHERE id = ?1 AND capture_required", [&post.id])?));
         let wanted = origin.links.contains(&target.link_id)
             && !origin.limited.contains(&target.rule_id)
             && sendable
-            && target.filters.matches(post);
+            && target.filters.matches(post)
+            && crate::preferences::load(db, &target.rule_id)?.matches(&post.text);
         let sql = "SELECT 1 FROM delivery_tasks WHERE post_id = ?1 AND channel_id = ?2";
         if !wanted || exists(db, sql, [&post.id, &target.channel_id])? {
             continue;

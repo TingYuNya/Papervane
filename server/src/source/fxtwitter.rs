@@ -2,7 +2,7 @@
 //!
 //! 接口字段经常增减，这里只取认得的，认不出的附件标记为「去原帖看」，单条坏数据跳过，不影响整页。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use reqwest::{Client, StatusCode, header::ACCEPT};
 use serde_json::Value;
@@ -176,10 +176,10 @@ fn parse_timeline(payload: &Value, query: &Query) -> Result<Page, SourceError> {
 
     let since = query.since_id.as_deref().and_then(id_number);
     let mut page = Page::default();
-    let mut seen = HashSet::new();
+    let mut seen = HashMap::<String, usize>::new();
     let mut reached = false;
     for (item, in_thread) in items {
-        let Some(id) = number_id(&item["id"]).filter(|id| !seen.contains(id)) else { continue };
+        let Some(id) = number_id(&item["id"]) else { continue };
         if !belongs_to(item, query) {
             continue;
         }
@@ -201,11 +201,15 @@ fn parse_timeline(payload: &Value, query: &Query) -> Result<Page, SourceError> {
         if old && !post.uses_original_id {
             continue;
         }
+        if let Some(&index) = seen.get(&id) {
+            fill_duplicate(&mut page.posts[index], post);
+            continue;
+        }
         if !old {
             // 后面又出现新帖，前面那条旧帖多半是没标明的置顶。
             reached = false;
         }
-        seen.insert(id);
+        seen.insert(id, page.posts.len());
         page.posts.push(post);
     }
 
@@ -225,6 +229,28 @@ fn parse_timeline(payload: &Value, query: &Query) -> Result<Page, SourceError> {
         _ => page.truncated = true,
     }
     Ok(page)
+}
+
+/// 串文里的空壳可能先于完整帖出现。两条都已核对作者，受限标记只能增加。
+fn fill_duplicate(known: &mut RawPost, post: RawPost) {
+    let incoming = content::normalize(&post);
+    if incoming.restricted {
+        known.restricted = true;
+        return;
+    }
+    // 转帖可能借用原帖编号，不能只凭编号把另一种身份的内容补进来。
+    if known.uses_original_id != post.uses_original_id
+        || known.reposted_from != post.reposted_from
+        || known.has(RefKind::Repost) != post.has(RefKind::Repost)
+        || (!known.refs.is_empty() && known.refs != post.refs)
+        || (incoming.text.is_empty() && incoming.media.is_empty())
+    {
+        return;
+    }
+    let current = content::normalize(known);
+    if current.text.is_empty() && current.media.is_empty() {
+        *known = post;
+    }
 }
 
 // ---- 身份核对 ----
@@ -772,6 +798,46 @@ mod tests {
         assert!(post.uses_original_id);
         assert_eq!(post.original_id(), Some("5"));
         assert_eq!(post.reposted_from.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn 补齐空帖也要核实作者和转帖身份() {
+        let mut empty = item(11);
+        empty["text"] = "".into();
+        let mut other = item(11);
+        other["author"]["id"] = "8".into();
+        let mut repost = item(11);
+        repost["author"] = json!({"id": "8", "screen_name": "other"});
+        repost["reposted_by"] = json!({"id": "7", "screen_name": "nasa"});
+        let rows = json!({"statuses": [empty, other, repost]});
+        let page = parse_timeline(&rows, &query()).unwrap();
+        assert_eq!(page.posts.len(), 1);
+        assert!(page.posts[0].text.is_empty() && !page.posts[0].has(RefKind::Repost));
+    }
+
+    #[test]
+    fn 空壳缺少回复信息时由完整帖确定类型() {
+        let mut empty = item(11);
+        empty["text"] = "".into();
+        let mut reply = item(11);
+        reply["in_reply_to_status_id"] = "9".into();
+        let rows = json!({"statuses": [empty, reply]});
+        let page = parse_timeline(&rows, &query()).unwrap();
+        assert_eq!(page.posts.len(), 1);
+        assert!(page.posts[0].has(RefKind::Reply) && page.posts[0].text == "帖子 11");
+    }
+
+    #[test]
+    fn 同页重复帖无论顺序均保留受限标记() {
+        let mut restricted = item(11);
+        restricted["text"] = "".into();
+        restricted["possibly_sensitive"] = true.into();
+        for rows in [[restricted.clone(), item(11)], [item(11), restricted]] {
+            let page = parse_timeline(&json!({"statuses": rows}), &query()).unwrap();
+            assert_eq!(page.posts.len(), 1);
+            let content = content::normalize(&page.posts[0]);
+            assert!(content.restricted && !content.text.contains("帖子 11"));
+        }
     }
 
     #[test]

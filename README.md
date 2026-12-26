@@ -2,6 +2,8 @@
 
 Papervane 帮个人和团队跟踪公开 X 账号，按规则将新帖转发到 Telegram 频道。用户可以在 Telegram 私聊中管理转发，也可以在自己的服务器上独立搬运历史帖子。
 
+**Rust 版实时转发正在开发中。** 请从[机器人操作指南](server/README.md#私聊操作)或[Linux 安装说明](package/安装说明.md)开始。下文的 Python 服务和历史搬运工具沿用原有部署方式。两版请勿同时接管同一个机器人。
+
 <p align="center">
   <img src="./assets/papervane-icon.svg" width="96" height="96" alt="Papervane">
 </p>
@@ -175,3 +177,7 @@ make build
 项目代码采用 [MIT](LICENSE) 许可。第三方资源沿用各自许可，见 [Adobe 字体及 OFL](apps/web/public/fonts/) 和 [Framework7 Icons、Phosphor Icons 声明](apps/web/public/licenses/)。Source Sans 3 拉丁字库与 [Fontsource 5.3.2](https://www.npmjs.com/package/@fontsource-variable/source-sans-3/v/5.3.2) 分发文件一致。构建后的网页依赖声明在 `dist/licenses/THIRD_PARTY_LICENSES.md`，分发时请一并保留。
 
 X 和 Telegram 的名称及标志归各自权利人所有，仅用于标识接入的平台。本项目与这两个平台无官方关联。请只转发有权转载的内容。
+
+## 开发记录
+
+- 2026-12-26 · Rust 版修复采集断档、异常回执和跨空间日志问题，增加分级轮询、故障提醒、频道巡检和私聊运行状态。管理员可发放一次性授权码，用户可设置关键词和模板、预览和试发。普通翻译和公开帖截图需单独配置。验证使用模拟账号和本地服务，尚未验证真实 X、Telegram 或付费接口。

@@ -32,7 +32,7 @@ use crate::{
     },
     telegram::{Telegram, TelegramError},
 };
-use gate::{Limiter, Pace};
+use gate::{Feedback, Limiter, Pace, Reminders};
 use ui::{Action, Page};
 
 const SERVICE: &str = "telegram-bot";
@@ -40,6 +40,7 @@ const VIEW_TTL: Duration = Duration::from_secs(600);
 const MAX_VIEWS: usize = 2048;
 const CHECK_JOINED: &str = "membership.check";
 const STALE: &str = "这页已失效，请点下方「主菜单」重新打开。";
+const TOO_FAST: &str = "操作太快了，请等 10 秒再试。";
 const UNCONFIRMED: &str = "这次操作的结果没能确认。请先打开对应列表核对，不要急着重复提交。";
 
 /// 输入框下方的常驻按钮。
@@ -101,9 +102,18 @@ pub struct Bot {
     telegram: Arc<dyn Telegram>,
     source: Arc<dyn PostSource>,
     me: Identity,
+    health: Option<Arc<crate::source::chain::SourceChain>>,
+    poll_seconds: u64,
+    translation_enabled: bool,
+    trial_worker: Option<Arc<crate::delivery::Worker>>,
     join_gate: Option<JoinGate>,
     views: Mutex<HashMap<i64, View>>,
     limiter: Mutex<Limiter>,
+    navigation: Mutex<Feedback>,
+    feedback: Mutex<Feedback>,
+    reminders: Mutex<Reminders>,
+    pending_join: Mutex<HashMap<i64, (i64, Instant)>>,
+    retry_at: Mutex<HashMap<i64, Instant>>,
 }
 
 /// 向 Telegram 确认机器人身份。
@@ -123,7 +133,40 @@ impl Bot {
         me: Identity,
         join_gate: Option<JoinGate>,
     ) -> Self {
-        Self { store, telegram, source, me, join_gate, views: Mutex::default(), limiter: Mutex::default() }
+        Self {
+            store,
+            telegram,
+            source,
+            me,
+            join_gate,
+            health: None,
+            poll_seconds: 60,
+            translation_enabled: false,
+            trial_worker: None,
+            views: Mutex::default(),
+            limiter: Mutex::default(),
+            navigation: Mutex::default(),
+            feedback: Mutex::default(),
+            reminders: Mutex::default(),
+            pending_join: Mutex::default(),
+            retry_at: Mutex::default(),
+        }
+    }
+
+    pub fn with_health(mut self, chain: Arc<crate::source::chain::SourceChain>, interval: Duration) -> Self {
+        self.health = Some(chain);
+        self.poll_seconds = interval.as_secs();
+        self
+    }
+
+    pub fn with_translation(mut self, enabled: bool) -> Self {
+        self.translation_enabled = enabled;
+        self
+    }
+
+    pub fn with_trial_worker(mut self, worker: Arc<crate::delivery::Worker>) -> Self {
+        self.trial_worker = Some(worker);
+        self
     }
 
     fn views(&self) -> MutexGuard<'_, HashMap<i64, View>> {
@@ -133,7 +176,7 @@ impl Bot {
     /// 取一批更新并逐条处理。每条处理完就记下进度，重启不会重复执行。
     pub async fn poll(&self) -> Result<(), TelegramError> {
         let lost = |_| TelegramError::Unknown { status: None };
-        let offset: i64 = self
+        let mut offset: i64 = self
             .store
             .read(|db| {
                 let sql = "SELECT next_update_id FROM bot_poll_states WHERE service_name = ?1";
@@ -145,7 +188,9 @@ impl Bot {
         });
         let updates = self.telegram.call("getUpdates", query, Vec::new()).await?;
         for update in updates.as_array().map_or(&[][..], Vec::as_slice) {
-            let Some(id) = update["update_id"].as_i64().filter(|id| *id >= offset) else { continue };
+            let Some(id) = update["update_id"].as_i64().filter(|id| *id >= offset && *id < i64::MAX) else {
+                continue;
+            };
             if self.handle(update).await.is_err() {
                 // 不记录内容，只留编号。
                 log::warn!("更新 {id} 没有处理完，已跳过");
@@ -161,6 +206,7 @@ impl Bot {
                     Ok(())
                 })
                 .map_err(lost)?;
+            offset = id + 1;
         }
         Ok(())
     }
@@ -178,11 +224,80 @@ impl Bot {
         if is_callback && (message["from"]["id"] != self.me.id || forwarded(message)) {
             return Ok(());
         }
-        let pace = self.limiter.lock().unwrap_or_else(PoisonError::into_inner).check(sender.id);
+        // 连按同一页时，只有第一个有效动作消耗业务额度。旧按钮只做有上限的应答，
+        // 不访问数据库或发起来源请求，不能挤掉真正的下一步操作。
+        let (stale, navigation) = {
+            let views = self.views();
+            let live = views.get(&sender.id).filter(|v| v.expires > Instant::now());
+            if is_callback {
+                let data = callback["data"].as_str().unwrap_or_default();
+                let action =
+                    live.filter(|v| message["message_id"] == v.message_id).and_then(|v| v.choices.get(data));
+                let read_only = matches!(
+                    action,
+                    Some(
+                        Action::Home
+                            | Action::Help
+                            | Action::Settings
+                            | Action::Records { .. }
+                            | Action::Status
+                    )
+                );
+                let valid_join = data == CHECK_JOINED
+                    && self
+                        .pending_join
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(&sender.id)
+                        .is_some_and(|(mid, expires)| {
+                            message["message_id"] == *mid && *expires > Instant::now()
+                        });
+                (action.is_none() && !valid_join, read_only)
+            } else {
+                // 已验证用户达到业务限额后，仍应能查看是否发出或需要核对。
+                let read_only = !message["chat_shared"].is_object()
+                    && matches!(
+                        message["text"].as_str(),
+                        Some(
+                            "/start"
+                                | "/menu"
+                                | "/cancel"
+                                | "/help"
+                                | "🏠 主菜单"
+                                | "返回首页"
+                                | "/records"
+                                | "/status"
+                                | "📊 日志"
+                                | "🩺 状态"
+                        )
+                    );
+                (false, live.is_some() && read_only)
+            }
+        };
+        if stale {
+            return self.limited_answer(sender.id, callback, STALE).await;
+        }
+        let pace = if navigation {
+            self.navigation.lock().unwrap_or_else(PoisonError::into_inner).check(
+                sender.id,
+                Duration::from_millis(667),
+                15,
+            )
+        } else {
+            self.limiter.lock().unwrap_or_else(PoisonError::into_inner).check(sender.id)
+        };
         match pace {
             Pace::Normal => {}
-            Pace::Warn => return self.notice(sender.id, "操作太快了，请等 10 秒再试。").await,
-            Pace::Drop => return Ok(()),
+            _ if is_callback => return self.limited_answer(sender.id, callback, TOO_FAST).await,
+            Pace::Drop if !navigation && !self.views().contains_key(&sender.id) => return Ok(()),
+            Pace::Warn | Pace::Drop => {
+                let reply = self
+                    .reminders
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .allow(sender.id, message["text"].as_str());
+                return if reply { self.notice(sender.id, TOO_FAST).await } else { Ok(()) };
+            }
         }
         if !self.admit(&sender, callback).await? {
             return Ok(());
@@ -211,8 +326,26 @@ impl Bot {
             self.send(sender.id, json!({"text": "这个机器人目前只供受邀成员使用。"})).await?;
             return Ok(false);
         };
-        if let Some(id) = callback["id"].as_str() {
+        if callback.is_object() {
+            let Some(id) = callback["id"].as_str() else { return Ok(false) };
+            let fresh = {
+                let mut pending = self.pending_join.lock().unwrap_or_else(PoisonError::into_inner);
+                let matched = callback["data"] == CHECK_JOINED
+                    && pending.get(&sender.id).is_some_and(|(mid, expires)| {
+                        callback["message"]["message_id"] == *mid && *expires > Instant::now()
+                    });
+                if matched {
+                    pending.remove(&sender.id);
+                }
+                matched
+            };
+            if !fresh {
+                self.answer(id, STALE).await?;
+                return Ok(false);
+            }
             self.answer(id, "正在核验…").await?;
+        } else {
+            self.pending_join.lock().unwrap_or_else(PoisonError::into_inner).remove(&sender.id);
         }
         let missing = gate::missing(self.telegram.as_ref(), gate, sender.id).await;
         let (text, mut rows) = match missing {
@@ -229,7 +362,17 @@ impl Bot {
             None => ("暂时无法核验，请稍后重试。若一直失败，请联系运营者。", Vec::new()),
         };
         rows.push(json!([{"text": "✅ 验证加入", "callback_data": CHECK_JOINED}]));
-        self.send(sender.id, json!({"text": text, "reply_markup": {"inline_keyboard": rows}})).await?;
+        let sent =
+            self.send(sender.id, json!({"text": text, "reply_markup": {"inline_keyboard": rows}})).await?;
+        if let Some(mid) = private_receipt(&sent, sender.id) {
+            let mut pending = self.pending_join.lock().unwrap_or_else(PoisonError::into_inner);
+            if pending.len() >= MAX_VIEWS {
+                pending.retain(|_, (_, expires)| *expires > Instant::now());
+            }
+            if pending.len() < MAX_VIEWS {
+                pending.insert(sender.id, (mid, Instant::now() + VIEW_TTL));
+            }
+        }
         Ok(false)
     }
 
@@ -244,9 +387,28 @@ impl Bot {
             return Ok(());
         };
         if SECRET.is_match(text) {
-            self.views().remove(&sender.id);
+            // 输入框必须是本人刚刚打开的兑换页。先消费提示再等待 Telegram 删除消息。
+            let redeem = self.views().get_mut(&sender.id).is_some_and(|view| {
+                view.choices.clear();
+                matches!(view.prompt.take(), Some(Action::Keys(pages::keys::KeyAction::RedeemInput)))
+                    && view.expires > Instant::now()
+                    && !forwarded(message)
+                    && text.starts_with("pvadmin_")
+            });
             let target = json!({"chat_id": sender.id, "message_id": message["message_id"]});
-            let removed = self.telegram.call("deleteMessage", target, Vec::new()).await.is_ok();
+            let removed = matches!(
+                self.telegram.call("deleteMessage", target, Vec::new()).await,
+                Ok(Value::Bool(true))
+            );
+            if redeem {
+                if !removed {
+                    self.notice(sender.id, "未能自动删除授权码，请手动删除这条输入。").await?;
+                }
+                return self
+                    .run(sender, Action::Keys(pages::keys::KeyAction::RedeemInput), Some(text), None)
+                    .await;
+            }
+            self.views().remove(&sender.id);
             let hint = if removed { "已删除该消息" } else { "请手动删除该消息" };
             let text = format!("疑似误发了密钥或令牌，{hint}，操作已取消。若它仍然有效，请立即更换。");
             return self.notice(sender.id, &text).await;
@@ -295,8 +457,16 @@ impl Bot {
         }
         self.cancel_binding(sender.id)?;
         if restore {
-            self.send(sender.id, json!({"text": "常用功能在输入框下方。", "reply_markup": keyboard()}))
-                .await?;
+            // 铺键盘与打开首页是两条不同消息。前者失去回执时不重发它，也不让它卡住首页。
+            let body = json!({"text": "常用功能在输入框下方。", "reply_markup": keyboard()});
+            match self.private_call("sendMessage", sender.id, body).await {
+                Ok(_) => {}
+                Err(TelegramError::Rejected { code: 429, retry_after: Some(s @ 1..=2), .. }) => {
+                    tokio::time::sleep(Duration::from_secs(s as u64)).await;
+                }
+                Err(TelegramError::Rejected { code: 403 | 429, .. }) => return Ok(()),
+                Err(_) => log::warn!("底部键盘未确认送达，继续打开请求的菜单"),
+            }
         }
         self.run(sender, action, None, None).await
     }
@@ -351,7 +521,14 @@ impl Bot {
         self.store.read(|db| {
             let user = user_by_telegram(db, sender.id)?.context("用户不存在")?;
             let spaces = workspaces(db, &user)?;
-            let space = spaces.iter().find(|space| Some(&space.id) == wanted.as_ref()).or(spaces.first());
+            let mut space = spaces.iter().find(|space| Some(&space.id) == wanted.as_ref());
+            if space.is_none() {
+                // 原空间权限变了，旧按钮或输入不能自动落到另一个可用空间。
+                if wanted.is_some() && !matches!(action, Action::Home) {
+                    return refuse("原空间的访问权限已变化，操作已取消。请重新打开主菜单。");
+                }
+                space = spaces.first();
+            }
             let Some(space) = space.cloned() else {
                 return refuse("你还没有可用的空间，请联系运营者。");
             };
@@ -362,6 +539,10 @@ impl Bot {
     async fn publish(&self, chat_id: i64, session: &Session, page: Page, edit: Option<i64>) -> Result<()> {
         let mut choices = HashMap::new();
         let mut rows = Vec::new();
+        let protected = page.copy_text.is_some();
+        if let Some(code) = page.copy_text {
+            rows.push(json!([{"text":"📋 复制管理员私钥","copy_text":{"text":code.expose()}}]));
+        }
         for row in page.rows {
             let mut buttons = Vec::new();
             for button in row {
@@ -383,22 +564,35 @@ impl Bot {
             "reply_markup": {"inline_keyboard": rows},
         });
         let mut message_id = None;
-        if let Some(id) = edit {
+        if protected {
+            body["protect_content"] = true.into();
+        } else if let Some(id) = edit {
             body["message_id"] = id.into();
-            match self.telegram.call("editMessageText", body.clone(), Vec::new()).await {
-                // 太旧的消息不能编辑，另发一条。
-                Err(TelegramError::Rejected { code: 400, .. }) => {}
-                _ => message_id = Some(id),
+            match self.private_call("editMessageText", chat_id, body.clone()).await {
+                Ok(value) if private_receipt(&value, chat_id) == Some(id) => {
+                    message_id = Some(id);
+                }
+                // 只在确定未编辑或原消息已不能编辑时，才尝试另发一条。
+                Err(TelegramError::NotSent | TelegramError::Rejected { code: 400, .. }) => {}
+                _ => anyhow::bail!("没有收到可信的菜单编辑回执"),
             }
             body.as_object_mut().expect("上面构造的是对象").remove("message_id");
         }
         let message_id = match message_id {
             Some(id) => id,
-            None => self.send(chat_id, body).await?["message_id"].as_i64().unwrap_or(0),
+            None => {
+                let sent = self.send(chat_id, body).await?;
+                private_receipt(&sent, chat_id).context("没有收到可信的菜单发送回执")?
+            }
         };
         let mut views = self.views();
-        if views.len() >= MAX_VIEWS {
+        if views.len() >= MAX_VIEWS && !views.contains_key(&chat_id) {
             views.retain(|_, view| view.expires > Instant::now());
+            if views.len() >= MAX_VIEWS
+                && let Some(oldest) = views.iter().min_by_key(|(_, view)| view.expires).map(|(id, _)| *id)
+            {
+                views.remove(&oldest);
+            }
         }
         let view = View {
             message_id,
@@ -411,17 +605,61 @@ impl Bot {
         Ok(())
     }
 
-    /// 发私聊消息。界面消息丢了用户再点一次即可，不影响频道内容。
-    async fn send(&self, chat_id: i64, mut body: Value) -> Result<Value> {
+    /// 同一私聊的发送和编辑共享 Telegram 给出的等待时间。长时间限流不阻塞其他用户。
+    async fn private_call(&self, method: &str, chat_id: i64, mut body: Value) -> crate::telegram::Reply {
+        let held = self
+            .retry_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&chat_id)
+            .is_some_and(|until| *until > Instant::now());
+        if held {
+            return Err(TelegramError::Rejected {
+                code: 429,
+                reason: crate::telegram::Reason::Other,
+                retry_after: None,
+            });
+        }
         body["chat_id"] = chat_id.into();
-        self.telegram
-            .call("sendMessage", body, Vec::new())
-            .await
-            .map_err(|_| anyhow::anyhow!("私聊消息未送达"))
+        let result = self.telegram.call(method, body, Vec::new()).await;
+        if let Err(TelegramError::Rejected { code: 429, retry_after, .. }) = result {
+            let now = Instant::now();
+            let until = now + Duration::from_secs(retry_after.unwrap_or(5).clamp(1, 86_400) as u64);
+            let mut chat_limits = self.retry_at.lock().unwrap_or_else(PoisonError::into_inner);
+            chat_limits.retain(|_, expiry| *expiry > now);
+            chat_limits.entry(chat_id).and_modify(|at| *at = (*at).max(until)).or_insert(until);
+        }
+        result
+    }
+
+    /// 发私聊消息。界面消息丢了用户再点一次即可，不影响频道内容。
+    async fn send(&self, chat_id: i64, body: Value) -> Result<Value> {
+        self.private_call("sendMessage", chat_id, body).await.map_err(|_| anyhow::anyhow!("私聊消息未送达"))
     }
 
     async fn notice(&self, chat_id: i64, text: &str) -> Result<()> {
-        self.send(chat_id, json!({"text": text, "reply_markup": keyboard()})).await.map(|_| ())
+        let body = json!({"text": text, "reply_markup": keyboard()});
+        match self.private_call("sendMessage", chat_id, body).await {
+            Ok(_) => Ok(()),
+            Err(TelegramError::Rejected { code: 429, .. }) => {
+                log::warn!("私聊处于限流等待期，未重复发送提示");
+                Ok(())
+            }
+            Err(_) => anyhow::bail!("私聊提醒未送达"),
+        }
+    }
+
+    async fn limited_answer(&self, user_id: i64, callback: &Value, text: &str) -> Result<()> {
+        let Some(id) = callback["id"].as_str() else { return Ok(()) };
+        let pace = self.feedback.lock().unwrap_or_else(PoisonError::into_inner).check(
+            user_id,
+            Duration::from_millis(400),
+            24,
+        );
+        if matches!(pace, Pace::Normal) {
+            self.answer(id, text).await?;
+        }
+        Ok(())
     }
 
     async fn answer(&self, id: &str, text: &str) -> Result<()> {
@@ -432,6 +670,10 @@ impl Bot {
             .await;
         Ok(())
     }
+}
+
+fn private_receipt(value: &Value, chat_id: i64) -> Option<i64> {
+    value["message_id"].as_i64().filter(|id| *id > 0 && value["chat"]["id"] == chat_id)
 }
 
 fn keyboard() -> Value {

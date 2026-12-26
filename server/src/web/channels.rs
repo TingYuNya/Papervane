@@ -17,11 +17,13 @@ use crate::{
 const SELECT: &str = "SELECT c.id, c.telegram_chat_id, c.username, c.title, c.timezone, c.template_layout,
     c.alert_recipient_user_ids, c.disconnected_at, c.bot_can_post, c.status, c.last_permission_checked_at,
     c.permission_lost_at, c.created_at, c.updated_at,
-    (SELECT count(*) FROM subscriptions r WHERE r.channel_id = c.id),
-    (SELECT max(sent_at) FROM delivery_tasks t WHERE t.channel_id = c.id AND t.status = 'sent'),
-    (SELECT count(*) FROM delivery_tasks t WHERE t.channel_id = c.id AND t.status = 'failed'
+    (SELECT count(*) FROM subscriptions r WHERE r.channel_id = c.id AND r.workspace_id = c.workspace_id),
+    (SELECT max(sent_at) FROM delivery_tasks t WHERE t.channel_id = c.id
+        AND t.workspace_id = c.workspace_id AND t.status = 'sent'),
+    (SELECT count(*) FROM delivery_tasks t WHERE t.channel_id = c.id
+        AND t.workspace_id = c.workspace_id AND t.status = 'failed'
         AND t.updated_at > coalesce((SELECT max(o.updated_at) FROM delivery_tasks o
-            WHERE o.channel_id = c.id AND o.status IN ('sent', 'uncertain')), ''))
+            WHERE o.channel_id = c.id AND o.workspace_id = c.workspace_id AND o.status IN ('sent', 'uncertain')), ''))
     FROM telegram_channels c WHERE c.workspace_id = ?1";
 
 fn describe(row: &Row) -> rusqlite::Result<Value> {
@@ -103,11 +105,11 @@ pub async fn details(State(web): App, caller: Caller, Path((space, id)): Path<(S
     web.view(&caller, &space, |db, me| {
         let channel = load(db, me, &id)?;
         let manages = can_manage(db, me, &id)?;
-        let sql =
-            "SELECT id FROM delivery_tasks WHERE channel_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 5";
-        let recent: Vec<String> = list(db, sql, [&id], |row| row.get(0))?;
-        let sql = "SELECT count(*) FROM subscriptions WHERE channel_id = ?1 AND status = 'active'";
-        let active: i64 = db.query_row(sql, [&id], |row| row.get(0))?;
+        let sql = "SELECT id FROM delivery_tasks WHERE channel_id = ?1 AND workspace_id = ?2
+            ORDER BY created_at DESC, id DESC LIMIT 5";
+        let recent: Vec<String> = list(db, sql, [&id, &me.space], |row| row.get(0))?;
+        let sql = "SELECT count(*) FROM subscriptions WHERE channel_id = ?1 AND workspace_id = ?2 AND status = 'active'";
+        let active: i64 = db.query_row(sql, [&id, &me.space], |row| row.get(0))?;
         Ok(json!({
             "can_manage": manages,
             "can_remove": false,
@@ -115,7 +117,7 @@ pub async fn details(State(web): App, caller: Caller, Path((space, id)): Path<(S
             "active_subscription_count": active,
             "last_sent_at": channel["last_sent_at"],
             "consecutive_failures": channel["consecutive_failures"],
-            "recent_deliveries": deliveries::describe(db, &recent)?,
+            "recent_deliveries": deliveries::describe(db, &me.space, &recent)?,
             "alert_recipient_options": if manages { recipients(db, &id)? } else { Vec::new() },
             "channel": channel,
         }))

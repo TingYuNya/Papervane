@@ -19,10 +19,13 @@ pub mod delivery;
 pub mod demo;
 pub mod logging;
 pub mod manage;
+pub mod patrol;
+pub mod preferences;
 pub mod rules;
 pub mod source;
 pub mod store;
 pub mod telegram;
+pub mod translation;
 pub mod web;
 
 use std::{future::Future, pin::Pin};

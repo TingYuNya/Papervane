@@ -14,7 +14,7 @@ use super::{Answer, App, Body, Failure, Me, Params, Seen, Web, auth::Caller, cha
 use crate::{
     manage,
     rules::{Kind, refuse, refuse_as},
-    source::{SourceError, XUser, parse_username},
+    source::{SourceError, XUser, lookup_with_timeout, parse_username},
     store::{Followed, find, list},
 };
 
@@ -59,13 +59,14 @@ async fn lookup(web: &Web, user: &str, username: &str) -> Result<XUser> {
     if !web.lookups.allow(user) {
         return refuse_as(Kind::Busy, "操作太快，请稍等两秒再试。");
     }
-    let (kind, message) = match web.source.lookup(username).await {
-        Ok(user) => return Ok(user),
-        Err(SourceError::NotFound) => (Kind::Invalid, "没有查到这个账号，请核对用户名，或稍后重试。"),
-        Err(SourceError::Denied) => (Kind::Invalid, "这个账号受保护或已停用，无法读取公开内容。"),
-        Err(SourceError::RateLimited(_)) => (Kind::Unavailable, "查询过于频繁，请稍后重试。"),
-        Err(_) => (Kind::Unavailable, "暂时连不上公开采集服务，请稍后重试。"),
-    };
+    let (kind, message) =
+        match lookup_with_timeout(web.source.as_ref(), username, std::time::Duration::from_secs(30)).await {
+            Ok(user) => return Ok(user),
+            Err(SourceError::NotFound) => (Kind::Invalid, "没有查到这个账号，请核对用户名，或稍后重试。"),
+            Err(SourceError::Denied) => (Kind::Invalid, "这个账号受保护或已停用，无法读取公开内容。"),
+            Err(SourceError::RateLimited(_)) => (Kind::Unavailable, "查询过于频繁，请稍后重试。"),
+            Err(_) => (Kind::Unavailable, "暂时连不上公开采集服务，请稍后重试。"),
+        };
     refuse_as(kind, message)
 }
 

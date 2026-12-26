@@ -146,7 +146,7 @@ pub struct Query {
 pub struct Page {
     pub posts: Vec<RawPost>,
     pub next: Option<String>,
-    /// 来源没给完，也没给续读凭据。中间可能缺帖。
+    /// 本页可能缺帖。仍可按 next 继续读取，但本次读取不能推进位置。
     pub truncated: bool,
     /// 来自只有近期内容的备用来源。帖子照发，但不能据此认定没有遗漏。
     pub partial: bool,
@@ -170,6 +170,18 @@ pub enum SourceError {
 pub trait PostSource: Send + Sync {
     fn lookup<'a>(&'a self, username: &'a str) -> Fut<'a, Result<XUser, SourceError>>;
     fn timeline<'a>(&'a self, query: &'a Query) -> Fut<'a, Result<Page, SourceError>>;
+}
+
+/// 单次 HTTP 请求的时限不能约束所有来源依次查询的总耗时。
+pub(crate) async fn lookup_with_timeout(
+    source: &dyn PostSource,
+    username: &str,
+    budget: std::time::Duration,
+) -> Result<XUser, SourceError> {
+    tokio::time::timeout(budget, source.lookup(username)).await.unwrap_or_else(|_| {
+        log::warn!("账号资料查询超时，本次未能核实");
+        Err(SourceError::Network)
+    })
 }
 
 /// 帖号按数值比较。X 的帖号随时间递增。

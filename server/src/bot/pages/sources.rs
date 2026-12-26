@@ -10,7 +10,7 @@ use crate::{
     clock,
     manage::{self, Impact},
     rules::refuse,
-    source::{SourceError, parse_username},
+    source::{SourceError, lookup_with_timeout, parse_username},
     store::{Channel, Followed, find},
 };
 
@@ -92,7 +92,14 @@ impl Bot {
         channel: Option<String>,
     ) -> Result<Page> {
         session.must_manage()?;
-        let verified = match self.source.lookup(username).await {
+        // 私聊和其他用户共用轮询。超出短预算就先记为待核实，让后台继续查询。
+        let verified = match lookup_with_timeout(
+            self.source.as_ref(),
+            username,
+            std::time::Duration::from_secs(8),
+        )
+        .await
+        {
             Ok(user) => Some(user),
             Err(SourceError::NotFound) => {
                 return refuse(
@@ -224,8 +231,9 @@ impl Bot {
 
     pub(super) fn channel(&self, session: &Session, id: &str) -> Result<Page> {
         let (channel, last) = self.store.read(|db| {
-            let sql = "SELECT max(sent_at) FROM delivery_tasks WHERE channel_id = ?1 AND status = 'sent'";
-            let last: Option<String> = find(db, sql, [id], |row| row.get(0))?.flatten();
+            let sql = "SELECT max(sent_at) FROM delivery_tasks
+                WHERE channel_id = ?1 AND workspace_id = ?2 AND status = 'sent'";
+            let last: Option<String> = find(db, sql, [id, &session.space.id], |row| row.get(0))?.flatten();
             Ok((Channel::get(db, &session.space.id, id)?, last))
         })?;
         let Some(channel) = channel else { return refuse(CHANGED) };

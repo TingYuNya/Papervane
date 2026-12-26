@@ -31,10 +31,10 @@ pub fn media(post: &StoredPost) -> Vec<Value> {
     post.media.iter().map(describe).collect()
 }
 
-pub fn describe(db: &Connection, ids: &[String]) -> Result<Vec<Value>> {
+pub fn describe(db: &Connection, space: &str, ids: &[String]) -> Result<Vec<Value>> {
     let mut records = Vec::new();
     for id in ids {
-        if let Some(task) = Task::load(db, id)? {
+        if let Some(task) = Task::for_workspace(db, id, space)? {
             records.push(record(db, &task)?);
         }
     }
@@ -179,7 +179,9 @@ fn query(db: &Connection, space: &str, search: &Search, default_limit: i64) -> R
     };
     let anchor: Option<String> = match &search.cursor {
         Some(id) => {
-            let sql = "SELECT created_at FROM delivery_tasks WHERE id = ?1 AND workspace_id = ?2";
+            let sql = "SELECT t.created_at FROM delivery_tasks t JOIN telegram_channels c
+                ON c.id = t.channel_id AND c.workspace_id = t.workspace_id
+                WHERE t.id = ?1 AND t.workspace_id = ?2";
             let Some(at) = find(db, sql, [id, space], |row| row.get(0))? else {
                 return refuse_as(Kind::Missing, "分页位置不存在，请刷新列表");
             };
@@ -189,7 +191,7 @@ fn query(db: &Connection, space: &str, search: &Search, default_limit: i64) -> R
     };
     let sql = "SELECT t.id FROM delivery_tasks t JOIN x_posts p ON p.id = t.post_id
         JOIN x_sources s ON s.id = p.x_source_id JOIN telegram_channels c ON c.id = t.channel_id
-        WHERE t.workspace_id = :space AND (:status IS NULL OR t.status = :status)
+        WHERE t.workspace_id = :space AND c.workspace_id = :space AND (:status IS NULL OR t.status = :status)
         AND (:channel IS NULL OR t.channel_id = :channel) AND (:source IS NULL OR p.x_source_id = :source)
         AND (:id IS NULL OR t.id = :id) AND (:from IS NULL OR (t.sent_at >= :from AND t.sent_at < :to))
         AND (:anchor IS NULL OR (t.created_at, t.id) < (:anchor, :cursor))
@@ -223,7 +225,9 @@ pub async fn recent(
     Path(space): Path<String>,
     Params(search): Params<Search>,
 ) -> Answer {
-    web.view(&caller, &space, |db, me| Ok(describe(db, &query(db, &me.space, &search, 100)?.0)?.into()))
+    web.view(&caller, &space, |db, me| {
+        Ok(describe(db, &me.space, &query(db, &me.space, &search, 100)?.0)?.into())
+    })
 }
 
 pub async fn page(
@@ -234,7 +238,7 @@ pub async fn page(
 ) -> Answer {
     web.view(&caller, &space, |db, me| {
         let (ids, more) = query(db, &me.space, &search, 50)?;
-        Ok(json!({"items": describe(db, &ids)?, "next_cursor": ids.last().filter(|_| more)}))
+        Ok(json!({"items": describe(db, &me.space, &ids)?, "next_cursor": ids.last().filter(|_| more)}))
     })
 }
 

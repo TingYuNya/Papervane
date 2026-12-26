@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import { expect, it, vi } from 'vitest'
 import { App } from '../App'
+import { PreviewResult } from '../screens/Preview'
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status })
 
@@ -28,4 +29,22 @@ it('读取失败可以再试', async () => {
 it('登录了但没有空间时提示先找机器人', async () => {
   open(() => json({ user: { id: 'u', first_name: '小林' }, workspaces: [], current_workspace: null }))
   expect(await screen.findByText('还差一步')).toBeTruthy()
+})
+
+it.each([
+  ['keyword_excluded', '原文含有要排除的关键词'],
+  ['keyword_required', '原文不含指定关键词'],
+] as const)('预览说明关键词未通过的原因 %s', (reason, explanation) => {
+  render(<PreviewResult result={{ matched: false, reason, media: [], messages: [] }} />)
+  expect(screen.getByText(explanation)).toBeTruthy()
+})
+
+it('预览保留模板正文，只在开启翻译时说明没有翻译', () => {
+  const result = { matched: true, reason: 'matched' as const, media: [], messages: [{ kind: 'text' as const, text: '【小猫】Cat', media_types: [] }] }
+  const { rerender } = render(<PreviewResult result={result} />)
+  expect(screen.getByText('【小猫】Cat')).toBeTruthy()
+  expect(screen.queryByText(/预览不翻译/)).toBeNull()
+  rerender(<PreviewResult result={{ ...result, translation_enabled: true }} />)
+  expect(screen.getByText(/预览不翻译/)).toBeTruthy()
+  expect(screen.getByText('【小猫】Cat')).toBeTruthy()
 })

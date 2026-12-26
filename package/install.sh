@@ -128,34 +128,60 @@ install_files() {
 # 停机后整份复制，保留最近 3 份。
 backup() {
   [[ -d "$DATA" ]] || return 0
-  local folder="$ROOT/var/backups/papervane" old
-  [[ -n "$(find "$DATA" -maxdepth 1 -type f -size +0 -print -quit)" ]] || return 0
-  install -d -m 700 "$folder"
-  tar -C "$DATA" -czf "$folder/$(date +%Y%m%d-%H%M%S).tar.gz" .
-  find "$folder" -name '*.tar.gz' -type f | sort -r | tail -n +4 | while IFS= read -r old; do rm -f "$old"; done
+  local folder="$ROOT/var/backups/papervane" old first temp file count
+  first="$(find "$DATA" -maxdepth 1 -type f -size +0 -print -quit)" || return 1
+  [[ -n "$first" ]] || return 0
+  install -d -m 700 "$folder" || return 1
+  # 同一秒内重试也不能覆盖上次备份。打包完整后才改名，按写入时间轮换。
+  temp="$(mktemp "$folder/$(date +%Y%m%d-%H%M%S).XXXXXXXX")" || return 1
+  if ! tar -C "$DATA" -czf "$temp" . || ! mv -n "$temp" "$temp.tar.gz" || [[ -e "$temp" ]]; then
+    rm -f "$temp"
+    return 1
+  fi
+  # 只清理本目录的常规归档，不进入导入前的备份目录，也不拆分文件名。
+  while :; do
+    count=0
+    old=""
+    for file in "$folder"/*.tar.gz; do
+      [[ -f "$file" && ! -L "$file" && "$file" != "$temp.tar.gz" ]] || continue
+      count=$((count + 1))
+      if [[ -z "$old" || "$file" -ot "$old" ]]; then old="$file"; fi
+    done
+    [[ "$count" -le 2 ]] && break
+    rm -f "$old" || return 1
+  done
   say "已备份数据到 $folder"
+}
+
+# 仅恢复本次安装停掉的服务，不能启动原本停机的机器人。
+abort_deploy() {
+  local was_active="$1" reason="$2"
+  if [[ "$was_active" == 1 ]] && ! systemctl start papervane; then
+    fail "$reason 服务未能恢复，请查看：journalctl -u papervane -n 50"
+  fi
+  fail "$reason"
 }
 
 # 搬入旧版导出的数据。现有数据先挪到备份目录，没搬成就原样放回。
 import_old() {
-  local old="$1" aside=""
+  local old="$1" was_active="$2" aside="" folder="$ROOT/var/backups/papervane"
   if [[ -n "$(ls -A "$DATA")" ]]; then
     say "新程序里已经有数据，会先挪到备份目录，再换成旧版的数据。"
     if [[ "$(ask "输入 yes 继续：")" != yes ]]; then
-      systemctl start papervane
-      fail "已取消，原来的数据没有动。"
+      abort_deploy "$was_active" "已取消，原来的数据没有动。"
     fi
-    aside="$ROOT/var/backups/papervane/before-import-$(date +%Y%m%d-%H%M%S)"
-    install -d -m 700 "$(dirname "$aside")"
-    mv "$DATA" "$aside"
+    install -d -m 700 "$folder" || abort_deploy "$was_active" "无法创建备份目录。"
+    aside="$(mktemp -d "$folder/before-import-$(date +%Y%m%d-%H%M%S).XXXXXXXX")" ||
+      abort_deploy "$was_active" "无法创建导入前备份目录。"
+    mv "$DATA" "$aside/data"
     install -d -m 700 "$DATA"
   fi
   if ! (cd "$CONF" && "$APP/papervane" import "$old"); then
     if [[ -n "$aside" ]]; then
       rm -rf "$DATA"
-      mv "$aside" "$DATA"
-      systemctl start papervane
-      fail "旧数据没有搬进来，原来的数据已放回，服务照常运行。"
+      mv "$aside/data" "$DATA"
+      rmdir "$aside"
+      abort_deploy "$was_active" "旧数据没有搬进来，原来的数据已放回。"
     fi
     fail "旧数据没有搬进来，请按上面的提示处理后再试。"
   fi
@@ -184,19 +210,23 @@ finish() {
 }
 
 deploy() {
-  local binary old=""
+  local binary old="" was_active=0
   require_server
   if [[ "${1:-}" == import ]]; then
     [[ -f "${2:-}" ]] || fail "找不到旧数据文件，请写上它的位置。"
     old="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
   fi
   binary="$(pick_binary)"
-  [[ -f "$binary" && -f "$HERE/web/index.html" ]] || fail "安装包不完整，请重新下载解压。"
+  [[ -f "$binary" && -f "$HERE/web/index.html" && -f "$HERE/papervane.service" ]] ||
+    fail "安装包不完整，请重新下载解压。"
   if [[ "${1:-}" == config || ! -f "$ENV_FILE" ]]; then configure; fi
-  if systemctl is-active --quiet papervane; then systemctl stop papervane; fi
-  backup
+  if systemctl is-active --quiet papervane; then
+    systemctl stop papervane
+    was_active=1
+  fi
+  backup || abort_deploy "$was_active" "备份失败，已停止安装，请检查磁盘空间和目录权限。"
   install_files "$binary"
-  if [[ -n "$old" ]]; then import_old "$old"; fi
+  if [[ -n "$old" ]]; then import_old "$old" "$was_active"; fi
   start
   finish
 }

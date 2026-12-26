@@ -61,6 +61,7 @@ logs/
 /server/data/
 /data/
 !/server/src/store/schema.sql
+!/server/src/store/002_rule_preferences.sql
 
 # 新网页
 /web/node_modules/

@@ -79,11 +79,17 @@ struct TelegramState {
 pub struct FakeTelegram(Mutex<TelegramState>);
 
 impl FakeTelegram {
+    /// 仅供合成测试检查按钮结构。不要把消息内容打到日志。
+    pub fn calls(&self) -> Vec<Call> {
+        guard(&self.0).calls.clone()
+    }
+
     fn respond(&self, method: &str, params: Value, uploads: usize) -> Reply {
         let mut state = guard(&self.0);
         let to_channel = method.starts_with("send") && params["chat_id"] == CHANNEL;
         let expected = params["media"].as_array().map_or(1, Vec::len);
         let chat_id = params["chat_id"].clone();
+        let edited = params["message_id"].clone();
         let user_id = params["user_id"].clone();
         let error = if to_channel { state.script.pop_front().flatten() } else { None };
         state.calls.push(Call { method: method.into(), params, uploads, failed: error.is_some() });
@@ -92,6 +98,7 @@ impl FakeTelegram {
         }
         Ok(match method {
             "getMe" => json!({"id": BOT, "username": "demo_bot"}),
+            "editMessageText" => json!({"message_id": edited, "chat": {"id": chat_id}}),
             "getChatMember" => {
                 let can_post = user_id.as_i64().is_some_and(|id| state.publishers.contains(&id));
                 let status = if can_post { "administrator" } else { "member" };

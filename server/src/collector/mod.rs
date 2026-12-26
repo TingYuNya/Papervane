@@ -31,6 +31,50 @@ const CONCURRENCY: usize = 4;
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(150);
 
 const IDENTITY_RETRY: Duration = Duration::from_secs(600);
+const NORMAL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy)]
+struct Schedule {
+    base: Duration,
+    floor: Duration,
+}
+
+struct Activity {
+    /// 最近一次读到新帖的时间，未读到过则从首次正常采集起算。
+    since: Instant,
+    posted: bool,
+    next: Instant,
+}
+
+impl Activity {
+    fn update(&mut self, schedule: Schedule, posted: bool, issue: Option<&str>) {
+        let now = Instant::now();
+        if posted {
+            self.since = now;
+            self.posted = true;
+        }
+        let quiet = (now - self.since).as_secs();
+        let delay = match issue {
+            // 还有续页时优先补齐。来源不完整或保存失败时不把它当作账号冷清。
+            Some("backfill") => schedule.floor,
+            Some(_) => schedule.base,
+            None => match quiet {
+                0..300 if self.posted => schedule.floor,
+                900..3600 => schedule.base.max(Duration::from_secs(180)),
+                3600..21600 => schedule.base.max(Duration::from_secs(300)),
+                21600.. => schedule.base.max(Duration::from_secs(600)),
+                _ => schedule.base,
+            },
+        };
+        self.next = now + delay;
+    }
+}
+
+#[derive(Default)]
+struct Observation {
+    created: usize,
+    posted: bool,
+}
 
 /// 正常工作的关注关系：有启用中的规则，且频道能发帖。
 const ACTIVE_LINKS: &str = "FROM workspace_x_sources l JOIN x_sources s ON s.id = l.x_source_id
@@ -65,11 +109,17 @@ struct Continuation {
     newest: Option<String>,
     eligible: HashSet<String>,
     pages: usize,
+    /// 前面任何一页有缺口，即使最后一页完整，也不能前移读取位置。
+    truncated: bool,
+    partial: bool,
+    /// 来源暂时只给了编号、没有正文和附件。其他页或此前的采集可能已经保存了内容。
+    empty_posts: HashSet<String>,
 }
 
 #[derive(Default)]
 struct SourceState {
     wait_until: Option<Instant>,
+    activity: Option<Activity>,
     pending: Option<Continuation>,
     username: String,
     /// 连续失败的次数、原因和开始时间，成功一次就清零。
@@ -95,12 +145,40 @@ pub struct Collector {
     store: Arc<Store>,
     source: Arc<dyn PostSource>,
     gap: Duration,
+    schedule: Option<Schedule>,
     states: Mutex<HashMap<String, SourceState>>,
+    identity_cursor: Mutex<String>,
 }
 
 impl Collector {
     pub fn new(store: Arc<Store>, source: Arc<dyn PostSource>, gap: Duration) -> Self {
-        Self { store, source, gap, states: Mutex::default() }
+        Self {
+            store,
+            source,
+            gap,
+            schedule: None,
+            states: Mutex::default(),
+            identity_cursor: Mutex::default(),
+        }
+    }
+
+    /// 默认间隔可在活跃时缩到 30 秒。手动传入的其他间隔一律作为下限。
+    #[must_use]
+    pub fn with_adaptive_interval(mut self, base: Duration) -> Self {
+        let floor = if base == NORMAL { base / 2 } else { base };
+        self.schedule = Some(Schedule { base, floor });
+        self
+    }
+
+    /// 有付费来源或显式配置时，只降低冷清账号的读取频率。
+    #[must_use]
+    pub fn with_adaptive_interval_floor(mut self, base: Duration) -> Self {
+        self.schedule = Some(Schedule { base, floor: base });
+        self
+    }
+
+    pub fn tick_interval(&self) -> Duration {
+        self.schedule.map_or(NORMAL, |schedule| schedule.floor)
     }
 
     fn states(&self) -> MutexGuard<'_, HashMap<String, SourceState>> {
@@ -108,19 +186,31 @@ impl Collector {
     }
 
     fn resting(&self, source_id: &str) -> bool {
-        let until = self.states().get(source_id).and_then(|state| state.wait_until);
-        until.is_some_and(|until| Instant::now() < until)
+        let now = Instant::now();
+        self.states().get(source_id).is_some_and(|state| {
+            state.wait_until.is_some_and(|until| now < until)
+                || state.activity.as_ref().is_some_and(|activity| now < activity.next)
+        })
     }
 
     /// 完整跑一轮，返回新建的任务数。
     pub async fn run_once(&self) -> Result<usize> {
-        let waiting = self.verify_pending().await?;
-        self.upgrade_identities().await?;
+        // 已有线路优先入队。新账号的补核实或 RSS 身份升级可能连续访问多个来源，
+        // 不能让它们挡住本轮已经可以转发的帖子。
         let plans = self.store.read(load_plans)?;
-        self.states().retain(|id, state| {
-            state.wanted = waiting.contains(id) || plans.iter().any(|p| &p.source_id == id);
-            state.wanted || state.wait_until.is_some_and(|until| Instant::now() < until)
-        });
+        {
+            let mut states = self.states();
+            for state in states.values_mut() {
+                state.wanted = false;
+            }
+            for plan in &plans {
+                let state = states.entry(plan.source_id.clone()).or_default();
+                if state.username != plan.username {
+                    *state = SourceState { username: plan.username.clone(), ..Default::default() };
+                }
+                state.wanted = true;
+            }
+        }
         let ready = plans.into_iter().filter(|plan| !self.resting(&plan.source_id)).enumerate();
         // 最多同时读 4 个账号，且错开起步，免得给公开接口添乱。
         let created = stream::iter(ready)
@@ -132,21 +222,38 @@ impl Collector {
             })
             .map(|plan| self.collect(plan))
             .buffer_unordered(CONCURRENCY)
+            .inspect(|count| {
+                store::Pulse::beat(&self.store.pulse.collector);
+                if *count > 0 {
+                    self.store.work.notify_one();
+                }
+            })
             .fold(0, |total, count| async move { total + count })
             .await;
-        if created > 0 {
-            self.store.work.notify_one();
-        }
+        let waiting = self.refresh_identities().await?;
+        self.states().retain(|id, state| {
+            state.wanted |= waiting.contains(id);
+            state.wanted || state.wait_until.is_some_and(|until| Instant::now() < until)
+        });
         Ok(created)
     }
 
     async fn collect(&self, plan: Plan) -> usize {
-        let mut created = 0;
-        let work = self.read_timeline(&plan, &mut created);
+        let mut observed = Observation::default();
+        let work = self.read_timeline(&plan, &mut observed);
         let issue = match tokio::time::timeout(SOURCE_TIMEOUT, work).await {
             Ok(Ok(issue)) => {
                 if let Some(state) = self.states().get_mut(&plan.source_id) {
-                    *state = SourceState { pending: state.pending.take(), ..Default::default() };
+                    state.trouble = None;
+                    state.wait_until = None;
+                    state.strikes = 0;
+                    state.since = None;
+                    if let Some(schedule) = self.schedule {
+                        let now = Instant::now();
+                        let activity =
+                            state.activity.get_or_insert(Activity { since: now, posted: false, next: now });
+                        activity.update(schedule, observed.posted, issue);
+                    }
                 }
                 issue
             }
@@ -156,7 +263,7 @@ impl Collector {
         if self.store.write(|db| save_health(db, &plan, issue)).is_err() {
             log::error!("账号 {} 的采集状态没有保存成功", plan.source_id);
         }
-        created
+        observed.created
     }
 
     /// 记下失败并决定歇多久，返回要展示给用户的状况。
@@ -166,6 +273,16 @@ impl Collector {
         let state = states.entry(source_id.to_owned()).or_default();
         username.clone_into(&mut state.username);
         state.wanted = true;
+        let trouble = match error {
+            SourceError::NotFound => Stuck::Missing,
+            SourceError::Denied => Stuck::Denied,
+            _ => Stuck::Unreadable,
+        };
+        // 不同原因分别核实。两次断网后第一次查不到账号，仍只能算一次。
+        if state.trouble != Some(trouble) {
+            state.strikes = 0;
+            state.since = None;
+        }
         state.strikes = (state.strikes + 1).min(32);
         state.since.get_or_insert_with(Instant::now);
         let strikes = state.strikes;
@@ -174,25 +291,27 @@ impl Collector {
             let seconds = (base << strikes.saturating_sub(from).min(10)).min(most);
             Duration::from_secs_f64(seconds as f64 * rand::random_range(0.85..1.0))
         };
-        let (trouble, wait, issue) = match error {
+        let (wait, issue) = match error {
             SourceError::RateLimited(after) => {
-                let asked = after.map(|seconds| Duration::from_secs(seconds as u64));
-                (Stuck::Unreadable, asked.unwrap_or_else(|| growing(30, 1, 300)), "rate_limited")
+                let asked = after.map(|seconds| Duration::from_secs(seconds.clamp(1, 86_400) as u64));
+                (asked.unwrap_or_else(|| growing(30, 1, 300)), "rate_limited")
             }
-            SourceError::NotFound if strikes >= 3 => {
-                (Stuck::Missing, growing(300, 1, 1800), "account_missing")
-            }
-            SourceError::NotFound => (Stuck::Missing, growing(300, 1, 1800), "source_unavailable"),
-            SourceError::Denied => (Stuck::Denied, growing(300, 1, 1800), "account_denied"),
+            SourceError::NotFound if strikes >= 3 => (growing(300, 1, 1800), "account_missing"),
+            SourceError::NotFound => (growing(300, 1, 1800), "source_unavailable"),
+            SourceError::Denied => (growing(300, 1, 1800), "account_denied"),
             SourceError::Network | SourceError::Invalid | SourceError::Unauthorized => {
-                // 续读凭据可能失效了，丢掉它，下轮从已保存的位置重读。
-                state.pending = None;
                 // 偶发故障很常见，前两次下轮照常再试。
                 let wait = if strikes < 3 { Duration::ZERO } else { growing(60, 3, 300) };
-                (Stuck::Unreadable, wait, "source_unavailable")
+                (wait, "source_unavailable")
             }
         };
+        // 只有明确限流时继续保留续读凭据，其他错误下轮从安全位置重读。
+        if !matches!(error, SourceError::RateLimited(_)) {
+            state.pending = None;
+        }
         state.trouble = Some(trouble);
+        state.activity = None;
+        let wait = self.schedule.map_or(wait, |schedule| wait.max(schedule.floor));
         state.wait_until = (!wait.is_zero()).then(|| Instant::now() + wait);
         issue
     }
@@ -207,11 +326,20 @@ impl Collector {
         stuck.filter_map(|state| Some((state.username.clone(), state.trouble?))).collect()
     }
 
+    /// 仍在关注的账号和最近一次读取是否成功。原因变化、停用和取消关注都不算恢复。
+    pub(crate) fn watched(&self) -> HashMap<String, bool> {
+        self.states()
+            .values()
+            .filter(|state| state.wanted)
+            .map(|state| (state.username.clone(), state.trouble.is_none()))
+            .collect()
+    }
+
     /// 返回要展示给用户的采集状况，空表示一切正常。
     async fn read_timeline(
         &self,
         plan: &Plan,
-        created: &mut usize,
+        observed: &mut Observation,
     ) -> Result<Option<&'static str>, SourceError> {
         // 规则或关注有变动，旧的续读进度就不再适用。
         let pending = self.states().get_mut(&plan.source_id).and_then(|state| state.pending.take());
@@ -221,10 +349,12 @@ impl Collector {
             newest: None,
             eligible: plan.links.iter().map(|link| link.id.clone()).collect(),
             pages: 0,
+            truncated: false,
+            partial: false,
+            empty_posts: HashSet::new(),
         });
 
         let mut posts: Vec<RawPost> = Vec::new();
-        let (mut truncated, mut partial) = (false, false);
         let mut failure = None;
         for _ in 0..PAGES_PER_ROUND {
             // 中途失去资格的关注关系不能享用这次的进度，要从自己的位置重读。
@@ -244,14 +374,15 @@ impl Collector {
             match self.source.timeline(&query).await {
                 Ok(page) => {
                     posts.extend(page.posts);
-                    (truncated, partial) = (page.truncated, partial || page.partial);
+                    progress.truncated |= page.truncated;
+                    progress.partial |= page.partial;
                     progress.pages += 1;
                     progress.cursor = page.next.unwrap_or_default();
                     if progress.cursor.is_empty() {
                         break;
                     }
                     if progress.pages >= 256 {
-                        (truncated, progress.cursor) = (true, String::new());
+                        (progress.truncated, progress.cursor) = (true, String::new());
                         break;
                     }
                 }
@@ -264,8 +395,13 @@ impl Collector {
             }
         }
 
-        let (count, newest, storage_ok) = self.save_posts(plan, &progress.eligible, posts);
-        *created += count;
+        let (count, newest, storage_ok) = self.save_posts(plan, &mut progress, posts);
+        observed.created += count;
+        // 按账号自身的发帖活动分级。即使这条帖子被某条规则过滤，也算有新帖。
+        observed.posted = count > 0
+            || (!progress.partial
+                && !progress.truncated
+                && newest.as_deref().and_then(id_number) > plan.since.as_deref().and_then(id_number));
         let more = !progress.cursor.is_empty();
         if storage_ok {
             progress.newest = newer(progress.newest.take(), newest);
@@ -273,6 +409,21 @@ impl Collector {
         if !storage_ok {
             return Ok(Some("storage_error"));
         }
+        if !more && !progress.empty_posts.is_empty() {
+            let missing = self.store.read(|db| {
+                for id in &progress.empty_posts {
+                    if !exists(db, "SELECT 1 FROM x_posts WHERE x_post_id = ?1", [id])? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            });
+            match missing {
+                Ok(gap) => progress.truncated |= gap,
+                Err(_) => return Ok(Some("storage_error")),
+            }
+        }
+        let (truncated, partial) = (progress.truncated, progress.partial);
         if more {
             self.states().entry(plan.source_id.clone()).or_default().pending = Some(progress);
         } else if !truncated && !partial {
@@ -285,9 +436,10 @@ impl Collector {
         }
         match failure {
             Some(error) => Err(error),
+            None if more => Ok(Some("backfill")),
             None if partial => Ok(Some("backup_source")),
             None if truncated => Ok(Some("history_gap")),
-            None => Ok(more.then_some("backfill")),
+            None => Ok(None),
         }
     }
 
@@ -295,7 +447,7 @@ impl Collector {
     fn save_posts(
         &self,
         plan: &Plan,
-        eligible: &HashSet<String>,
+        progress: &mut Continuation,
         mut posts: Vec<RawPost>,
     ) -> (usize, Option<String>, bool) {
         posts.sort_by_key(|post| id_number(&post.id));
@@ -306,7 +458,7 @@ impl Collector {
             let links: HashSet<String> = plan
                 .links
                 .iter()
-                .filter(|link| eligible.contains(&link.id))
+                .filter(|link| progress.eligible.contains(&link.id))
                 .filter(|link| {
                     let since = link.since.as_deref().and_then(id_number);
                     post.uses_original_id || since.is_none() || number > since
@@ -323,6 +475,17 @@ impl Collector {
                 };
                 match self.store.write(|db| ingest::persist(db, &origin, &post, &content)) {
                     Ok(Some(count)) => created += count,
+                    Ok(None)
+                        if content.text.is_empty()
+                            && content.media.is_empty()
+                            && number.is_some()
+                            && !post.uses_original_id
+                            && post.author.as_ref().is_none_or(|author| {
+                                author.eq_ignore_ascii_case(&plan.username) || *author == plan.user_id
+                            }) =>
+                    {
+                        progress.empty_posts.insert(post.id.clone());
+                    }
                     Ok(None) => log::warn!("账号 {} 有一条帖子无法辨认，已跳过", plan.source_id),
                     Err(_) => {
                         log::error!("账号 {} 有一条帖子保存失败，下轮重试", plan.source_id);
@@ -338,57 +501,74 @@ impl Collector {
         (created, newest, ok)
     }
 
-    /// 添加时没能联网核实的账号，在这里补核实。返回还在等核实的账号。
-    async fn verify_pending(&self) -> Result<HashSet<String>> {
-        let sql = "SELECT DISTINCT s.id, s.username FROM x_sources s
-                   JOIN workspace_x_sources l ON l.x_source_id = s.id AND l.status = 'enabled'
-                   WHERE s.status = 'pending_verification' ORDER BY s.id";
-        let waiting: Vec<(String, String)> =
-            self.store.read(|db| list(db, sql, [], |row| Ok((row.get(0)?, row.get(1)?))))?;
-        let mut remaining = HashSet::new();
-        for (id, username) in waiting {
-            if !self.resting(&id) {
-                match self.source.lookup(&username).await {
-                    Ok(user) => {
-                        if self.store.write(|db| apply_user(db, &id, &user)).is_err() {
-                            log::warn!("账号 {id} 的核实结果与原资料不符，未采用");
-                        }
-                        self.states().remove(&id);
-                        continue;
-                    }
-                    Err(error) => _ = self.back_off(&id, &username, &error),
-                }
+    /// 待核实账号和只有 RSS 用户名的账号共用一轮查询预算。
+    /// 下一轮从上次核实的编号之后开始，避免慢账号一直挤掉后面的账号。
+    async fn refresh_identities(&self) -> Result<HashSet<String>> {
+        let after = self.identity_cursor.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let sql = "SELECT DISTINCT s.id, s.username, s.status = 'pending_verification'
+                   FROM x_sources s JOIN workspace_x_sources l ON l.x_source_id = s.id AND l.status = 'enabled'
+                   WHERE s.status = 'pending_verification' OR (s.status = 'active' AND s.x_user_id LIKE 'rss:%')
+                   ORDER BY s.id <= ?1, s.id";
+        let jobs: Vec<(String, String, bool)> = self
+            .store
+            .read(|db| list(db, sql, [after], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))))?;
+        let mut waiting = jobs.iter().filter(|job| job.2).map(|job| job.0.clone()).collect::<HashSet<_>>();
+        let deadline = Instant::now() + SOURCE_TIMEOUT;
+        let mut attempted = false;
+        for (id, username, pending) in jobs {
+            let key = if pending { id.clone() } else { format!("identity:{id}") };
+            if self.states().get(&key).is_some_and(|state| state.username != username) {
+                self.states().remove(&key);
             }
-            remaining.insert(id);
-        }
-        Ok(remaining)
-    }
-
-    /// 只从 RSS 认得的账号没有数字编号，每隔一阵再查一次，查到就补上。
-    async fn upgrade_identities(&self) -> Result<()> {
-        let sql = "SELECT DISTINCT s.id, s.username FROM x_sources s
-                   JOIN workspace_x_sources l ON l.x_source_id = s.id AND l.status = 'enabled'
-                   WHERE s.status = 'active' AND s.x_user_id LIKE 'rss:%' ORDER BY s.id";
-        let unnumbered: Vec<(String, String)> =
-            self.store.read(|db| list(db, sql, [], |row| Ok((row.get(0)?, row.get(1)?))))?;
-        for (id, username) in unnumbered {
-            let key = format!("identity:{id}");
             if self.resting(&key) {
                 continue;
             }
-            match self.source.lookup(&username).await {
-                Ok(user) if !feed_identity(&user.id) => {
-                    if self.store.write(|db| apply_user(db, &id, &user)).is_err() {
-                        log::warn!("账号 {id} 的核实结果与原资料不符，未采用");
+            if Instant::now() >= deadline {
+                break;
+            }
+            let answer = tokio::time::timeout_at(deadline, self.source.lookup(&username)).await;
+            store::Pulse::beat(&self.store.pulse.collector);
+            let answer = match answer {
+                Ok(answer) => answer,
+                // 只用到上个账号剩下的时间，不算本账号失败。保留游标，下一轮从这里开始。
+                Err(_) if attempted => break,
+                Err(_) => {
+                    log::warn!("账号 {id} 补核实超时，已结束本轮查询");
+                    Err(SourceError::Network)
+                }
+            };
+            attempted = true;
+            *self.identity_cursor.lock().unwrap_or_else(PoisonError::into_inner) = id.clone();
+            let failure = match answer {
+                Ok(user) if pending || !feed_identity(&user.id) => {
+                    if self.store.write(|db| apply_user(db, &id, &user)).is_ok() {
+                        let mut states = self.states();
+                        states.remove(&key);
+                        // RSS 占位编号查不到时，下一轮可用新编号再读。来源限流和访问限制照旧，
+                        // 恢复提醒仍以真正读到时间线为准。
+                        if !pending
+                            && let Some(state) = states.get_mut(&id)
+                            && state.trouble == Some(Stuck::Missing)
+                        {
+                            state.wait_until = self.schedule.map(|schedule| Instant::now() + schedule.floor);
+                        }
+                        waiting.remove(&id);
+                        continue;
                     }
+                    log::warn!("账号 {id} 的核实结果与原资料不符，未采用");
+                    SourceError::Invalid
                 }
-                _ => {
-                    let wait_until = Some(Instant::now() + IDENTITY_RETRY);
-                    self.states().insert(key, SourceState { wait_until, ..Default::default() });
-                }
+                Ok(_) => SourceError::Invalid,
+                Err(error) => error,
+            };
+            if pending {
+                self.back_off(&id, &username, &failure);
+            } else {
+                let wait_until = Some(Instant::now() + IDENTITY_RETRY);
+                self.states().insert(key, SourceState { username, wait_until, ..Default::default() });
             }
         }
-        Ok(())
+        Ok(waiting)
     }
 }
 

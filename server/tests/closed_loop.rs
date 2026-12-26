@@ -317,6 +317,31 @@ async fn 取消关注和解绑会停掉排队() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn 错连其他空间频道的旧规则不挤占三条有效线路() {
+    let world = World::new(false, true).unwrap();
+    world.set_up().await.unwrap();
+    run(&world, "INSERT INTO workspaces (id, name, created_at, updated_at)
+        SELECT 'elsewhere', '另一个空间', created_at, updated_at FROM workspaces LIMIT 1;
+        INSERT INTO telegram_channels (id, workspace_id, telegram_chat_id, title, created_at, updated_at)
+        SELECT 'other', 'elsewhere', -505, '其他频道', created_at, updated_at FROM telegram_channels;
+        INSERT INTO subscriptions (id, workspace_id, channel_id, x_source_id, created_by_user_id, created_at, updated_at)
+        SELECT 'legacy', workspace_id, 'other', x_source_id, created_by_user_id, created_at, updated_at
+        FROM subscriptions");
+    for name in ["cat_two", "cat_three"] {
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        world.say("𝕏 账号").await.unwrap();
+        world.press("添加 X 账号").await.unwrap();
+        world.say(name).await.unwrap();
+        world.press("确认添加").await.unwrap();
+        world.press("确认并开始转发").await.unwrap();
+    }
+    let valid = "SELECT count(*) || '' FROM subscriptions r JOIN telegram_channels c
+        ON c.id = r.channel_id AND c.workspace_id = r.workspace_id";
+    assert_eq!(text(&world, valid).as_deref(), Some("3"));
+    assert!(world.store.read(papervane::rules::over_limit).unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn 普通用户最多三条线路() {
     let world = World::new(false, true).unwrap();
     world.set_up().await.unwrap();

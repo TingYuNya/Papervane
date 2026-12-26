@@ -15,6 +15,10 @@ const SWAP_SECONDS: i64 = 300;
 /// 线路算在创建者名下。没有创建者的老规则算在个人空间主人名下。要求规则别名 `r`、空间别名 `w`。
 pub const OWNER: &str = "coalesce(r.created_by_user_id, w.personal_owner_user_id)";
 
+// 和规则列表、采集计划使用同一归属条件。暂停仍计数，错连其他空间频道的旧行不占名额。
+const ROUTES: &str = "FROM subscriptions r JOIN workspaces w ON w.id = r.workspace_id
+    JOIN telegram_channels c ON c.id = r.channel_id AND c.workspace_id = r.workspace_id";
+
 impl Filters {
     pub const fn everything() -> Self {
         Self {
@@ -55,7 +59,7 @@ pub fn over_limit(db: &Connection) -> Result<Vec<String>> {
     let sql = format!(
         "SELECT ranked.id FROM (
             SELECT r.id, row_number() OVER (PARTITION BY {OWNER} ORDER BY r.created_at, r.id) AS place, {OWNER} AS owner
-            FROM subscriptions r JOIN workspaces w ON w.id = r.workspace_id
+            {ROUTES}
          ) ranked LEFT JOIN telegram_users u ON u.id = ranked.owner
          WHERE place > ?1 AND owner IS NOT NULL AND (u.id IS NULL OR NOT {IS_ADMIN})"
     );
@@ -63,9 +67,7 @@ pub fn over_limit(db: &Connection) -> Result<Vec<String>> {
 }
 
 fn count(db: &Connection, user_id: &str) -> Result<i64> {
-    let sql = format!(
-        "SELECT count(*) FROM subscriptions r JOIN workspaces w ON w.id = r.workspace_id WHERE {OWNER} = ?1"
-    );
+    let sql = format!("SELECT count(*) {ROUTES} WHERE {OWNER} = ?1");
     Ok(db.query_row(&sql, [user_id], |row| row.get(0))?)
 }
 
@@ -107,7 +109,7 @@ pub fn reserve(db: &Connection, user: &User) -> Result<()> {
 /// 删除规则前登记，名额算回创建者，哪怕是队友删的。
 pub fn release(db: &Connection, rule_id: &str) -> Result<()> {
     let sql = format!(
-        "SELECT u.id FROM subscriptions r JOIN workspaces w ON w.id = r.workspace_id
+        "SELECT u.id {ROUTES}
          JOIN telegram_users u ON u.id = {OWNER} WHERE r.id = ?1 AND NOT {IS_ADMIN}"
     );
     let Some(owner) = find(db, &sql, [rule_id], |row| row.get::<_, String>(0))? else { return Ok(()) };

@@ -135,10 +135,23 @@ impl PostSource for XApi {
     }
 }
 
+/// 引用或附件读不到，不代表账号不存在或时间线本身缺帖。
+fn expansion_error(error: &Value) -> bool {
+    let field = text(&error["parameter"]);
+    EXPANSIONS.split(',').any(|name| name == field)
+        || matches!(
+            field,
+            "referenced_tweets.id"
+                | "referenced_tweets.id.attachments.media_keys"
+                | "referenced_posts"
+                | "referenced_posts.id"
+        )
+}
+
 /// 状态 200 时也可能只带错误说明。认得出是账号的问题才归到账号头上。
 fn problem(body: &Value) -> SourceError {
     let mut found = SourceError::Invalid;
-    for error in array(&body["errors"]) {
+    for error in array(&body["errors"]).iter().filter(|error| !expansion_error(error)) {
         let kind = format!("{} {}", text(&error["type"]), text(&error["title"])).to_lowercase();
         if kind.contains("not-found") || kind.contains("not found") {
             found = SourceError::NotFound;
@@ -175,25 +188,63 @@ fn parse_user(body: &Value, expected: &str) -> Result<XUser, SourceError> {
 }
 
 fn parse_timeline(body: &Value, query: &Query) -> Result<Page, SourceError> {
-    // 没有新帖时整个 data 字段都不出现，但一定有 meta。
-    if !body["data"].is_array() && (truthy(&body["errors"]) || !body["meta"].is_object()) {
+    let meta = &body["meta"];
+    // 没有新帖时可以省略 data，但要明确说明结果为零。
+    let rows = match body.get("data") {
+        Some(Value::Array(rows)) => rows.as_slice(),
+        None if meta["result_count"] == 0 => &[],
+        _ => return Err(problem(body)),
+    };
+    let posts: Vec<_> = rows
+        .iter()
+        .filter_map(|item| {
+            let mut post = convert(item, &body["includes"])?;
+            post.created_at?;
+            post.author = Some(query.username.clone());
+            // 纯附件、受限提示和引用也可以单独成帖。完全没有可入库内容的记录算缺口。
+            if post.text.trim().is_empty() && post.media.is_empty() {
+                let rendered = content::normalize(&post);
+                if rendered.text.is_empty() && rendered.media.is_empty() {
+                    return None;
+                }
+            }
+            Some(post)
+        })
+        .collect();
+
+    // 顶层帖子完整时，单独缺少 includes 不影响进度。只有错误的响应不能当作正常空页。
+    let failed = match &body["errors"] {
+        Value::Null => false,
+        Value::Array(errors) => errors.iter().any(|error| posts.is_empty() || !expansion_error(error)),
+        _ => true,
+    };
+    if posts.is_empty() && failed {
         return Err(problem(body));
     }
-    let posts = array(&body["data"]).iter().filter_map(|item| {
-        let mut post = convert(item, &body["includes"])?;
-        post.author = Some(query.username.clone());
-        post.created_at.is_some().then_some(post)
-    });
-    let next = text(&body["meta"]["next_token"]);
-    let valid = next.len() <= 1024
-        && next.bytes().all(|b| b.is_ascii_graphic())
-        && Some(next) != query.cursor.as_deref();
-    Ok(Page {
-        posts: posts.collect(),
-        next: (valid && !next.is_empty()).then(|| next.to_owned()),
-        truncated: !valid,
-        partial: false,
-    })
+    let mut truncated = failed
+        || posts.len() != rows.len()
+        || !meta.is_object()
+        || meta.get("result_count").is_some_and(|n| n.as_u64() != Some(rows.len() as u64));
+    // 保留可用的下一页。采集员会跨页记住缺口，等完整重读后才前移位置。
+    let next = match &meta["next_token"] {
+        Value::Null => None,
+        Value::String(next) if next.is_empty() => None,
+        Value::String(next)
+            if next.len() <= 1024
+                && next.bytes().all(|b| b.is_ascii_graphic())
+                && Some(next) != query.cursor.as_ref() =>
+        {
+            Some(next.clone())
+        }
+        _ => {
+            truncated = true;
+            None
+        }
+    };
+    if truncated && posts.is_empty() && next.is_none() {
+        return Err(SourceError::Invalid);
+    }
+    Ok(Page { posts, next, truncated, partial: false })
 }
 
 fn convert(item: &Value, includes: &Value) -> Option<RawPost> {
@@ -433,5 +484,127 @@ mod tests {
         assert_eq!(parse(json!({})), SourceError::Invalid);
         assert!(parse_timeline(&json!({"meta": {"result_count": 0}}), &query()).unwrap().posts.is_empty());
         assert_eq!(parse_user(&error("resource-not-found"), "nasa").unwrap_err(), SourceError::NotFound);
+    }
+
+    fn row(id: &str) -> Value {
+        json!({"id": id, "text": format!("帖子{id}"), "created_at": clock::iso(clock::now())})
+    }
+
+    #[test]
+    fn 顶层帖子有缺口时保留可用帖子和续页() {
+        for bad in [json!({"id": "11"}), row("bad"), Value::Null, json!({"id": "11", "created_at": 1})] {
+            let body = json!({"data": [row("12"), bad], "meta": {"result_count": 2, "next_token": "a"}});
+            let page = parse_timeline(&body, &query()).unwrap();
+            assert!(page.truncated, "{body}");
+            assert_eq!(page.next.as_deref(), Some("a"));
+            assert_eq!(page.posts.len(), 1);
+            assert_eq!(page.posts[0].id, "12");
+        }
+        let body = json!({"data": [null], "meta": {"next_token": "a"}});
+        let page = parse_timeline(&body, &query()).unwrap();
+        assert!(page.truncated && page.posts.is_empty());
+        assert_eq!(page.next.as_deref(), Some("a"));
+        let repeated = Query { cursor: page.next, ..query() };
+        assert_eq!(parse_timeline(&body, &repeated).unwrap_err(), SourceError::Invalid);
+    }
+
+    #[test]
+    fn 不把错误响应或损坏的分页信息当作正常末页() {
+        for body in [
+            json!({"meta": {"result_count": 1}}),
+            json!({"data": {}, "meta": {"result_count": 0}}),
+            json!({"data": [], "errors": [{"title": "Unknown"}]}),
+            json!({"data": [{"id": "11"}], "meta": {"result_count": 1}}),
+        ] {
+            assert_eq!(parse_timeline(&body, &query()).unwrap_err(), SourceError::Invalid);
+        }
+        for body in [
+            json!({"data": [row("12")], "meta": {"result_count": 2}}),
+            json!({"data": [row("12")], "meta": {"next_token": 123}}),
+            json!({"data": [row("12")], "errors": [{"title": "backend error"}], "meta": {}}),
+        ] {
+            let page = parse_timeline(&body, &query()).unwrap();
+            assert!(page.truncated && page.next.is_none() && page.posts.len() == 1, "{body}");
+        }
+        for body in [json!({"meta": {"result_count": 0}}), json!({"data": [], "meta": {}})] {
+            let page = parse_timeline(&body, &query()).unwrap();
+            assert!(!page.truncated && page.posts.is_empty());
+        }
+    }
+
+    #[test]
+    fn 引用内容不完整不等于时间线缺帖() {
+        let mut post = row("12");
+        post["referenced_tweets"] = json!([{"type": "quoted", "id": "5"}]);
+        let body = json!({
+            "data": [post], "meta": {"result_count": 1},
+            "includes": {"tweets": [{"id": "6", "text": "没有时间戳"}]},
+            "errors": [{"parameter": "referenced_tweets.id", "resource_id": "5",
+                        "type": "https://api.x.com/2/problems/resource-not-found"}],
+        });
+        let page = parse_timeline(&body, &query()).unwrap();
+        assert!(!page.truncated && page.posts.len() == 1);
+        let only_error = json!({"errors": body["errors"], "meta": {"result_count": 0}});
+        assert_eq!(parse_timeline(&only_error, &query()).unwrap_err(), SourceError::Invalid);
+    }
+
+    #[tokio::test]
+    async fn 跨轮续页也不会越过缺口且恢复后只补一次() {
+        use crate::{collector::Collector, demo::World};
+        use std::{
+            sync::{Arc, Mutex},
+            time::Duration,
+        };
+
+        struct Feed(Mutex<std::vec::IntoIter<(Option<&'static str>, Value)>>);
+
+        impl PostSource for Feed {
+            fn lookup<'a>(&'a self, _: &'a str) -> Fut<'a, Result<XUser, SourceError>> {
+                unreachable!()
+            }
+
+            fn timeline<'a>(&'a self, query: &'a Query) -> Fut<'a, Result<Page, SourceError>> {
+                Box::pin(async move {
+                    let (cursor, body) = self.0.lock().unwrap().next().unwrap();
+                    assert_eq!(query.cursor.as_deref(), cursor);
+                    parse_timeline(&body, query)
+                })
+            }
+        }
+
+        let world = World::new(true, false).unwrap();
+        world.set_up().await.unwrap();
+        let replies = vec![
+            (None, json!({"data": [row("10")], "meta": {}})),
+            (None, json!({"data": [row("15"), {"id": "14"}], "meta": {"next_token": "a"}})),
+            (Some("a"), json!({"data": [row("13")], "meta": {"next_token": "b"}})),
+            (Some("b"), json!({"data": [row("12")], "meta": {"next_token": "c"}})),
+            (Some("c"), json!({"data": [row("11")], "meta": {}})),
+            (None, json!({"data": [row("15"), row("14"), row("13"), row("12"), row("11")], "meta": {}})),
+        ];
+        let feed = Arc::new(Feed(Mutex::new(replies.into_iter())));
+        let collector = Collector::new(world.store.clone(), feed, Duration::ZERO);
+        let status = || -> (String, Option<String>) {
+            world
+                .store
+                .read(|db| {
+                    let sql = "SELECT last_seen_post_id, collection_issue FROM workspace_x_sources";
+                    Ok(db.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?)
+                })
+                .unwrap()
+        };
+        assert_eq!(collector.run_once().await.unwrap(), 1);
+        assert_eq!(collector.run_once().await.unwrap(), 3);
+        assert_eq!(status().0, "10");
+        assert_eq!(collector.run_once().await.unwrap(), 1);
+        assert_eq!(status(), ("10".into(), Some("history_gap".into())));
+        world.worker.run_due(50).await.unwrap();
+        assert_eq!(world.channel_calls().len(), 5);
+        assert_eq!(collector.run_once().await.unwrap(), 1);
+        assert_eq!(status(), ("15".into(), None));
+        world.worker.run_due(50).await.unwrap();
+        let sent = world.channel_calls();
+        assert_eq!(sent.len(), 6);
+        assert!(sent[5].text().starts_with("帖子14"));
     }
 }

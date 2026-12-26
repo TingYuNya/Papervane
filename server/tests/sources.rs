@@ -11,13 +11,14 @@ use axum::{
     http::StatusCode,
 };
 use papervane::{
+    Fut,
     alerts::Alerts,
     clock,
     collector::Collector,
     config::Secret,
     demo::{USER, World},
     source::{
-        PostSource, SourceError,
+        Page, PostSource, Query, SourceError, XUser,
         chain::{Backend, Fault, SourceChain},
         fxtwitter::FxTwitter,
         rss::Rss,
@@ -201,6 +202,44 @@ async fn 备用源只送帖不推进位置恢复后补齐遗漏() {
 }
 
 #[tokio::test]
+async fn 已识别的空帖留待补齐且重复和无关作者不阻塞() {
+    check_duplicate_order(false).await;
+}
+
+#[tokio::test]
+async fn 同页先遇到空帖再遇到完整帖也能补齐() {
+    check_duplicate_order(true).await;
+}
+
+async fn check_duplicate_order(empty_first: bool) {
+    let lab = lab(None, false).await;
+    lab.set(|r| r.fx_timeline = fx_page(&[fx_post("10", "起点")]));
+    lab.round().await;
+    lab.set(|r| r.fx_timeline = fx_page(&[fx_post("12", "有效"), fx_post("11", "")]));
+    lab.round().await;
+    assert_eq!(lab.sent(), ["起点", "有效"]);
+    assert_eq!(lab.text("last_seen_post_id").as_deref(), Some("10"));
+    assert_eq!(lab.text("collection_issue").as_deref(), Some("history_gap"));
+
+    // 12 已保存，这次只有空壳。13 来自别的账号，两个都不应阻止前移。
+    lab.set(|r| {
+        let mut other = fx_post("13", "");
+        other["author"] = json!({"id": "8", "screen_name": "other"});
+        let [first, second] = if empty_first {
+            [fx_post("11", ""), fx_post("11", "补齐")]
+        } else {
+            [fx_post("11", "补齐"), fx_post("11", "")]
+        };
+        r.fx_timeline = fx_page(&[other, fx_post("12", ""), first, second]);
+    });
+    lab.round().await;
+    lab.round().await;
+    assert_eq!(lab.sent(), ["起点", "有效", "补齐"]);
+    assert_eq!(lab.text("last_seen_post_id").as_deref(), Some("12"));
+    assert_eq!(lab.text("collection_issue"), None);
+}
+
+#[tokio::test]
 async fn 同一条转帖经三个来源只发一次() {
     let lab = lab(Some(TOKEN), true).await;
     lab.set(|r| {
@@ -321,4 +360,297 @@ async fn 取消关注后不再提醒() {
     world.store.write(|db| Ok(db.execute("DELETE FROM workspace_x_sources", [])?)).unwrap();
     minutes(60, &collector, &mut alerts).await;
     assert!(world.private_messages("⚠️").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn 故障切换不能把网络错误当作账号失踪次数() {
+    let (world, collector, mut alerts) = watched().await;
+    world.fail_source(Some(SourceError::Network), false);
+    minutes(2, &collector, &mut alerts).await;
+    world.fail_source(Some(SourceError::NotFound), false);
+    minutes(1, &collector, &mut alerts).await;
+    let issue = "SELECT collection_issue FROM workspace_x_sources";
+    let issue: String = world.store.read(|db| Ok(db.query_row(issue, [], |row| row.get(0))?)).unwrap();
+    assert_eq!(issue, "source_unavailable");
+    world.fail_source(None, false);
+    world.publish("恢复", 0);
+    tokio::time::advance(Duration::from_secs(4 * 60)).await;
+    assert_eq!(collector.run_once().await.unwrap(), 1, "首次查不到账号只需等待五分钟");
+}
+
+#[tokio::test(start_paused = true)]
+async fn 故障切换不能同时提示同一账号异常和解除() {
+    let (world, collector, mut alerts) = watched().await;
+    world.fail_source(Some(SourceError::Network), false);
+    minutes(55, &collector, &mut alerts).await;
+    world.fail_source(Some(SourceError::Denied), false);
+    minutes(30, &collector, &mut alerts).await;
+    assert_eq!(world.private_messages("@little_cat 受保护").len(), 1);
+    assert!(world.private_messages("@little_cat 不再异常").is_empty());
+    world.fail_source(None, false);
+    minutes(65, &collector, &mut alerts).await;
+    assert_eq!(world.private_messages("@little_cat 不再异常").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn 故障切换取消关注后不能再为该账号提醒代读() {
+    let (world, _, _) = watched().await;
+    let backup = World::new(true, false).unwrap();
+    let chain = Arc::new(SourceChain::new(vec![
+        Backend { name: "主".into(), source: world.source(), authoritative: true },
+        Backend { name: "备用".into(), source: backup.source(), authoritative: false },
+    ]));
+    let collector = Collector::new(world.store.clone(), chain.clone(), Duration::ZERO);
+    let mut alerts = Alerts::new(chain, world.telegram.clone(), vec![USER]);
+    world.fail_source(Some(SourceError::Network), false);
+    minutes(1, &collector, &mut alerts).await;
+    world.store.write(|db| Ok(db.execute("DELETE FROM workspace_x_sources", [])?)).unwrap();
+    minutes(20, &collector, &mut alerts).await;
+    assert!(world.private_messages("@little_cat 改由").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn 账号改名不沿用旧故障或发送虚假恢复() {
+    let (world, collector, mut alerts) = watched().await;
+    world.fail_source(Some(SourceError::Denied), false);
+    minutes(60, &collector, &mut alerts).await;
+    assert_eq!(world.private_messages("@little_cat 受保护").len(), 1);
+    world.store.write(|db| Ok(db.execute("UPDATE x_sources SET username='new_cat'", [])?)).unwrap();
+    world.fail_source(None, false);
+    minutes(1, &collector, &mut alerts).await;
+    assert!(collector.stuck().is_empty());
+    assert!(world.private_messages("@little_cat 不再异常").is_empty());
+}
+
+/// 用模拟新帖观察实际入队时间，避免只测轮询间隔的计算结果。
+async fn due(world: &World, collector: &Collector, seconds: u64) {
+    world.publish("新帖", 0);
+    tokio::time::advance(Duration::from_secs(seconds - 1)).await;
+    assert_eq!(collector.run_once().await.unwrap(), 0, "不应早于 {seconds} 秒");
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(collector.run_once().await.unwrap(), 1, "应在 {seconds} 秒采集");
+}
+
+#[tokio::test(start_paused = true)]
+async fn 智能轮询按账号活跃度调整并优先服从限流() {
+    let (world, collector, _) = watched().await;
+    let collector = collector.with_adaptive_interval(Duration::from_secs(60));
+    assert_eq!(collector.tick_interval(), Duration::from_secs(30));
+    collector.run_once().await.unwrap();
+    due(&world, &collector, 60).await;
+    due(&world, &collector, 30).await;
+    for (quiet, delay) in [(300, 60), (900, 180), (3600, 300), (21600, 600)] {
+        tokio::time::advance(Duration::from_secs(quiet)).await;
+        collector.run_once().await.unwrap();
+        due(&world, &collector, delay).await;
+    }
+    world.fail_source(Some(SourceError::RateLimited(Some(245))), false);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    collector.run_once().await.unwrap();
+    world.fail_source(None, false);
+    due(&world, &collector, 245).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn 显式间隔及付费来源不会因活跃而加速() {
+    for seconds in [15, 60, 120, 900] {
+        let (world, collector, _) = watched().await;
+        let base = Duration::from_secs(seconds);
+        let collector = collector.with_adaptive_interval_floor(base);
+        assert_eq!(collector.tick_interval(), base);
+        world.publish("启动", 0);
+        assert_eq!(collector.run_once().await.unwrap(), 1);
+        due(&world, &collector, seconds).await;
+    }
+}
+
+fn add_pending(world: &World, names: &[&str]) {
+    world.store.write(|db| {
+        for name in names {
+            db.execute("INSERT INTO x_sources (id,username,display_name,created_at,updated_at)
+                        SELECT ?1,?1,?1,created_at,updated_at FROM x_sources LIMIT 1", [name])?;
+            db.execute("INSERT INTO workspace_x_sources (id,workspace_id,x_source_id,status,created_at,updated_at)
+                        SELECT ?1,workspace_id,?1,'enabled',created_at,updated_at FROM workspace_x_sources LIMIT 1", [name])?;
+        }
+        Ok(())
+    }).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn 多个卡住的核实任务共用本轮时限并轮流获得机会() {
+    #[derive(Default)]
+    struct Stalled(Mutex<Vec<String>>);
+    impl PostSource for Stalled {
+        fn lookup<'a>(&'a self, username: &'a str) -> Fut<'a, Result<XUser, SourceError>> {
+            self.0.lock().unwrap().push(username.to_owned());
+            Box::pin(std::future::pending())
+        }
+
+        fn timeline<'a>(&'a self, _: &'a Query) -> Fut<'a, Result<Page, SourceError>> {
+            Box::pin(async { Ok(Page::default()) })
+        }
+    }
+    let world = World::new(true, false).unwrap();
+    world.set_up().await.unwrap();
+    add_pending(&world, &["a_pending", "b_pending", "c_rss"]);
+    world
+        .store
+        .write(|db| {
+            db.execute("UPDATE x_sources SET status='active',x_user_id='rss:c_rss' WHERE id='c_rss'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let source = Arc::new(Stalled::default());
+    let collector = Collector::new(world.store.clone(), source.clone(), Duration::ZERO);
+    for _ in 0..3 {
+        tokio::time::timeout(Duration::from_secs(151), collector.run_once())
+            .await
+            .expect("核实账号的等待时间不能按数量叠加")
+            .unwrap();
+    }
+    assert_eq!(source.0.lock().unwrap().as_slice(), ["a_pending", "b_pending", "c_rss"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn 上轮只剩零头的账号下轮先核实() {
+    #[derive(Default)]
+    struct Slow(Mutex<Vec<String>>);
+    impl PostSource for Slow {
+        fn lookup<'a>(&'a self, username: &'a str) -> Fut<'a, Result<XUser, SourceError>> {
+            Box::pin(async move {
+                self.0.lock().unwrap().push(username.to_owned());
+                if username == "slow" {
+                    tokio::time::sleep(Duration::from_secs(144)).await;
+                    return Err(SourceError::Network);
+                }
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                Ok(XUser {
+                    id: "73".into(),
+                    username: username.into(),
+                    name: "末位账号".into(),
+                    avatar: None,
+                })
+            })
+        }
+        fn timeline<'a>(&'a self, _: &'a Query) -> Fut<'a, Result<Page, SourceError>> {
+            Box::pin(async { Ok(Page::default()) })
+        }
+    }
+    let world = World::new(true, false).unwrap();
+    world.set_up().await.unwrap();
+    add_pending(&world, &["slow", "tail"]);
+    let source = Arc::new(Slow::default());
+    let collector = Collector::new(world.store.clone(), source.clone(), Duration::ZERO);
+    collector.run_once().await.unwrap();
+    tokio::time::advance(Duration::from_secs(900)).await;
+    collector.run_once().await.unwrap();
+    assert_eq!(source.0.lock().unwrap().as_slice(), ["slow", "tail", "tail", "slow"]);
+    let ok: bool = world
+        .store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT status = 'active' AND x_user_id = '73' FROM x_sources WHERE id = 'tail'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(ok);
+}
+
+#[tokio::test(start_paused = true)]
+async fn 数字编号补齐后不沿用旧身份不存在的退避但仍服从限流() {
+    struct Upgrade(SourceError, Mutex<Vec<String>>);
+    impl PostSource for Upgrade {
+        fn lookup<'a>(&'a self, username: &'a str) -> Fut<'a, Result<XUser, SourceError>> {
+            Box::pin(async move {
+                Ok(XUser {
+                    id: "72".into(), username: username.into(), name: "已核实".into(), avatar: None
+                })
+            })
+        }
+        fn timeline<'a>(&'a self, query: &'a Query) -> Fut<'a, Result<Page, SourceError>> {
+            Box::pin(async move {
+                self.1.lock().unwrap().push(query.user_id.clone());
+                if query.user_id.starts_with("rss:") { Err(self.0.clone()) } else { Ok(Page::default()) }
+            })
+        }
+    }
+    for (error, expected) in [(SourceError::NotFound, 2), (SourceError::RateLimited(Some(300)), 1)] {
+        let world = World::new(true, false).unwrap();
+        world.set_up().await.unwrap();
+        world
+            .store
+            .write(|db| Ok(db.execute_batch("UPDATE x_sources SET x_user_id='rss:little_cat'")?))
+            .unwrap();
+        let source = Arc::new(Upgrade(error, Mutex::default()));
+        let collector = Collector::new(world.store.clone(), source.clone(), Duration::ZERO)
+            .with_adaptive_interval(Duration::from_secs(60));
+        collector.run_once().await.unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        collector.run_once().await.unwrap();
+        let seen = source.1.lock().unwrap();
+        assert_eq!(seen.len(), expected);
+        if expected == 2 {
+            assert_eq!(seen[1], "72");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn 同号两条规则只读一遍且错峰不耽误续页() {
+    use tokio::time::Instant;
+
+    #[derive(Default)]
+    struct Pages(Mutex<Vec<(String, Instant)>>);
+    impl PostSource for Pages {
+        fn lookup<'a>(&'a self, _: &'a str) -> Fut<'a, Result<XUser, SourceError>> {
+            unreachable!("两个账号均已核实")
+        }
+
+        fn timeline<'a>(&'a self, query: &'a Query) -> Fut<'a, Result<Page, SourceError>> {
+            Box::pin(async move {
+                let page = query.cursor.as_deref().unwrap_or("1").parse::<u32>().unwrap();
+                let name = &query.username;
+                self.0.lock().unwrap().push((format!("{name}/{page}"), Instant::now()));
+                let next = (name == "little_cat" && page < 4).then(|| (page + 1).to_string());
+                Ok(Page { next, ..Default::default() })
+            })
+        }
+    }
+
+    let (world, _, _) = watched().await;
+    world.say("/sources").await.unwrap();
+    world.press("添加 X 账号").await.unwrap();
+    world.say("@small_bear").await.unwrap();
+    world.press("确认添加").await.unwrap();
+    world.press("确认并开始转发").await.unwrap();
+    // 加一个频道，也订阅小猫。验证同一账号跨规则共用一套采集进度。
+    world
+        .store
+        .write(|db| {
+            db.execute_batch(
+                "INSERT INTO telegram_channels
+                (id,workspace_id,telegram_chat_id,title,bot_can_post,status,created_at,updated_at)
+             SELECT 'other',workspace_id,-9001,'备用',1,'active',created_at,updated_at FROM telegram_channels;
+             INSERT INTO subscriptions (id,workspace_id,channel_id,x_source_id,status,created_at,updated_at)
+             SELECT 'cat2',workspace_id,'other',x_source_id,'active',created_at,updated_at FROM subscriptions
+             WHERE x_source_id=(SELECT id FROM x_sources WHERE username='little_cat')",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let source = Arc::new(Pages::default());
+    let gap = Duration::from_secs(2);
+    let collector = Collector::new(world.store.clone(), source.clone(), gap)
+        .with_adaptive_interval(Duration::from_secs(60));
+    collector.run_once().await.unwrap();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    collector.run_once().await.unwrap();
+    let calls = source.0.lock().unwrap();
+    let mut pages: Vec<_> = calls.iter().map(|(page, _)| page.as_str()).collect();
+    pages.sort_unstable();
+    assert_eq!(pages, ["little_cat/1", "little_cat/2", "little_cat/3", "little_cat/4", "small_bear/1"]);
+    assert!(calls[3].1 - calls[0].1 >= gap);
+    assert_eq!(calls[4].0, "little_cat/4");
 }

@@ -11,6 +11,10 @@ use crate::{
 #[derive(Clone, Debug)]
 pub enum Action {
     Home,
+    Settings,
+    Keys(super::pages::keys::KeyAction),
+    Preferences(super::pages::preferences::PrefAction),
+    Trial(super::pages::trial::TrialAction),
     Help,
     Status,
     Spaces { page: usize },
@@ -83,6 +87,8 @@ pub fn btn(label: impl Into<String>, action: Action) -> Button {
 #[derive(Clone, Debug, Default)]
 pub struct Page {
     pub text: String,
+    /// 仅一次性授权码使用。不会进入正文、回调数据或调试输出。
+    pub copy_text: Option<crate::config::Secret>,
     pub rows: Vec<Vec<Button>>,
     /// 等用户打字时，收到的文字交给这个动作处理。
     pub prompt: Option<Action>,

@@ -75,7 +75,7 @@ impl Rule {
     const SELECT: &'static str = "SELECT r.id, r.workspace_id, r.channel_id, r.x_source_id, r.status,
         r.include_originals, r.include_quotes, r.include_replies, r.include_reposts,
         r.require_image, r.require_video, r.include_images, c.title, s.username, r.updated_at
-        FROM subscriptions r JOIN telegram_channels c ON c.id = r.channel_id
+        FROM subscriptions r JOIN telegram_channels c ON c.id = r.channel_id AND c.workspace_id = r.workspace_id
         JOIN x_sources s ON s.id = r.x_source_id";
 
     fn map(row: &Row) -> rusqlite::Result<Self> {

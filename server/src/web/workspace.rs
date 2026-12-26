@@ -100,24 +100,31 @@ pub async fn overview(State(web): App, caller: Caller, Path(space): Path<String>
     web.view(&caller, &space, |db, me| {
         let zone = zone(db, &me.space)?;
         let day = clock::now().with_timezone(&zone).date_naive();
-        let Some((start, end)) = day_bounds(zone, day) else { return refuse_as(Kind::Invalid, "时区无效") };
-        let mut counts = json!({"queued": 0, "processing": 0, "sent": 0, "failed": 0, "skipped": 0, "uncertain": 0});
-        let sql = "SELECT status, count(*) FROM delivery_tasks WHERE workspace_id = ?1 GROUP BY status";
-        let rows: Vec<(String, i64)> = store::list(db, sql, [&me.space], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let Some((start, end)) = day_bounds(zone, day) else {
+            return refuse_as(Kind::Invalid, "时区无效");
+        };
+        let mut counts =
+            json!({"queued": 0, "processing": 0, "sent": 0, "failed": 0, "skipped": 0, "uncertain": 0});
+        let visible = "FROM delivery_tasks t WHERE t.workspace_id = ?1 AND EXISTS (
+            SELECT 1 FROM telegram_channels c WHERE c.id = t.channel_id AND c.workspace_id = ?1)";
+        let sql = format!("SELECT status, count(*) {visible} GROUP BY status");
+        let rows: Vec<(String, i64)> =
+            store::list(db, &sql, [&me.space], |row| Ok((row.get(0)?, row.get(1)?)))?;
         for (status, count) in rows {
             counts[status] = count.into();
         }
-        let sql = "SELECT count(*) FILTER (WHERE sent_at >= ?2 AND sent_at < ?3),
-            count(*) FILTER (WHERE sent_at IS NULL) FROM delivery_tasks WHERE workspace_id = ?1 AND status = 'sent'";
-        let (today, undated): (i64, i64) = db.query_row(
-            sql,
-            params![me.space, clock::text(start), clock::text(end)],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let sql = format!(
+            "SELECT count(*) FILTER (WHERE sent_at >= ?2 AND sent_at < ?3),
+            count(*) FILTER (WHERE sent_at IS NULL) {visible} AND status = 'sent'"
+        );
+        let (today, undated): (i64, i64) =
+            db.query_row(&sql, params![me.space, clock::text(start), clock::text(end)], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
         let pick = |filter: &str| -> Result<Vec<Value>> {
-            let sql = format!("SELECT id FROM delivery_tasks WHERE workspace_id = ?1 {filter} LIMIT 5");
+            let sql = format!("SELECT id {visible} {filter} LIMIT 5");
             let ids: Vec<String> = store::list(db, &sql, [&me.space], |row| row.get(0))?;
-            deliveries::describe(db, &ids)
+            deliveries::describe(db, &me.space, &ids)
         };
         let pulse = &web.store.pulse;
         Ok(json!({

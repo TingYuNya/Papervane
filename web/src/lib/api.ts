@@ -133,7 +133,8 @@ export interface PreviewMessage {
 }
 export interface Preview {
   matched: boolean
-  reason: 'matched' | 'post_type_filtered' | 'image_required' | 'video_required'
+  reason: 'matched' | 'post_type_filtered' | 'image_required' | 'video_required' | 'keyword_excluded' | 'keyword_required'
+  translation_enabled?: boolean
   media: Media[]
   messages: PreviewMessage[]
 }

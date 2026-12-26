@@ -25,7 +25,7 @@ pub use models::*;
 use crate::clock;
 
 /// 结构版本。以后加表加列时递增，并在 `migrate` 里补一步，禁止删改旧列。
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -101,6 +101,12 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", 1)?;
         tx.commit()?;
     }
+    if version < 2 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(include_str!("002_rule_preferences.sql"))?;
+        tx.pragma_update(None, "user_version", 2)?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -162,6 +168,19 @@ pub fn audit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 从首版升级保留原记录并启用规则偏好() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.pragma_update(None, "user_version", 1).unwrap();
+        grant_owner(&db, 42).unwrap();
+        migrate(&mut db).unwrap();
+        migrate(&mut db).unwrap();
+        assert!(user_by_telegram(&db, 42).unwrap().unwrap().admin);
+        assert!(!exists(&db, "SELECT 1 FROM rule_preferences", []).unwrap());
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
 
     #[test]
     fn 重复打开不丢数据且失败会整体撤销() {

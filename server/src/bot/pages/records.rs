@@ -41,7 +41,7 @@ fn icon(status: &str) -> &'static str {
 }
 
 fn load(db: &Connection, session: &Session, id: &str) -> Result<Option<Task>> {
-    Ok(Task::load(db, id)?.filter(|task| task.workspace_id == session.space.id))
+    Task::for_workspace(db, id, &session.space.id)
 }
 
 impl Bot {
@@ -53,12 +53,15 @@ impl Bot {
     ) -> Result<Page> {
         let space = &session.space.id;
         let (counts, mut rows) = self.store.read(|db| {
-            let sql = "SELECT status, count(*) FROM delivery_tasks WHERE workspace_id = ?1 GROUP BY status";
+            let sql = "SELECT t.status, count(*) FROM delivery_tasks t JOIN telegram_channels c
+                ON c.id = t.channel_id AND c.workspace_id = t.workspace_id
+                WHERE t.workspace_id = ?1 GROUP BY t.status";
             let counts: Vec<(String, i64)> = list(db, sql, [space], |row| Ok((row.get(0)?, row.get(1)?)))?;
             let sql = "SELECT t.id, t.status, t.updated_at, s.username, c.title,
-                    CASE WHEN t.content_verified AND t.variant_id IS NULL THEN substr(p.text, 1, 80) ELSE '' END
+                    CASE WHEN t.content_verified AND p.content_verified AND t.variant_id IS NULL
+                        THEN substr(p.text, 1, 80) ELSE '' END
                  FROM delivery_tasks t JOIN x_posts p ON p.id = t.post_id JOIN x_sources s ON s.id = p.x_source_id
-                 JOIN telegram_channels c ON c.id = t.channel_id
+                 JOIN telegram_channels c ON c.id = t.channel_id AND c.workspace_id = t.workspace_id
                  WHERE t.workspace_id = ?1 AND (?2 IS NULL OR t.status = ?2)
                  AND (?3 IS NULL OR (t.updated_at, t.id) < (?3, ?4))
                  ORDER BY t.updated_at DESC, t.id DESC LIMIT ?5";
@@ -132,6 +135,9 @@ impl Bot {
         if status.is_some() {
             page = page.row([btn("全部", Action::Records { status: None, trail: Vec::new() })]);
         }
+        if session.role().manages() && self.trial_worker.is_some() {
+            page = page.row([btn("我的试发记录", Action::Trial(super::trial::TrialAction::History(0)))]);
+        }
         Ok(page)
     }
 
@@ -178,6 +184,15 @@ impl Bot {
             btn(label, Action::Review { id, seen, verdict, confirmed: false })
         };
         let mut buttons = Vec::new();
+        if self.trial_worker.is_some()
+            && session.role().manages()
+            && task.status == "sent"
+            && task.content_visible
+            && !task.invalid_receipts
+            && task.rule_id.is_some()
+        {
+            buttons.push(btn("预览试发", Action::Trial(super::trial::TrialAction::Preview(id.to_owned()))));
+        }
         if task.status == "uncertain" && session.role().manages() {
             buttons.push(review("✅ 已完整收到", Verdict::Sent));
         }

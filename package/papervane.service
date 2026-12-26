@@ -10,8 +10,8 @@ WorkingDirectory=/etc/papervane
 ExecStart=/opt/papervane/papervane run
 Restart=always
 RestartSec=5
-# 正在发送的那条最多等 30 秒，等它收好回执再停。
-TimeoutStopSec=40
+# 在单条投递时限之外再留 30 秒，供程序保存回执、发送通知并退出。
+TimeoutStopSec=210
 
 # 只允许写自己的数据目录。
 StateDirectory=papervane

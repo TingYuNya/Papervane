@@ -6,6 +6,9 @@
 //! 3. 每收到一段回执立刻落盘，才发下一段。
 //! 4. 只要有一丝可能已经发出，就标为「待核对」，由人判断，绝不自动重发。
 
+#[path = "trial.rs"]
+pub(crate) mod trial;
+
 use std::{
     collections::{HashSet, VecDeque},
     sync::{
@@ -20,6 +23,7 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
 use super::{
+    capture::{self, Capture},
     compose::{self, Kind, Message, Payload},
     cooldown,
     media::{MediaError, MediaStore},
@@ -47,6 +51,9 @@ pub struct Worker {
     telegram: Arc<dyn Telegram>,
     media: Arc<dyn MediaStore>,
     settings: Settings,
+    translator: Option<crate::translation::Translator>,
+    capture: Option<Capture>,
+    trials: Arc<tokio::sync::RwLock<()>>,
 }
 
 /// 下载好的附件。
@@ -59,6 +66,8 @@ struct Attachment {
 struct Claim {
     task: Task,
     post: StoredPost,
+    preferences: crate::preferences::Preferences,
+    trial: Option<trial::TrialClaim>,
     slot_taken: bool,
 }
 
@@ -101,7 +110,22 @@ impl Worker {
         media: Arc<dyn MediaStore>,
         settings: Settings,
     ) -> Self {
-        Self { store, telegram, media, settings }
+        Self { store, telegram, media, settings, translator: None, capture: None, trials: Arc::default() }
+    }
+
+    /// 私聊轮询停下后不再产生新试发，此时独占锁会等已确认的任务完成落库。
+    pub(crate) async fn drain_trials(&self) {
+        drop(self.trials.write().await);
+    }
+
+    pub fn with_content_services(
+        mut self,
+        translator: Option<crate::translation::Translator>,
+        capture: Option<Capture>,
+    ) -> Self {
+        self.translator = translator;
+        self.capture = capture;
+        self
     }
 
     /// 启动时调用。同一数据目录只允许一个进程，所以此刻「处理中」的都是上次中断留下的。
@@ -112,6 +136,7 @@ impl Worker {
     /// 把某时刻之前就在「处理中」的任务转为待核对。绝不放回队列，对方可能已经收到。
     fn reclaim(&self, before: Stamp) -> Result<usize> {
         let count = self.store.write(|db| {
+            trial::reclaim(db, before)?;
             Ok(db.execute(
                 "UPDATE delivery_tasks SET status = 'uncertain', next_attempt_at = NULL, last_error_code = ?1,
                  updated_at = ?2 WHERE status = 'processing' AND updated_at <= ?3",
@@ -174,17 +199,28 @@ impl Worker {
             Err(_) => Outcome::Retry { code: "delivery_preflight_timeout".into(), after: None },
         };
         let notices = self.store.write(|db| self.finish(db, &claim, outcome))?;
+        // 收件人列表可能很长或已经变化。通知共用一个时间预算，不占下个任务的投递时限。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         for (telegram_id, text) in notices {
+            if !crate::patrol::may_notify(&self.store, &claim.task.channel_id, None, telegram_id)? {
+                continue;
+            }
             let params = json!({"chat_id": telegram_id, "text": text, "protect_content": true});
-            if self.telegram.call("sendMessage", params, Vec::new()).await.is_err() {
-                log::warn!("频道权限提醒未能送达");
+            let call = self.telegram.call("sendMessage", params, Vec::new());
+            match tokio::time::timeout_at(deadline, call).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) => log::warn!("频道权限提醒未能送达"),
+                Err(_) => {
+                    log::warn!("频道权限提醒超时，已停止本轮提醒");
+                    break;
+                }
             }
         }
         Ok(())
     }
 
     async fn deliver(&self, claim: &mut Claim, in_flight: &AtomicBool) -> Outcome {
-        let (attachments, mut warning) = match self.prepare_media(claim).await {
+        let (mut attachments, mut warning) = match self.prepare_media(claim).await {
             Ok(ready) => ready,
             Err(error) if error.retryable && claim.task.attempt < self.settings.max_attempts => {
                 return Outcome::Retry { code: error.code.into(), after: None };
@@ -192,16 +228,82 @@ impl Worker {
             // 附件实在拿不到就只发文字和原帖链接。
             Err(error) => (Vec::new(), Some(format!("{}_fallback", error.code))),
         };
+        let mut payload = self.trial_payload(claim);
+        if claim.trial.is_none() && !claim.post.restricted {
+            if let Some(renderer) = &self.capture
+                && claim.task.attach_media
+                && attachments.is_empty()
+                && capture::eligible(&claim.post)
+            {
+                let required = self.store.read(|db| {
+                    crate::store::exists(
+                        db,
+                        "SELECT 1 FROM x_posts WHERE id = ?1 AND capture_required",
+                        [&claim.post.id],
+                    )
+                });
+                let Ok(required) = required else { return Outcome::Skipped("capture_unavailable") };
+                if required || capture::needed(&claim.post) {
+                    if let Err(stop) = self.check_scope(claim) {
+                        return explain(stop);
+                    }
+                    match renderer.capture(&payload.post_url).await {
+                        Ok(upload) => {
+                            attachments.push(Attachment { kind: Kind::Photo, upload });
+                            warning = Some("capture_sent".to_owned());
+                        }
+                        Err("capture_busy") if claim.task.attempt < self.settings.max_attempts => {
+                            return Outcome::Retry { code: "capture_busy".to_owned(), after: Some(3) };
+                        }
+                        Err(code) => return Outcome::Skipped(code),
+                    }
+                }
+            }
+            if claim.preferences.translate {
+                let source =
+                    crate::source::content::without_media_links(&claim.post.text, &claim.post.short_urls);
+                if !source.trim().is_empty() {
+                    if let Err(stop) = self.check_scope(claim) {
+                        return explain(stop);
+                    }
+                    let translated = match &self.translator {
+                        Some(service) => service.translate(&source).await,
+                        None => None,
+                    };
+                    match translated {
+                        Some(text) if text != source.trim() => {
+                            payload.text.push_str("\n\n译文\n");
+                            payload.text.push_str(&text);
+                        }
+                        Some(_) => {}
+                        None => {
+                            log::warn!("任务 {} 未能翻译，保留原文", claim.task.id);
+                            warning.get_or_insert_with(|| "translation_unavailable".to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        match self.send(claim, payload, attachments, in_flight, &mut warning).await {
+            Ok(()) => Outcome::Sent(warning),
+            Err(stop) => explain(stop),
+        }
+    }
+
+    /// 向可选服务提供内容前重查授权，实际发送前再核对并占用冷却名额。
+    fn check_scope(&self, claim: &Claim) -> Result<(), Stop> {
+        self.store.read(|db| Ok(current_task(db, claim)?.map(|_| ()))).map_err(Stop::from)?
+    }
+
+    fn trial_payload(&self, claim: &Claim) -> Payload {
         let task = &claim.task;
         let author = (task.source_name.as_str(), task.source_username.as_str());
         let mut payload = Payload::new(&claim.post, author, task.post_url());
         payload.chat_id = task.chat_id;
         payload.bot_username = self.settings.bot_username.clone();
         payload.text_first = task.text_first;
-        match self.send(claim, payload, attachments, in_flight, &mut warning).await {
-            Ok(()) => Outcome::Sent(warning),
-            Err(stop) => explain(stop),
-        }
+        payload.text = claim.preferences.render(&payload.text, &task.source_name);
+        payload
     }
 
     async fn prepare_media(&self, claim: &Claim) -> Result<(Vec<Attachment>, Option<String>), MediaError> {
@@ -251,6 +353,7 @@ impl Worker {
         let mut seen = HashSet::new();
         let (mut media_sent, mut media_rejected) = (false, false);
         while let Some(message) = pending.pop_front() {
+            trial::recheck(self, claim).await?;
             self.store.write(|db| confirm(db, claim)).map_err(Stop::from)??;
             let is_media = !message.media.is_empty();
             let uploads = files[message.media.clone()].iter().enumerate();
@@ -276,6 +379,9 @@ impl Worker {
                 Err(TelegramError::Rejected { code: 400 | 413, reason, .. })
                     if is_media && reason != Reason::Permission =>
                 {
+                    if warning.as_deref() == Some("capture_sent") {
+                        return Err(Stop::Withdrawn("capture_rejected"));
+                    }
                     // Telegram 明确不收这组附件，频道里没有它，可以放心换成文字。
                     media_rejected = true;
                     if receipts.is_empty() {
@@ -312,6 +418,9 @@ impl Worker {
             return Ok(Vec::new());
         };
         let evidence = task.has_evidence();
+        if matches!(outcome, Outcome::Skipped("delivery_trial_sending")) && !evidence {
+            return wait_for_trial(db, task, claim.slot_taken).map(|_| Vec::new());
+        }
         let mut notices = Vec::new();
         let mut next: Option<Stamp> = None;
         let mut sent_at = None;
@@ -382,8 +491,19 @@ fn claim(db: &Connection, id: &str) -> Result<Option<Claim>> {
     }
     let Some(post) = StoredPost::get(db, &task.post_id)? else { return Ok(None) };
     if let Err(code) = task.eligibility(&post) {
+        if code == "delivery_trial_sending" {
+            wait_for_trial(db, task, false)?;
+            return Ok(None);
+        }
         settle("skipped", code)?;
         log::info!("任务 {id} 已跳过，原因 {code}");
+        return Ok(None);
+    }
+    // 队列里的旧任务不能绕过用户后来关闭附件的选择。
+    task.attach_media &= task.filters.is_some_and(|filters| filters.attach_media);
+    let preferences = crate::preferences::load(db, task.rule_id.as_deref().unwrap_or_default())?;
+    if !preferences.matches(&post.text) {
+        settle("skipped", "delivery_rule_mismatch")?;
         return Ok(None);
     }
     if let Some(until) = cooldown::wait_until(db, &task, false)? {
@@ -397,12 +517,27 @@ fn claim(db: &Connection, id: &str) -> Result<Option<Claim>> {
          next_attempt_at = NULL, updated_at = ?3 WHERE id = ?1",
         params![id, task.attempt, task.updated_at],
     )?;
-    Ok(Some(Claim { task, post, slot_taken: false }))
+    Ok(Some(Claim { task, post, preferences, trial: None, slot_taken: false }))
+}
+
+/// 试发可能在发出前取消。等其结论落库再决定，不能直接把正式任务标为已跳过。
+fn wait_for_trial(db: &Connection, mut task: Task, reserved: bool) -> Result<()> {
+    if reserved {
+        cooldown::release(db, &task)?;
+    }
+    if task.status == "processing" {
+        task.attempt -= 1;
+    }
+    defer(db, &task, clock::now() + clock::seconds(15), "delivery_trial_sending")
 }
 
 /// 放回队列等候。不算一次尝试。
 fn postpone(db: &Connection, task: &Task, until: Stamp) -> Result<()> {
     let code = if task.channel_retry_at == Some(until) { "telegram_429" } else { "forward_cooldown" };
+    defer(db, task, until, code)
+}
+
+fn defer(db: &Connection, task: &Task, until: Stamp, code: &str) -> Result<()> {
     db.execute(
         "UPDATE delivery_tasks SET status = 'queued', attempt_count = ?2, next_attempt_at = ?3,
          last_error_code = ?4, updated_at = ?5 WHERE id = ?1",
@@ -422,17 +557,25 @@ fn owned(db: &Connection, claim: &Claim) -> Result<Option<Task>> {
 
 /// 联网前最后一次核对。下载附件可能花了很久，期间规则、频道都可能变了。
 fn confirm(db: &Connection, claim: &mut Claim) -> Result<Result<(), Stop>> {
-    let withdrawn = Ok(Err(Stop::Withdrawn("delivery_scope_mismatch")));
-    let Some(task) = owned(db, claim)? else { return withdrawn };
-    let Some(post) = StoredPost::get(db, &task.post_id)? else { return withdrawn };
-    if task.chat_id != claim.task.chat_id
-        || task.disconnected_at != claim.task.disconnected_at
-        || post.restricted != claim.post.restricted
-    {
-        return withdrawn;
+    if claim.trial.is_some() {
+        return trial::confirm(db, claim);
     }
-    if let Err(code) = task.eligibility(&post) {
-        return Ok(Err(Stop::Withdrawn(code)));
+    let task = match current_task(db, claim)? {
+        Ok(task) => task,
+        Err(stop) => return Ok(Err(stop)),
+    };
+    // 同帖可以共用一次用户冷却，但不能越过另一项任务刚触发的频道限流。
+    if let Some(until) = task.channel_retry_at.filter(|until| *until > clock::now()) {
+        if task.has_evidence() {
+            return Ok(Err(Stop::Withdrawn("telegram_429")));
+        }
+        if claim.slot_taken {
+            cooldown::release(db, &claim.task)?;
+        }
+        let mut task = task;
+        task.attempt -= 1;
+        postpone(db, &task, until)?;
+        return Ok(Err(Stop::Deferred));
     }
     // 同一帖的后续分段，以及被拒附件后的文字补发，共用已占的名额。
     if task.message_id.is_some() || claim.slot_taken {
@@ -448,8 +591,35 @@ fn confirm(db: &Connection, claim: &mut Claim) -> Result<Result<(), Stop>> {
     Ok(Ok(()))
 }
 
+fn current_task(db: &Connection, claim: &Claim) -> Result<Result<Task, Stop>> {
+    let withdrawn = Ok(Err(Stop::Withdrawn("delivery_scope_mismatch")));
+    let Some(task) = owned(db, claim)? else { return withdrawn };
+    let Some(post) = StoredPost::get(db, &task.post_id)? else { return withdrawn };
+    if task.chat_id != claim.task.chat_id
+        || task.disconnected_at != claim.task.disconnected_at
+        || task.post_x_id != claim.task.post_x_id
+        || task.source_username != claim.task.source_username
+        || (claim.task.attach_media
+            && (!task.attach_media || !task.filters.is_some_and(|filters| filters.attach_media)))
+        || post.restricted != claim.post.restricted
+    {
+        return withdrawn;
+    }
+    if let Err(code) = task.eligibility(&post) {
+        return Ok(Err(Stop::Withdrawn(code)));
+    }
+    let current = crate::preferences::load(db, task.rule_id.as_deref().unwrap_or_default())?;
+    if !current.matches(&post.text) || current != claim.preferences {
+        return Ok(Err(Stop::Withdrawn("delivery_rule_mismatch")));
+    }
+    Ok(Ok(task))
+}
+
 /// 回执落盘。
 fn record(db: &Connection, claim: &mut Claim, receipts: &[Value]) -> Result<()> {
+    if claim.trial.is_some() {
+        return trial::record(db, claim, receipts);
+    }
     let first =
         receipts.iter().flat_map(|part| part["message_ids"].as_array()).flatten().find_map(Value::as_i64);
     let now = clock::now_text();

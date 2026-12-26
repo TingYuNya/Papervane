@@ -5,10 +5,17 @@ import { textOf, useTask } from '../app/useTask'
 import type { NewRule, Preview } from '../lib/api'
 import { Button } from '../ui/Button'
 import { Sheet } from '../ui/Sheet'
-import { Empty, Problem, Skeleton } from '../ui/states'
+import { Empty, Notice, Problem, Skeleton } from '../ui/states'
 import { Thumbs } from './shared'
 
-const reasons = { matched: '', post_type_filtered: '类型不在转发范围内', image_required: '没有图片', video_required: '没有视频' }
+const reasons = {
+  matched: '',
+  post_type_filtered: '类型不在转发范围内',
+  image_required: '没有图片',
+  video_required: '没有视频',
+  keyword_excluded: '原文含有要排除的关键词',
+  keyword_required: '原文不含指定关键词',
+}
 
 /** 拿这个账号最近的一条帖子试看效果。没有可用的帖子时不显示。 */
 export function PreviewButton({ rule }: { rule: NewRule }) {
@@ -32,9 +39,18 @@ export function PreviewButton({ rule }: { rule: NewRule }) {
       >
         看看效果
       </Button>
-      <Sheet open={open} onClose={() => setOpen(false)} title="最近一条会这样发">
-        {task.error ? <Problem text={task.error} /> : !result ? <Skeleton rows={2} label="正在生成" /> : result.matched ? <Bubbles result={result} /> : <Empty title="最近一条不会转发" note={reasons[result.reason]} />}
+      <Sheet open={open} onClose={() => setOpen(false)} title={result?.matched && !result.translation_enabled ? '最近一条会这样发' : '看看效果'}>
+        {task.error ? <Problem text={task.error} /> : !result ? <Skeleton rows={2} label="正在生成" /> : <PreviewResult result={result} />}
       </Sheet>
+    </>
+  )
+}
+
+export function PreviewResult({ result }: { result: Preview }) {
+  return (
+    <>
+      {result.translation_enabled && <Notice>这条规则已开启翻译，预览不翻译原文。</Notice>}
+      {result.matched ? <Bubbles result={result} /> : <Empty title="最近一条不会转发" note={reasons[result.reason]} />}
     </>
   )
 }

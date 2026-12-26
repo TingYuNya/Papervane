@@ -73,6 +73,10 @@ pub struct Config {
     /// 读取故障时提醒谁。空表示不提醒。
     pub alert_recipients: Vec<i64>,
     pub poll_interval: Duration,
+    /// 显式设置的间隔和按量计费来源都不缩短轮询周期。
+    pub poll_floor: bool,
+    pub translate_url: Option<url::Url>,
+    pub capture: Option<crate::delivery::capture::Capture>,
     pub poll_gap: Duration,
     pub max_attempts: i64,
     pub retry_base_seconds: i64,
@@ -146,7 +150,38 @@ impl Config {
         }
         .context("X_POLL_SOURCE_DELAY_SECONDS 需在 0 到 60 之间")?;
 
+        let capture = get("PAPERVANE_CAPTURE_PYTHON")
+            .map(|python| {
+                let python = PathBuf::from(python);
+                ensure!(
+                    python.is_absolute() && python.is_file(),
+                    "PAPERVANE_CAPTURE_PYTHON 请填可执行的 Python 解释器绝对路径"
+                );
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    ensure!(
+                        python.metadata()?.permissions().mode() & 0o111 != 0,
+                        "PAPERVANE_CAPTURE_PYTHON 指向的文件没有执行权限"
+                    );
+                }
+                let browsers = PathBuf::from(
+                    get("PLAYWRIGHT_BROWSERS_PATH").context("开启截图还需填写 PLAYWRIGHT_BROWSERS_PATH")?,
+                );
+                ensure!(
+                    browsers.is_absolute() && browsers.is_dir(),
+                    "PLAYWRIGHT_BROWSERS_PATH 请填写浏览器所在目录的绝对路径"
+                );
+                Ok::<_, anyhow::Error>(crate::delivery::capture::Capture::new(python).with_browsers(browsers))
+            })
+            .transpose()?;
+        let translate_url =
+            get("PAPERVANE_TRANSLATE_URL").map(|raw| crate::translation::endpoint(&raw)).transpose()?;
+
         Ok(Self {
+            poll_floor: get("X_POLL_INTERVAL_SECONDS").is_some() || x_api_token.is_some(),
+            translate_url,
+            capture,
             web: web(&get, &number)?,
             bot_token: Secret::new(token),
             owner_id,
@@ -265,6 +300,32 @@ mod tests {
         let web = load(&[("TELEGRAM_WEB_APP_URL", "https://a.example/app")]).unwrap().web.unwrap();
         assert_eq!((web.origin.as_str(), web.listen.port()), ("https://a.example", 8000));
         assert!(!format!("{config:?}").contains("abcdef"));
+    }
+
+    #[test]
+    fn 未授权不启用内容服务且付费或手动间隔不自动加速() {
+        let normal = load(&[]).unwrap();
+        assert!(normal.translate_url.is_none() && normal.capture.is_none() && !normal.poll_floor);
+        assert!(load(&[("X_POLL_INTERVAL_SECONDS", "60")]).unwrap().poll_floor);
+        assert!(load(&[("X_API_BEARER_TOKEN", "example")]).unwrap().poll_floor);
+        assert!(
+            !load(&[("X_COLLECTOR_PROVIDER", "fxtwitter"), ("X_API_BEARER_TOKEN", "example")])
+                .unwrap()
+                .poll_floor
+        );
+        for bad in [
+            ("PAPERVANE_TRANSLATE_URL", "https://example.org/translate"),
+            ("PAPERVANE_CAPTURE_PYTHON", "python"),
+        ] {
+            assert!(load(&[bad]).is_err());
+        }
+        let exe = std::env::current_exe().unwrap();
+        let py = ("PAPERVANE_CAPTURE_PYTHON", exe.to_str().unwrap());
+        assert!(load(&[py]).is_err());
+        let browsers = ("PLAYWRIGHT_BROWSERS_PATH", exe.parent().unwrap().to_str().unwrap());
+        let url = ("PAPERVANE_TRANSLATE_URL", "http://127.0.0.1:5000/translate");
+        let configured = load(&[py, browsers, url]).unwrap();
+        assert!(configured.capture.is_some() && configured.translate_url.is_some());
     }
 
     #[test]

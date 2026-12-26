@@ -1,0 +1,31 @@
+{
+  "name": "Papervane",
+  "bot": "",
+  "start": {
+    "cmd": ["server/target/debug/examples/telegram_bench"],
+    "env": {
+      "BENCH_TOKEN": "{token}",
+      "BENCH_ROOT": "{api_root}"
+    }
+  },
+  "commands": [
+    "start", "help", "status", "records", "rules", "channels", "sources"
+  ],
+  "texts": ["🏠 主菜单", "📊 日志", "🩺 状态", "@little_cat", "无效输入"],
+  "forbidden": [
+    "付款",
+    "支付",
+    "删除账号", "删除", "解绑", "撤销", "发放", "重试", "真实发送", "开始转发", "确认试发", "暂停"
+  ],
+  "miniapps": [],
+  "scenarios": [
+    {"name":"首页与设置", "steps":[{"send":"/start"},{"expect":"Papervane"},{"click":"⚙️ 设置"},{"expect":"设置"},{"click":"🔑 管理员私钥"},{"expect":"管理员"},{"click":"🏠 返回首页"},{"expect":"Papervane"}]},
+    {"name":"查运行与日志", "steps":[{"send":"🩺 状态"},{"expect":"运行状态"},{"click":"📊 查看日志"},{"expect":"转发日志"}]},
+    {"name":"账号输入检查", "steps":[{"send":"𝕏 账号"},{"expect":"𝕏 账号"},{"click":"➕ 添加 X 账号"},{"expect":"请发送公开 X 账号"},{"send":"不是账号!"},{"expect":"没认出用户名"},{"send":"@little_cat"},{"expect":"添加 @little_cat"},{"click":"✅ 确认添加"},{"expect":"频道"}]}
+  ],
+  "max_steps": 300,
+  "group": false,
+  "group_commands": [],
+  "group_texts": [],
+  "soak_minutes": 5
+}

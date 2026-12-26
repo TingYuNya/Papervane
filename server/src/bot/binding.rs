@@ -9,8 +9,9 @@ use super::{Bot, Session, gate, keyboard, ui::Action};
 use crate::{
     clock,
     delivery::mark_permission_lost,
+    patrol::{can_post, may_notify},
     rules::refuse,
-    store::{Followed, Role, Sender, audit, exists, find, list, new_id, user_by_telegram, workspaces},
+    store::{Followed, Role, Sender, audit, exists, find, new_id, user_by_telegram, workspaces},
 };
 
 const REQUEST_TTL_SECONDS: i64 = 600;
@@ -192,21 +193,29 @@ impl Bot {
         else {
             return Ok(());
         };
-        let can_post = member["status"] == "administrator" && member["can_post_messages"] == true;
-        if member["user"]["id"] != self.me.id || can_post {
-            return Ok(());
-        }
-        let notices = self.store.write(|db| {
-            let sql = "SELECT id FROM telegram_channels WHERE telegram_chat_id = ?1 AND status = 'active'";
-            let ids: Vec<String> = list(db, sql, [chat_id], |row| row.get(0))?;
-            let mut notices = Vec::new();
-            for id in ids {
-                notices.extend(mark_permission_lost(db, &id)?);
-            }
-            Ok(notices)
+        let Some(allowed) = can_post(member, self.me.id) else { return Ok(()) };
+        let loss = self.store.write(|db| {
+            // 按事件发生时间比较，避免一次收到多条离线更新时，首条挡住后续更新。
+            let now = clock::now();
+            let at = event["date"].as_i64().and_then(|t| clock::Stamp::from_timestamp(t, 0));
+            let checked = at.unwrap_or(now).min(now);
+            let sql = "UPDATE telegram_channels SET last_permission_checked_at = ?2
+                       WHERE telegram_chat_id = ?1 AND status = 'active'
+                       AND (last_permission_checked_at IS NULL
+                            OR unixepoch(substr(last_permission_checked_at, 1, 19)) <= ?3)
+                       RETURNING id";
+            // 一个 Telegram 频道至多有一条活跃绑定。
+            let channel: Option<String> =
+                find(db, sql, params![chat_id, clock::text(checked), checked.timestamp()], |row| row.get(0))?;
+            let Some(id) = channel.filter(|_| !allowed) else { return Ok(None) };
+            let notices = mark_permission_lost(db, &id)?;
+            Ok(Some((id, notices)))
         })?;
+        let Some((id, notices)) = loss else { return Ok(()) };
         for (telegram_id, text) in notices {
-            let _ = self.notice(telegram_id, &text).await;
+            if may_notify(&self.store, &id, None, telegram_id)? {
+                let _ = self.notice(telegram_id, &text).await;
+            }
         }
         Ok(())
     }

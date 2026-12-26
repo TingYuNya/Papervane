@@ -114,7 +114,14 @@ impl Bot {
             buttons.push(btn("✏️ 编辑", Action::EditRule(Box::new(draft))));
             buttons.push(change("🗑 删除", RuleChange::Delete));
         }
-        Ok(Page::new(text).row(buttons).row([btn("📋 规则列表", Action::Rules { page: 0, only: None })]))
+        let mut page = Page::new(text).row(buttons);
+        if session.role().manages() {
+            page = page.row([btn(
+                "🔧 关键词、模板与翻译",
+                Action::Preferences(super::preferences::PrefAction::Menu(id.to_owned())),
+            )]);
+        }
+        Ok(page.row([btn("📋 规则列表", Action::Rules { page: 0, only: None })]))
     }
 
     /// 选账号 → 选频道 → 核对。只有一个可选时自动跳过那一步。

@@ -26,6 +26,20 @@ pub struct Actor<'a> {
 }
 
 impl Actor<'_> {
+    /// 只在写入事务内使用。查找 X 账号和核对频道权限期间，授权可能已过期或被撤销。
+    fn require_current(&self, db: &Connection) -> Result<()> {
+        let current = crate::store::user_by_telegram(db, self.user.telegram_id)?
+            .filter(|u| u.id == self.user.id && u.admin == self.user.admin);
+        if let Some(user) = current
+            && crate::store::workspaces(db, &user)?
+                .iter()
+                .any(|space| space.id == self.space && space.role == self.role)
+        {
+            return Ok(());
+        }
+        refuse_as(Kind::Denied, "原空间的权限已变化，操作已取消。请重新打开主菜单。")
+    }
+
     pub fn must_manage(&self) -> Result<()> {
         if self.role.manages() {
             return Ok(());
@@ -73,11 +87,12 @@ pub fn rule(db: &Connection, actor: Actor, id: &str) -> Result<Rule> {
 }
 
 pub fn task(db: &Connection, actor: Actor, id: &str) -> Result<Task> {
-    missing(Task::load(db, id)?.filter(|task| task.workspace_id == actor.space), "投递记录不存在。")
+    missing(Task::for_workspace(db, id, actor.space)?, "投递记录不存在。")
 }
 
 /// 关注一个账号。`verified` 为空表示暂时没核实，采集时会自动补上。返回账号编号。
 pub fn add_source(db: &Connection, actor: Actor, username: &str, verified: Option<&XUser>) -> Result<String> {
+    actor.require_current(db)?;
     actor.must_manage()?;
     let now = clock::now_text();
     db.execute(
@@ -114,6 +129,7 @@ pub fn set_source_enabled(
     seen: Option<&str>,
     enabled: bool,
 ) -> Result<()> {
+    actor.require_current(db)?;
     actor.must_manage()?;
     unchanged(&source(db, actor, id)?.updated_at, seen)?;
     db.execute(
@@ -128,6 +144,7 @@ pub fn set_source_enabled(
 }
 
 pub fn unfollow(db: &Connection, actor: Actor, id: &str, seen: Option<&str>) -> Result<Impact> {
+    actor.require_current(db)?;
     actor.must_manage()?;
     unchanged(&source(db, actor, id)?.updated_at, seen)?;
     db.execute(
@@ -146,6 +163,7 @@ pub fn unfollow(db: &Connection, actor: Actor, id: &str, seen: Option<&str>) -> 
 }
 
 pub fn disconnect(db: &Connection, actor: Actor, id: &str, seen: Option<&str>) -> Result<Impact> {
+    actor.require_current(db)?;
     actor.must_manage()?;
     let channel = channel(db, actor, id)?;
     unchanged(&channel.updated_at, seen)?;
@@ -203,6 +221,7 @@ pub fn create_rule(
     channel_id: &str,
     filters: &Filters,
 ) -> Result<String> {
+    actor.require_current(db)?;
     actor.must_manage()?;
     ensure_types(filters)?;
     ensure_ready(db, actor, source_id, channel_id)?;
@@ -245,6 +264,7 @@ pub fn edit_rule(
     seen: Option<&str>,
     filters: &Filters,
 ) -> Result<()> {
+    actor.require_current(db)?;
     actor.must_manage()?;
     ensure_types(filters)?;
     unchanged(&rule(db, actor, id)?.updated_at, seen)?;
@@ -275,6 +295,7 @@ pub fn set_rule_active(
     seen: Option<&str>,
     active: bool,
 ) -> Result<()> {
+    actor.require_current(db)?;
     if active {
         actor.must_manage()?;
     } else {
@@ -297,6 +318,7 @@ pub fn set_rule_active(
 }
 
 pub fn delete_rule(db: &Connection, actor: Actor, id: &str, seen: Option<&str>) -> Result<()> {
+    actor.require_current(db)?;
     actor.must_manage()?;
     unchanged(&rule(db, actor, id)?.updated_at, seen)?;
     rules::release(db, id)?;
@@ -320,6 +342,9 @@ pub fn retry_blocker(task: &Task, post: Option<&StoredPost>) -> Option<String> {
     if !matches!(task.status.as_str(), "failed" | "uncertain") {
         return Some("当前状态不能重新发送。".into());
     }
+    if task.invalid_receipts {
+        return Some("为避免重复，已禁止重试。".into());
+    }
     if task.has_evidence() {
         return Some("已收到过发送回执，重试会造成重复。缺少的部分请手动补发。".into());
     }
@@ -335,6 +360,7 @@ pub fn may_retry(role: Role, task: &Task) -> bool {
 }
 
 pub fn review(db: &Connection, actor: Actor, id: &str, seen: Option<&str>, verdict: Verdict) -> Result<()> {
+    actor.require_current(db)?;
     let task = task(db, actor, id)?;
     let now = clock::now_text();
     let action = match verdict {

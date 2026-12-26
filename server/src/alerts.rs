@@ -27,6 +27,23 @@ enum Incident {
     Source(Fault),
 }
 
+#[derive(PartialEq, Eq)]
+enum Subject<'a> {
+    Account(&'a str),
+    Backend(&'a str),
+}
+
+impl Incident {
+    fn subject(&self) -> Subject<'_> {
+        match self {
+            Self::Account(name, _) | Self::Source(Fault::Covered { username: name, .. }) => {
+                Subject::Account(name)
+            }
+            Self::Source(Fault::Down { backend } | Fault::LockedOut { backend }) => Subject::Backend(backend),
+        }
+    }
+}
+
 pub struct Alerts {
     chain: Arc<SourceChain>,
     telegram: Arc<dyn Telegram>,
@@ -43,15 +60,37 @@ impl Alerts {
 
     /// 每轮采集后看一眼，有新情况才发。
     pub async fn check(&mut self, collector: &Collector) {
+        let watched = collector.watched();
+        self.told.retain(|incident, _| match incident.subject() {
+            Subject::Account(name) => watched.contains_key(name),
+            Subject::Backend(_) => true,
+        });
         let accounts = collector.stuck().into_iter().map(|(name, why)| Incident::Account(name, why));
-        let current: Vec<_> = accounts.chain(self.chain.faults().into_iter().map(Incident::Source)).collect();
+        let sources = self.chain.faults().into_iter().filter(|fault| match fault {
+            Fault::Covered { username, .. } => watched.get(username) == Some(&true),
+            _ => true,
+        });
+        let current: Vec<_> = accounts.chain(sources.map(Incident::Source)).collect();
         let now = Instant::now();
         if self.quiet_until.is_some_and(|until| now < until) {
             return;
         }
         let fresh = |incident: &&Incident| self.told.get(incident).is_none_or(|at| now - *at >= REMIND);
         let started: Vec<_> = current.iter().filter(fresh).collect();
-        let ended: Vec<_> = self.told.keys().filter(|known| !current.contains(known)).collect();
+        // 原因或备用来源变化、退避中、太久没有请求，都不能证明故障已解除。
+        let ended: Vec<_> = self
+            .told
+            .keys()
+            .filter(|known| {
+                !current.iter().any(|incident| incident.subject() == known.subject())
+                    && match known.subject() {
+                        Subject::Account(name) => {
+                            watched.get(name) == Some(&true) && !self.chain.waiting_for_primary(name)
+                        }
+                        Subject::Backend(name) => self.chain.recovered(name),
+                    }
+            })
+            .collect();
         if started.is_empty() && ended.is_empty() {
             return;
         }
@@ -60,8 +99,11 @@ impl Alerts {
             self.quiet_until = Some(now + RETRY);
             return;
         }
+        let ended: Vec<_> = ended.into_iter().cloned().collect();
         let started: Vec<_> = started.into_iter().cloned().collect();
-        self.told.retain(|known, _| current.contains(known));
+        self.told.retain(|known, _| {
+            !ended.contains(known) && !started.iter().any(|incident| incident.subject() == known.subject())
+        });
         self.told.extend(started.into_iter().map(|incident| (incident, now)));
         self.quiet_until = Some(now + QUIET);
     }

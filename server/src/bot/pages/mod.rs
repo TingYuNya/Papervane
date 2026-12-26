@@ -1,9 +1,12 @@
 //! 各个菜单页。每个文件管一类内容，都只做两件事：执行动作，返回下一页。
 
 mod home;
+pub(super) mod keys;
+pub(super) mod preferences;
 mod records;
 mod rules;
 mod sources;
+pub(super) mod trial;
 
 use anyhow::Result;
 
@@ -18,6 +21,12 @@ impl Bot {
         let page = match action {
             Home | SwitchSpace(_) => return self.home(session),
             Help => home::help(),
+            Settings => Page::new("⚙️ 设置\n在规则详情里可以设置关键词、模板和翻译。")
+                .row([btn("🔑 管理员私钥", Keys(keys::KeyAction::Menu))])
+                .row([btn("📋 转发规则", Rules { page: 0, only: None })]),
+            Keys(action) => self.keys_page(session, action, text).await?,
+            Preferences(action) => self.preferences_page(session, action, text).await?,
+            Trial(action) => self.trial_page(session, action, text).await?,
             Status => self.status(session)?,
             Spaces { page } => home::spaces(session, page),
 

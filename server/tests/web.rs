@@ -253,6 +253,56 @@ async fn 记录可翻页搜索并显示在概览() {
 }
 
 #[tokio::test]
+async fn 日志和预览隐藏来源未确认的旧正文() {
+    let site = Site::open().await;
+    site.world.publish("只应在核实后展示", 0);
+    site.world.advance().await.unwrap();
+    site.run("UPDATE x_posts SET content_verified = 0");
+    site.world.say("/start").await.unwrap();
+    site.world.press("📊 日志").await.unwrap();
+    let page = site.world.last_reply();
+    assert!(page.contains("转发日志"));
+    assert!(!page.contains("只应在核实后展示"));
+    let rows = site.get("/deliveries").await;
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert!(!rows.to_string().contains("只应在核实后展示"));
+}
+
+#[tokio::test]
+async fn 导入时任务与频道归属不一致时不展示到任一空间() {
+    let site = Site::open().await;
+    site.world.publish("原空间的内容", 0);
+    site.world.advance().await.unwrap();
+    let path = format!("/deliveries/{}", id(&site.get("/deliveries").await[0]));
+    let rule = format!("/subscriptions/{}", id(&site.get("/subscriptions").await[0]));
+    let channel = id(&site.get("/channels").await[0]).to_string();
+    site.run(
+        "INSERT INTO workspaces (id, name, created_at, updated_at)
+         SELECT 'other', '另一个空间', created_at, updated_at FROM workspaces LIMIT 1;
+         UPDATE telegram_channels SET workspace_id = 'other', title = '别处的频道'",
+    );
+    site.world.say("/start").await.unwrap();
+    // 所有有效线路都被筛掉时，首页只展示绑定入口，底部菜单仍可查日志。
+    site.world.say("📊 日志").await.unwrap();
+    assert!(site.world.last_reply().contains("暂无记录"));
+    assert_eq!(site.get("/deliveries").await, json!([]));
+    assert_eq!(site.get("/overview").await["recent_deliveries"], json!([]));
+    assert_eq!(site.act(Method::GET, &path, Value::Null).await.0, 404);
+    site.world.say("📋 规则").await.unwrap();
+    let bot_empty = site.world.last_reply().contains("还没有规则");
+    let list_empty = site.get("/subscriptions").await == json!([]);
+    let direct = site.act(Method::GET, &rule, Value::Null).await.0;
+    assert_eq!((bot_empty, list_empty, direct), (true, true, 404));
+    site.run(
+        "UPDATE telegram_channels SET workspace_id = (SELECT workspace_id FROM delivery_tasks LIMIT 1);
+         UPDATE delivery_tasks SET workspace_id = 'other'",
+    );
+    let details = site.get(&format!("/channels/{channel}/details")).await;
+    assert_eq!(details["recent_deliveries"], json!([]));
+    assert!(site.get("/channels").await[0]["last_sent_at"].is_null());
+}
+
+#[tokio::test]
 async fn 待核对的记录要看到最新一版才能处理() {
     let site = Site::open().await;
     site.world.script([Some(TelegramError::Unknown { status: None })]);
@@ -298,6 +348,70 @@ async fn 预览与实际排版一致且不会发送() {
     let (_, preview) = site.act(Method::POST, "/subscriptions/preview", ask).await;
     assert_eq!((&preview["reason"], &preview["messages"]), (&json!("video_required"), &json!([])));
     assert_eq!(site.world.channel_calls().len(), sent.len());
+}
+
+#[tokio::test]
+async fn 网页预览按原文筛关键词并套用已保存模板但不翻译() {
+    let site = Site::open().await;
+    site.run(
+        "INSERT INTO rule_preferences (subscription_id, include_words, template)
+         SELECT id, 'cat', '【{author}】{text}' FROM subscriptions",
+    );
+    site.world.publish("Cat {author}", 0);
+    site.world.advance().await.unwrap();
+    let sent = site.world.channel_calls();
+    let rule = site.get("/subscriptions").await[0].clone();
+    let ask = json!({
+        "channel_id": rule["channel_id"], "x_source_id": rule["x_source_id"],
+        "sample_delivery_id": id(&site.get("/deliveries").await[0]),
+    });
+    site.run("UPDATE rule_preferences SET translate = 1");
+    let (status, preview) = site.act(Method::POST, "/subscriptions/preview", ask.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(preview["messages"][0]["text"], sent[0].text());
+    assert!(sent[0].text().starts_with("【小猫日记】Cat {author}"));
+    assert_eq!(preview["translation_enabled"], true);
+    assert_eq!(preview["post_text"], "Cat {author}");
+
+    for (sql, reason) in [
+        ("UPDATE rule_preferences SET exclude_words = 'CAT'", "keyword_excluded"),
+        ("UPDATE rule_preferences SET exclude_words = '', include_words = '小猫日记'", "keyword_required"),
+    ] {
+        site.run(sql);
+        let (_, preview) = site.act(Method::POST, "/subscriptions/preview", ask.clone()).await;
+        assert_eq!(preview["matched"], false);
+        assert_eq!(preview["reason"], reason);
+        assert_eq!(preview["messages"], json!([]));
+    }
+    assert_eq!(site.world.channel_calls().len(), sent.len());
+}
+
+#[tokio::test]
+async fn 预览新转发不沿用样本频道或其他空间和账号的偏好() {
+    let site = Site::open().await;
+    site.world.publish("原始内容", 0);
+    site.world.advance().await.unwrap();
+    let record = site.get("/deliveries").await[0].clone();
+    site.run(
+        "INSERT INTO telegram_channels (id, workspace_id, telegram_chat_id, title, created_at, updated_at)
+         SELECT 'new', workspace_id, -110, '新频道', created_at, updated_at FROM telegram_channels;
+         INSERT INTO workspaces (id, name, created_at, updated_at)
+         SELECT 'other', '别处', created_at, updated_at FROM workspaces LIMIT 1;
+         INSERT INTO x_sources (id, username, display_name, created_at, updated_at)
+         SELECT 'another', 'another', '另一账号', created_at, updated_at FROM x_sources;
+         INSERT INTO subscriptions (id, workspace_id, channel_id, x_source_id, created_at, updated_at)
+         SELECT 'foreign', 'other', 'new', x_source_id, created_at, updated_at FROM subscriptions
+         UNION ALL SELECT 'different', workspace_id, 'new', 'another', created_at, updated_at FROM subscriptions;
+         INSERT INTO rule_preferences (subscription_id, exclude_words, template, translate)
+         SELECT id, '原始', '不应出现{text}', 1 FROM subscriptions",
+    );
+    let ask = json!({
+        "channel_id": "new", "x_source_id": record["x_source_id"], "sample_delivery_id": id(&record),
+    });
+    let (status, preview) = site.act(Method::POST, "/subscriptions/preview", ask).await;
+    assert_eq!((status, &preview["matched"]), (200, &json!(true)), "{preview}");
+    assert_eq!(preview["translation_enabled"], false);
+    assert_eq!(preview["messages"][0]["text"], site.world.channel_calls()[0].text());
 }
 
 #[tokio::test]

@@ -1,10 +1,10 @@
 //! 用户、个人空间与权限。
 
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, params};
 
-use super::{Role, exists, find, list, new_id};
-use crate::clock;
+use super::{Role, exists, find, list, new_id, stamp};
+use crate::clock::{self, Stamp};
 
 /// 判断别名为 `u` 的用户此刻是不是平台管理员：
 /// 运营者本人，或持有已兑换、未撤销、未过期的管理员私钥。
@@ -112,6 +112,76 @@ pub fn workspaces(db: &Connection, user: &User) -> Result<Vec<Workspace>> {
         let role = if user.admin { Role::Owner } else { Role::parse(role.as_deref().unwrap_or_default()) };
         Ok(Workspace { id: row.get(0)?, name: row.get(1)?, role })
     })
+}
+
+/// 确认按钮绑定当时的授权。被撤销后再兑换也不能沿用旧确认。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeyAuthority {
+    /// 运营者没有上级私钥。
+    pub grant: Option<String>,
+    pub expires: Option<Stamp>,
+}
+
+pub(crate) struct KeyAccount {
+    pub telegram_id: i64,
+    pub authority: Option<KeyAuthority>,
+}
+
+/// 操作人与发放人都要复核。兼容旧库里曾用正数编号的演示账号。
+pub(crate) fn key_account(db: &Transaction, id: &str, now: Stamp) -> Result<Option<KeyAccount>> {
+    let sql = "SELECT u.telegram_id, u.is_platform_admin, k.id, k.expires_at
+        FROM telegram_users u LEFT JOIN forward_keys k ON NOT u.is_platform_admin
+        AND k.redeemed_by_user_id = u.id AND k.redeemed_at IS NOT NULL AND k.revoked_at IS NULL
+        AND (k.expires_at IS NULL OR k.expires_at > ?2)
+        WHERE u.id = ?1 AND u.telegram_id > 0 AND u.telegram_id < 4503599627370496
+        AND NOT EXISTS (SELECT 1 FROM web_sessions WHERE user_id = u.id AND is_demo)
+        AND NOT EXISTS (SELECT 1 FROM audit_logs WHERE actor_user_id = u.id AND action = 'auth.demo.login')";
+    find(db, sql, params![id, clock::text(now)], |row| {
+        let native: bool = row.get(1)?;
+        let grant: Option<String> = row.get(2)?;
+        // 无法解析的到期时间不能当作永久权限。
+        let expires = if matches!(row.get_ref(3)?, rusqlite::types::ValueRef::Null) {
+            None
+        } else {
+            Some(stamp(row, 3)?)
+        };
+        let authority = (native || grant.is_some()).then_some(KeyAuthority { grant, expires });
+        Ok(KeyAccount { telegram_id: row.get(0)?, authority })
+    })
+}
+
+/// 身份改变后旧的登录和待确认的频道选择立即作废。
+pub(crate) fn reset_access(db: &Transaction, id: &str, now: Stamp) -> Result<()> {
+    let now = clock::text(now);
+    db.execute(
+        "UPDATE web_sessions SET revoked_at = ?2 WHERE user_id = ?1 AND revoked_at IS NULL",
+        params![id, now],
+    )?;
+    db.execute(
+        "UPDATE channel_binding_requests SET expires_at = ?2
+         WHERE requested_by_user_id = ?1 AND completed_at IS NULL AND expires_at > ?2",
+        params![id, now],
+    )?;
+    Ok(())
+}
+
+/// 旧库可能还留有以管理员身份发放的开通码、邀请。保留本人作为空间管理者发出的邀请。
+pub(crate) fn revoke_delegations(db: &Transaction, id: &str, now: Stamp) -> Result<()> {
+    reset_access(db, id, now)?;
+    let now = clock::text(now);
+    db.execute(
+        "UPDATE workspace_creation_codes SET revoked_at = ?2 WHERE created_by_user_id = ?1
+         AND revoked_at IS NULL AND expires_at > ?2 AND used_count < max_uses",
+        params![id, now],
+    )?;
+    db.execute(
+        "UPDATE workspace_invitations SET revoked_at = ?2 WHERE created_by_user_id = ?1
+         AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?2 AND NOT EXISTS (
+             SELECT 1 FROM workspace_members m WHERE m.workspace_id = workspace_invitations.workspace_id
+             AND m.user_id = ?1 AND m.role IN ('owner', 'admin'))",
+        params![id, now],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

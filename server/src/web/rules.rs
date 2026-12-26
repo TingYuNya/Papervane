@@ -14,6 +14,7 @@ use super::{Answer, App, Body, Failure, Me, Params, Seen, auth::Caller, deliveri
 use crate::{
     delivery::{Kind as MediaKind, Message, Payload, plan},
     manage,
+    preferences::{self, Preferences},
     rules::{self, Kind, refuse, refuse_as},
     store::{Filters, StoredPost, find, list},
 };
@@ -21,7 +22,8 @@ use crate::{
 const SELECT: &str = "SELECT r.id, r.channel_id, c.title, r.x_source_id, s.username, r.include_originals,
     r.include_quotes, r.include_replies, r.include_reposts, r.include_images, r.require_image, r.require_video,
     r.status, r.created_at, r.updated_at
-    FROM subscriptions r JOIN telegram_channels c ON c.id = r.channel_id JOIN x_sources s ON s.id = r.x_source_id
+    FROM subscriptions r JOIN telegram_channels c ON c.id = r.channel_id AND c.workspace_id = r.workspace_id
+    JOIN x_sources s ON s.id = r.x_source_id
     WHERE r.workspace_id = ?1";
 
 fn describe(row: &Row, limited: &[String]) -> rusqlite::Result<Value> {
@@ -196,8 +198,17 @@ pub async fn preview(
         if !sample.content_visible {
             return refuse("样本的来源无法核实，请换一条帖子。");
         }
+        // 样本可能来自另一个频道，只按当前空间、目标频道和账号的唯一组合查找已保存的规则。
+        let sql =
+            "SELECT id FROM subscriptions WHERE workspace_id = ?1 AND channel_id = ?2 AND x_source_id = ?3";
+        let rule_id = find(db, sql, [&me.space, &channel.id, &source.id], |row| row.get::<_, String>(0))?;
+        let prefs = match rule_id {
+            Some(id) => preferences::load(db, &id)?,
+            None => Preferences::default(),
+        };
         let filters = input.rule.changes.apply(DEFAULTS);
-        let reason = mismatch(&filters, &post).unwrap_or("matched");
+        let reason =
+            mismatch(&filters, &post).or_else(|| keyword_mismatch(&prefs, &post.text)).unwrap_or("matched");
         let media = if filters.attach_media { deliveries::media(&post) } else { Vec::new() };
 
         let sql = "SELECT coalesce(c.template_layout, w.template_layout) FROM telegram_channels c
@@ -205,6 +216,7 @@ pub async fn preview(
         let layout: String = db.query_row(sql, [&channel.id], |row| row.get(0))?;
         let author = (source.display_name.as_str(), source.username.as_str());
         let mut payload = Payload::new(&post, author, sample.post_url());
+        payload.text = prefs.render(&payload.text, &source.display_name);
         payload.bot_username = web.bot_username.clone();
         payload.text_first = layout == "text_first";
         payload.media =
@@ -217,6 +229,7 @@ pub async fn preview(
         Ok(json!({
             "matched": reason == "matched",
             "reason": reason,
+            "translation_enabled": prefs.translate,
             "channel_id": channel.id,
             "template_layout": layout,
             "post_text": post.text,
@@ -226,6 +239,15 @@ pub async fn preview(
             "messages": messages,
         }))
     })
+}
+
+fn keyword_mismatch(prefs: &Preferences, text: &str) -> Option<&'static str> {
+    if prefs.matches(text) {
+        return None;
+    }
+    // 同时未命中包含词、命中排除词时，按转发规则优先说明排除原因。
+    let exclusions = Preferences { exclude_words: prefs.exclude_words.clone(), ..Preferences::default() };
+    Some(if exclusions.matches(text) { "keyword_required" } else { "keyword_excluded" })
 }
 
 fn mismatch(filters: &Filters, post: &StoredPost) -> Option<&'static str> {
